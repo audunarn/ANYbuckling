@@ -72,6 +72,14 @@ mechanical derivation; `set_puls_parameters(sniped_stress_convention='mechanical
 uses the applied stresses. `'sniped stress convention'` in the result tells which
 one was used. The elastic buckling UF always uses the applied stresses.
 
+With sniped stiffeners (`stiffener_support='Sniped'`) the RP-C201 result also
+holds `results['Local buckling']['Sniped end plate yield']`: where a sniped
+stiffener ends, the plate alone carries the axial force, so the von Mises stress
+of `N_Sd / (s t)`, the transverse stress at either end and the shear stress is
+checked against `fy / gamma_M`. RP-C201 has no equation for this. The value is
+not part of any plate, stiffener or girder usage factor, so check it in addition
+to them. It is not given by optimising runs (`plate_buckling(optimizing=True)`).
+
 ### Input handling
 
 - `set_stiffener(spacing=...)` can be omitted; the plate spacing is used. A
