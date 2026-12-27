@@ -262,15 +262,15 @@ def _largest(start, end, q, length):
 
 def _shear_lag(half_width, start, end, q, length):
     '''
-    Shear lag in the flanges: EN 1993-1-5 Table 3.1 for hogging, which is the lower one, with (3.5).
+    Shear lag in the flanges: the lower value for sagging and hogging in EN 1993-1-5 Table 3.1, with (3.5).
 
-    Returns (largest moment, factor on the flange area) for each part of the member in which the moment keeps its sign,
-    since each part has its own effective length. What follows beyond an end is unknown, and could only make the part
-    longer.
+    Returns (largest moment, factor on the flange width, whether the moment is minor) for each part of the member in
+    which the moment keeps its sign, since each part has its own effective length. What follows beyond an end is
+    unknown, and could only make the part longer. A moment is minor below 5 % of the largest one in the member.
     '''
     large, load = _largest(start, end, q, length)[1], q * length ** 2
     if large == 0:
-        return [(0.0, 1.0)]
+        return [(0.0, 1.0, False)]
     # moment / large = a x^2 + b x + c, with x from 0 to 1
     a, c, last = -load / 2 / large, start / large, end / large
     b = last - c - a
@@ -278,10 +278,12 @@ def _shear_lag(half_width, start, end, q, length):
     if a == 0:
         zeros = [-c / b] if b != 0 else []
     else:
-        if 0 < -b / (2 * a) < 1:
-            peaks.append((-b / (2 * a), c - b * b / (4 * a)))
-        root = b * b - 4 * a * c
-        if root >= 0:
+        top, root = -b / (2 * a), b * b - 4 * a * c
+        if 0 < top < 1:
+            peaks.append((top, c - b * b / (4 * a)))
+        if abs(root) <= 1e-6 * abs(a):                      # the diagram touches zero, within 1e-6 of the largest moment
+            zeros = [top]
+        elif root > 0:
             half = -(b + math.copysign(math.sqrt(root), b)) / 2
             zeros = [half / a] + ([c / half] if half != 0 else [])
     result = []
@@ -293,8 +295,8 @@ def _shear_lag(half_width, start, end, q, length):
         if k > 0.7:
             beta = 1 / (8.6 * k)
         elif k > 0.02:
-            beta = 1 / (1 + 6 * (k - 1 / (2500 * k)) + 1.6 * k ** 2)
-        result.append((abs(value) * large, beta ** min(k, 1.0)))
+            beta = min(1 / (1 + 6 * (k - 1 / (2500 * k)) + 1.6 * k ** 2), 1 / (1 + 6.4 * k ** 2))
+        result.append((abs(value) * large, beta ** min(k, 1.0), abs(value) < 0.05))
     return result
 
 
@@ -307,22 +309,22 @@ def _web_resistance(section, axis, plastic):
 
 def _section_with_shear_lag(section, plastic, f, N, parts_y, parts_z):
     '''
-    Cross-section factor for the worst combination of moments, each given as (moment, factor on the flange area).
+    Cross-section factor for the worst combination of moments, each given as in _shear_lag.
 
-    Two states of stress are on the safe side for a moment. Either the whole section, with the axial force, is reduced
-    by the factor of the flanges. Or the flanges carry only their axial stress, and the webs all of this moment. The
-    lower usage counts.
+    The whole section is reduced, also for the axial force. In a box, the area and both moduli fall at most by the lower
+    of the factors. In an I-section, the modulus about z falls with the square of the flange width. A minor moment may
+    instead be carried by the webs alone, with no bending stress in the flanges.
     '''
-    webs = {axis: _web_resistance(section, axis, plastic) * f for axis in 'yz'}
-
-    def one(My, lag_y, Mz, lag_z):
-        cases = [_cross_section_factor(section, plastic, f, N, My, Mz) / min(lag_y, lag_z)]
-        if lag_y < 1:
-            cases.append(_cross_section_factor(section, plastic, f, N, 0.0, Mz) / lag_z + My / webs['y'])
-        if lag_z < 1:
-            cases.append(_cross_section_factor(section, plastic, f, N, My, 0.0) / lag_y + Mz / webs['z'])
-        if lag_y < 1 and lag_z < 1:
-            cases.append(N / (section.A * f) + My / webs['y'] + Mz / webs['z'])
+    def one(My, lag_y, minor_y, Mz, lag_z, minor_z):
+        lag = min(lag_y, lag_z)
+        cases = [_cross_section_factor(section, plastic, f, N, My, Mz / (lag if section.is_i else 1.0)) / lag]
+        web_y, web_z = (moment / (_web_resistance(section, axis, plastic) * f) for axis, moment in (('y', My), ('z', Mz)))
+        if minor_y:
+            cases.append(_cross_section_factor(section, plastic, f, N, 0.0, Mz) / lag_z + web_y)
+        if minor_z:
+            cases.append(_cross_section_factor(section, plastic, f, N, My, 0.0) / lag_y + web_z)
+        if minor_y and minor_z:
+            cases.append(N / (section.A * f) + web_y + web_z)
         return min(cases)
     return max(one(*y, *z) for y in parts_y for z in parts_z)
 
@@ -330,7 +332,14 @@ def _section_with_shear_lag(section, plastic, f, N, parts_y, parts_z):
 def _moment_with_shear_lag(section, axis, plastic, parts, modulus):
     '''Largest moment for the member checks, increased by the ratio of the gross to the reduced resistance to bending.'''
     web = modulus / _web_resistance(section, axis, plastic)
-    return max(moment * min(1 / factor, web) for moment, factor in parts)
+    return max(moment * (min(1 / factor, web) if minor else 1 / factor) for moment, factor, minor in parts)
+
+
+def _flange_in_compression(section, N, My, Mz, qz, length, lag_y, lag_z):
+    '''Whether the bending stress exceeds the stress from the tension N at a corner of any section along the member.'''
+    wy, wz = section.Wel_y * lag_y, section.Wel_z * lag_z
+    return any(_largest(My[0] / wy + sign * Mz[0] / wz, My[1] / wy + sign * Mz[1] / wz, qz / wy, length)[1] > N / section.A
+               for sign in (1, -1))
 
 
 def _shear_refusals(section, fy, f, Vy, Vz):
@@ -411,11 +420,11 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     compression = max(0.0, -N)
 
     refusals = []
-    if min(s.tw, s.tf) < 0.003 * (1 - _CLOSE):
+    if min(s.tw, s.tf) < 0.003:
         refusals.append('Plates thinner than 3 mm are outside EN 1993-1-1 (1.1.2)')
     if fy > 460e6:
         refusals.append('A yield strength above 460 MPa is outside EN 1993-1-1')
-    if any(not 0.5 * (1 - _CLOSE) <= value / L <= 1 + _CLOSE for value in lengths.values()):
+    if any(not 0.5 * L <= value <= L for value in lengths.values()):
         refusals.append('Each buckling length must be 0.5 to 1.0 times the length: sway members and members with '
                         'supports between the ends are not covered')
     if s.kind == 'T' and (My_max > 0 or Mz_max > 0 or qz != 0):
@@ -431,10 +440,16 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     if section_class == 4:
         refusals.append('The section is class 4 somewhere along the member, for a web usually where My is smallest: '
                         'local buckling reduces the resistance (5.5.2)')
+    # 6.2.2.3: shear lag
+    plated = s.is_i or s.kind == 'welded box'
+    parts_y = _shear_lag(s.b / 2, My1, My2, qz, L) if plated else [(My_max, 1.0, False)]
+    parts_z = _shear_lag(s.h / 2, Mz1, Mz2, 0.0, L) if s.kind == 'welded box' else [(Mz_max, 1.0, False)]
+    lag_y, lag_z = (min(factor for _, factor, minor in parts if not minor) for parts in (parts_y, parts_z))
+    if s.is_i:
+        lag_z = lag_y ** 2
     planes = []                                             # web depth, web thickness, area of webs and of one flange
-    # A flange is compressed unless the tension from N exceeds the bending stress everywhere
-    compressed = s.kind != 'tube' and My_max / s.Wel_y + Mz_max / s.Wel_z > N / s.A
-    if compressed and (compression or My_max > 0) and (s.is_i or s.kind == 'welded box'):
+    compressed = plated and _flange_in_compression(s, N, (My1, My2), (Mz1, Mz2), qz, L, lag_y, lag_z)
+    if compressed and (compression or My_max > 0):
         hw = s.h - 2 * s.tf
         planes.append((hw, s.tw, (1 if s.is_i else 2) * hw * s.tw, s.b * s.tf))
     if compressed and (compression or Mz_max > 0) and s.kind == 'welded box':
@@ -455,14 +470,10 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     Wy, Wz = (s.Wpl_y, s.Wpl_z) if plastic else (s.Wel_y, s.Wel_z)
     f1 = fy / national.gamma_M1
     f0 = fy / national.gamma_M0
-    if s.is_i or s.kind == 'welded box':
-        # 6.2.2.3: shear lag reduces the area of the flanges
-        parts_y, parts_z = _shear_lag(s.b / 2, My1, My2, qz, L), [(Mz_max, 1.0)]
+    if plated:
         largest = My_max, Mz_max
         My_max = _moment_with_shear_lag(s, 'y', plastic, parts_y, Wy)
-        if s.kind == 'welded box':
-            parts_z = _shear_lag(s.h / 2, Mz1, Mz2, 0.0, L)
-            Mz_max = _moment_with_shear_lag(s, 'z', plastic, parts_z, Wz)
+        Mz_max = Mz_max / lag_z if s.is_i else _moment_with_shear_lag(s, 'z', plastic, parts_z, Wz)
         steps['shear lag y'], steps['shear lag z'] = (old / new if new else 1.0 for old, new in zip(largest, (My_max, Mz_max)))
         checks = {'cross-section': _section_with_shear_lag(s, plastic, f0, abs(N), parts_y, parts_z)}
     else:

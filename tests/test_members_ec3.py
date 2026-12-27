@@ -347,11 +347,14 @@ def test_tube_is_not_below_any_single_direction(N, My, Mz, qz):
 # ---- shear lag and flange-induced buckling (EN 1993-1-5)
 
 def lag(b0, Le):
-    '''Table 3.1 for hogging, and equation (3.5).'''
+    '''Table 3.1, the lower of hogging and sagging, and equation (3.5).'''
     k = b0 / Le
     if k <= .02:
         return 1.0
-    beta = 1 / (1 + 6 * (k - 1 / (2500 * k)) + 1.6 * k ** 2) if k <= .7 else 1 / (8.6 * k)
+    if k <= .7:
+        beta = min(1 / (1 + 6 * (k - 1 / (2500 * k)) + 1.6 * k ** 2), 1 / (1 + 6.4 * k ** 2))
+    else:
+        beta = 1 / (8.6 * k)
     return max(beta, beta ** k)
 
 
@@ -380,8 +383,8 @@ def web_modulus(s, axis='y', plastic=True):
 
 
 def lagged(s, M, factor):
-    '''Equivalent moment about y for class 1 and 2: flanges reduced by the factor, or the web alone.'''
-    return M * min(1 / factor, s.Wpl_y / web_modulus(s))
+    '''Equivalent moment about y for class 1 and 2: flanges reduced by the factor. A small moment may use the web alone.'''
+    return M * min(1 / factor, s.Wpl_y / web_modulus(s) if M <= .05 * s.Wpl_y * FY else math.inf)
 
 
 def test_shear_lag_where_the_ends_govern_over_a_larger_moment_at_the_middle():
@@ -408,7 +411,7 @@ def test_shear_lag_at_the_smaller_moment():
     r = run(s, L=.66, buckling_length_y=.33, buckling_length_z=.33, buckling_length_t=.33, N=-8536000, My=(45900, -29400),
             torsionally_restrained=True)
     assert r.uf >= 1.048433
-    zero, share = .66 * 459 / 753, s.Wel_y / web_modulus(s, 'y', False)
+    zero, share = .66 * 459 / 753, s.Wel_y / web_modulus(s, 'y', False)       # both moments are below 5 %
     both = [45900 * min(1 / lag(.3, zero), share), 29400 * min(1 / lag(.3, .66 - zero), share)]
     assert r.steps['shear lag y'] == pytest.approx(45900 / max(both))
 
@@ -438,6 +441,8 @@ def test_shear_lag_with_a_large_axial_force():
     s = MemberSection.welded_i(.30, .60, .04, .045)
     r = run(s, L=.80, N=-18607680, qz=-2e6, load_height=0.0, torsionally_restrained=True)
     assert r.uf > 1.043144
+    # a small moment is still the largest one, so its shear lag also counts for the axial force
+    assert run(s, L=.80, N=-19.5e6, qz=-1e5, load_height=0.0, torsionally_restrained=True).uf > 1.036176
     # loads that the section with reduced flanges just carries must not come out below 1, apart from the approximation
     # of (6.36) for a small axial force (measured in docs/review/checks)
     for n in (.3, .5, .7, .9):
@@ -476,10 +481,42 @@ def test_flange_under_axial_compression_also_needs_the_web():
         assert r.status == 'refused' and any('(8.1)' in reason for reason in r.refusals)
 
 
+def test_shear_lag_with_bending_about_both_axes():
+    '''Flanges of the reduced width have an elastic modulus about z that falls with the square of the width.'''
+    s = MemberSection.welded_i(.30, .36, .016, .020)
+    r = run(s, L=1.0, My=(9000, 9000), Mz=(264000, 264000), torsionally_restrained=True)
+    b = lag(.18, 1.0) * .36
+    Iy, Iz = b * .02 ** 3 / 6 + b * .02 * .28 ** 2 / 2 + .016 * .26 ** 3 / 12, .02 * b ** 3 / 6 + .26 * .016 ** 3 / 12
+    assert r.steps['section class'] == 3
+    exact = 9000 * .15 / Iy / FY + 264000 * b / 2 / Iz / FY
+    assert exact <= r.uf < 1.05 * exact
+    box = MemberSection.welded_box(.3, .2, .012, .012)
+    one = run(box, L=1.0, My=(5e4, 5e4), Mz=(4e4, 4e4), torsionally_restrained=True).checks['cross-section']
+    far = run(box, L=20.0, My=(5e4, 5e4), Mz=(4e4, 4e4), torsionally_restrained=True).checks['cross-section']
+    assert one == pytest.approx(far / min(lag(.1, 1.0), lag(.15, 1.0)))
+
+
+def test_moment_that_only_just_reaches_zero():
+    '''The two zeros are 4e-9 apart; the discriminant alone rounds to a negative number.'''
+    s = MemberSection.welded_i(.30, .36, .016, .020)
+    r = run(s, L=1.0, My=(40000, 52000), qz=-366428.0680158621, load_height=0.0, torsionally_restrained=True)
+    parts = [lagged(s, 40000, lag(.18, .46725)), lagged(s, 52000, lag(.18, .53275))]
+    assert r.steps['shear lag y'] == pytest.approx(52000 / max(parts), rel=1e-3)
+
+
+def test_shear_lag_just_above_its_limit():
+    s = MemberSection.welded_i(.16, .80, .003, .035)
+    r = run(s, L=19.9, qz=-2500, load_height=0.0, torsionally_restrained=True)
+    assert r.steps['shear lag y'] <= (1 / (1 + 6.4 * (.4 / 19.9) ** 2)) ** (.4 / 19.9)
+
+
 def test_flanges_in_tension_need_no_support_from_the_web():
     s = MemberSection.welded_i(.226, .80, .004, .060)
     assert run(s, L=3.0, fy=460e6, N=30e6, My=(1e5, 1e5), torsionally_restrained=True).status == 'calculated'
     assert run(s, L=3.0, fy=460e6, N=1e6, My=(1e6, 1e6), torsionally_restrained=True).status == 'refused'
+    # the largest moments are at opposite ends, and no section has a compressed flange
+    assert run(s, L=25.0, fy=460e6, N=10e6, My=(0, 44e4), Mz=(45e4, 0), torsionally_restrained=True).status == 'calculated'
+    assert run(s, L=25.0, fy=460e6, N=10e6, My=(0, 44e4), Mz=(0, 45e4), torsionally_restrained=True).status == 'refused'
 
 
 def test_web_that_cannot_hold_the_flange_in_place_is_refused():
@@ -507,9 +544,8 @@ def test_cross_section_with_axial_force_by_hand():
     r = run(HEB200, L=.5, N=.5 * npl, My=(1e5, 1e5))
     reduced = mpl * .5 / (1 - .5 * .231569)
     # load factor u with M/u = MN(N/u): linear, so u = n + M (1 - a/2)/Mpl
-    whole = (.5 + .5 * 1e8 / reduced) / lag(.1, .5)                         # both N and M with the shear lag factor
-    web = .5 + 1e8 / (9 * 170 ** 2 / 4 * 355)                               # flanges in axial stress only
-    assert r.checks['cross-section'] == pytest.approx(min(whole, web), rel=1e-4)
+    # both N and M with the shear lag factor
+    assert r.checks['cross-section'] == pytest.approx((.5 + .5 * 1e8 / reduced) / lag(.1, .5), rel=1e-4)
     assert run(HEB200, L=.5, N=.5 * npl).checks['cross-section'] == pytest.approx(.5, rel=1e-4)
 
 
@@ -570,6 +606,8 @@ def test_tension_gives_no_credit():
     (HEB200, dict(L=.3, My=(1e5, -1e5)), 'shear'), (HEB200, dict(L=.1, Mz=(5e4, -5e4)), 'shear'),
     (MemberSection.welded_i(.9, .3, .01, .02), dict(My=(1e5, 0)), 'shear buckling'),
     (MemberSection.tube(.1, .0029, 'hot finished'), dict(N=-1e4), '3 mm'),
+    (MemberSection.rolled_i(.10, .10, .002999999999999, .007, .004), dict(N=-2e4), '3 mm'),
+    (HEB200, dict(buckling_length_z=4.000000000002, N=-2e4), 'buckling length'),
     (MemberSection.rolled_i(.9, .4, .09, .12, .03), dict(N=-1e5), 'Table 6.2'),
     (IPE300, dict(L=6.0, qz=-2e4, load_height=.31), 'load_height'), (IPE300, dict(L=6.0, qz=-13e3, load_height=.1501), 'load_height'),
     (IPE300, dict(L=6.0, qz=-13e3, load_height=.15000000000002), 'load_height'),
