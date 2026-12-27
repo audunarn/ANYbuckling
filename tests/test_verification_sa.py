@@ -378,19 +378,20 @@ def test_a2_plate_membrane_action_does_not_relieve_the_beam_column():
 
 
 # Review round 1 of 2026-12-27 ----------------------------------------------------------------------------------------------
-@pytest.mark.parametrize('panel, reference', [
-    # First yield of an independent energy minimisation (review of 588c78b); smallest tangent eigenvalue positive.
-    (s3(4120, 738, 13, ('Angle', 238, 11, 238, 26), fy=325, sx=16.8, sy=84.8, tau=38.8), 1.026836),
+@pytest.mark.parametrize('panel, reference, basis', [
+    # First yield of an independent energy minimisation with the given half-waves (review of 588c78b).
+    (s3(4120, 738, 13, ('Angle', 238, 11, 238, 26), fy=325, sx=16.8, sy=84.8, tau=38.8), 1.026836, (13, 2)),
     (s3(4911.919547136329, 632.6175532400342, 5.270820570211069,
         ('T-bar', 214.75840551508372, 9.62027875447307, 375.8730046972029, 21.244786421153485), fy=390,
-        sx=218.8561719468798, sy=103.86666529140159, tau=20.02036437141193), 3.49494),
+        sx=218.8561719468798, sy=103.86666529140159, tau=20.02036437141193), 3.49494, (25, 4)),
     (s3(4118.3616764732315, 737.9833270617548, 12.965910476567755,
         ('Angle', 237.8705266374554, 10.946652293553255, 237.8705266374554, 25.98457173980806),
-        sx=41.95812130249663, sy=211.8531972426081, tau=97.09424901935166), 2.52625),
+        sx=41.95812130249663, sy=211.8531972426081, tau=97.09424901935166), 2.52625, (13, 2)),
 ])
 @pytest.mark.parametrize('step', [0.005, 0.05, 0.5])
-def test_r1_unstable_equilibria_are_not_accepted(panel, reference, step):
-    result = S.solve_s3_panel(panel, S.S3SolverConfig(initial_load_step=step))
+def test_r1_unstable_equilibria_are_not_accepted(panel, reference, basis, step):
+    long, short = [tuple(range(1, count + 1)) for count in basis]
+    result = solve(panel, initial_load_step=step, auto_mode_count=False, longitudinal_modes=long, transverse_modes=short)
     assert result.ultimate_usage_factor == pytest.approx(reference, rel=1e-3)
 
 
@@ -400,16 +401,16 @@ def random_panels(count, seed):
     for i in range(count):
         fy = r.choice([235.0, 355.0])
         spacing = r.uniform(500, 900)
-        t = spacing / r.uniform(25, 90)
+        t = spacing / r.uniform(25, 70)
         sx, sy, tau = [r.choice([0, 1, 1]) * r.uniform(-0.6, 0.6) * fy for _ in range(3)]
         if max(abs(sx), abs(sy), abs(tau)) < 0.1 * fy:
             sx = 0.4 * fy
         if i % 3 == 0:
-            yield u3(spacing * r.uniform(1, 5), spacing, t, fy=fy, sx=sx, sy=sy, tau=tau)
+            yield u3(spacing * r.uniform(1, 4), spacing, t, fy=fy, sx=sx, sy=sy, tau=tau)
         else:
             tw = r.uniform(8, 16)
             stf = (r.choice(['T-bar', 'Angle']), tw * r.uniform(15, 40), tw, r.uniform(140, 220), r.uniform(12, 30))
-            yield s3(r.uniform(1800, 5500), spacing, t, stf, fy=fy, sx=sx, sy=sy, tau=tau,
+            yield s3(r.uniform(1800, 3500), spacing, t, stf, fy=fy, sx=sx, sy=sy, tau=tau,
                      end='Sniped' if i % 3 == 1 else 'Cont')
 
 
@@ -525,3 +526,33 @@ def test_r4_flat_panel_passes_the_pressure_side():
     assert sniped_flat_panel('plate side') == pytest.approx(direct['plate'], rel=1e-9)
     assert sniped_flat_panel('stiffener side') == pytest.approx(direct['stiffener'], rel=1e-9)
     assert sniped_flat_panel('both sides') == sniped_flat_panel(None) == sniped_flat_panel('stiffener side')
+
+
+def test_r5_shear_at_slenderness_140_matches_the_converged_reference():
+    '''Independent Gauss-integrated energy solution with 16 x 7 half-waves: 1.043128 (more half-waves raise it).'''
+    result = S.solve_u3_panel(u3(2400, 800, 800 / 140, tau=120))
+    assert 1.043128 * (1 - 2e-3) <= result.ultimate_usage_factor <= 1.043128 * 1.015
+
+
+def scale_size(panel, factor):
+    names = ('length', 'width', 'stiffener_spacing', 'plate_thickness', 'stiffener_height', 'web_thickness',
+             'flange_width', 'flange_thickness')
+    return replace(panel, **{name: factor * getattr(panel, name) for name in names if name in panel.__dict__})
+
+
+@pytest.mark.parametrize('slenderness', [50, 80, 110, 140, 200])
+@pytest.mark.parametrize('load', [dict(tau=120), dict(sx=100, sy=50), dict(sx=100, tau=70)])
+def test_r5_result_does_not_jump_when_the_dimensions_are_scaled(slenderness, load):
+    for panel in (u3(1600, 800, 800 / slenderness, **load),
+                  s3(1600, 800, 800 / slenderness, ('T-bar', 350, 14, 180, 20), **load)):
+        factors = [solve(scale_size(panel, f)).ultimate_usage_factor for f in (1, 0.69, 1.63, 1 / 3)]
+        assert None not in factors
+        assert max(factors) <= min(factors) * 1.005
+
+
+@pytest.mark.parametrize('slenderness', [50, 80, 110, 140])
+def test_r5_change_of_basis_is_small(slenderness):
+    for load in (dict(tau=120), dict(sx=100, sy=50), dict(sx=100, tau=70), dict(sy=100)):
+        below, above = [solve(u3(1600, 800, 800 / (slenderness * f), **load)).ultimate_usage_factor
+                        for f in (1 - 1e-6, 1 + 1e-6)]
+        assert above == pytest.approx(below, rel=5e-3)

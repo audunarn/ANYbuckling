@@ -404,7 +404,6 @@ class MembraneField:
 
     elastic_modulus: float
     thickness: float
-    coupling: np.ndarray
     imperfection_offset: np.ndarray
     energy_matrix: np.ndarray
     # Harmonic numbers p, q, parity (True for cos*cos) and the stations of the
@@ -420,18 +419,19 @@ class MembraneField:
     x_shapes: tuple[np.ndarray, np.ndarray]
     y_shapes: tuple[np.ndarray, np.ndarray]
     edge_mean_axial_factors: np.ndarray
-    # Sparse copies for the Python (non-numba) path: C as rows (h, i) x j,
-    # C flattened as (i, j) x h, and E.  C and E are about 1 % non-zero, so
-    # the per-iteration contractions skip the zero terms.
-    coupling_rows: Any = None
-    coupling_flat_transposed: Any = None
-    energy_sparse: Any = None
+    # The coupling tensor C (harmonics x modes x modes) and E are about 1 %
+    # non-zero and stored sparse: C as rows (h, i) x j, and flattened as
+    # (i, j) x h.
+    coupling_shape: tuple[int, int, int]
+    coupling_rows: Any
+    coupling_flat_transposed: Any
+    energy_sparse: Any
 
-    @cached_property
-    def energy_coupling(self) -> np.ndarray:
-        """Return sum_k E_hk C_kij (only the dense kernels need it)."""
+    @property
+    def coupling(self) -> np.ndarray:
+        """Return the dense coupling tensor (large; for inspection only)."""
 
-        return np.tensordot(self.energy_matrix, self.coupling, axes=1)
+        return self.coupling_rows.toarray().reshape(self.coupling_shape)
 
     @cached_property
     def _sigma_shape(self) -> np.ndarray:
@@ -2271,9 +2271,9 @@ def _load_family(panel: S3PanelInput | U3PanelInput) -> str:
 def _limit_check(value: float | None, *, maximum: float | None = None, minimum: float | None = None) -> bool | None:
     if value is None:
         return None
-    if maximum is not None and value > maximum:
+    if maximum is not None and _exceeds(value, maximum):
         return False
-    if minimum is not None and value < minimum:
+    if minimum is not None and _exceeds(minimum, value):
         return False
     return True
 
@@ -2697,24 +2697,28 @@ def collect_s3_validation_reasons(panel: S3PanelInput, config: S3SolverConfig) -
         reasons.append("unsupported-in-plane-support")
     if panel.width > EPS:
         aspect_ratio = panel.length / panel.width
-        if aspect_ratio < config.min_aspect_ratio or aspect_ratio > config.max_aspect_ratio:
+        if _exceeds(config.min_aspect_ratio, aspect_ratio) or _exceeds(aspect_ratio, config.max_aspect_ratio):
             reasons.append("aspect ratio")
     if panel.plate_thickness > EPS and (
-        panel.width / panel.plate_thickness > config.max_plate_slenderness
-        or _short_side_slenderness(panel) > MAX_SHORT_SIDE_SLENDERNESS
+        _exceeds(panel.width / panel.plate_thickness, config.max_plate_slenderness)
+        or _exceeds(_short_side_slenderness(panel), MAX_SHORT_SIDE_SLENDERNESS)
     ):
         reasons.append("slenderness")
-    if panel.web_thickness > EPS and panel.stiffener_height / panel.web_thickness > config.max_web_slenderness:
+    if panel.web_thickness > EPS and _exceeds(
+        panel.stiffener_height / panel.web_thickness, config.max_web_slenderness
+    ):
         reasons.append("slenderness")
     if panel.stiffener_type != "Flatbar":
         if panel.flange_width <= 0.0 or panel.flange_thickness <= 0.0:
             reasons.append("web-flange-ratio")
-        elif panel.flange_width / panel.flange_thickness > config.max_flange_slenderness:
+        elif _exceeds(panel.flange_width / panel.flange_thickness, config.max_flange_slenderness):
             reasons.append("web-flange-ratio")
         if (
             panel.stiffener_type in {"Angle", "T-bar"}
-            and panel.stiffener_height / max(panel.flange_width, panel.web_thickness, EPS)
-            > config.max_web_to_flange_ratio
+            and _exceeds(
+                panel.stiffener_height / max(panel.flange_width, panel.web_thickness, EPS),
+                config.max_web_to_flange_ratio,
+            )
         ):
             reasons.append("web-flange-ratio")
     return list(dict.fromkeys(reasons))
@@ -2765,11 +2769,11 @@ def collect_u3_validation_reasons(panel: U3PanelInput, config: S3SolverConfig) -
         reasons.append("unsupported-rotational-support-free-edge")
     if panel.width > EPS:
         aspect_ratio = panel.length / panel.width
-        if aspect_ratio < config.min_aspect_ratio or aspect_ratio > config.max_aspect_ratio:
+        if _exceeds(config.min_aspect_ratio, aspect_ratio) or _exceeds(aspect_ratio, config.max_aspect_ratio):
             reasons.append("aspect ratio")
     if panel.plate_thickness > EPS and (
-        panel.width / panel.plate_thickness > config.max_plate_slenderness
-        or _short_side_slenderness(panel) > MAX_SHORT_SIDE_SLENDERNESS
+        _exceeds(panel.width / panel.plate_thickness, config.max_plate_slenderness)
+        or _exceeds(_short_side_slenderness(panel), MAX_SHORT_SIDE_SLENDERNESS)
     ):
         reasons.append("slenderness")
     return list(dict.fromkeys(reasons))
@@ -3071,8 +3075,6 @@ def build_membrane_field(
     entry_i = np.concatenate([i, j[off]])
     entry_j = np.concatenate([j, i[off]])
     values = np.concatenate([values, values[off]])
-    coupling = np.zeros((len(keys), count, count))
-    coupling[entry_h, entry_i, entry_j] = values
     order = np.lexsort((entry_j, entry_i, entry_h))
     coupling_rows = _sorted_csr(
         (entry_h * count + entry_i)[order], entry_j[order], values[order], (len(keys) * count, count)
@@ -3127,7 +3129,6 @@ def build_membrane_field(
     field = MembraneField(
         elastic_modulus=elastic_modulus,
         thickness=thickness,
-        coupling=coupling,
         imperfection_offset=np.zeros(len(keys)),
         energy_matrix=energy_matrix,
         p_counts=p_counts,
@@ -3141,6 +3142,7 @@ def build_membrane_field(
         x_shapes=(np.cos(x_phase), np.sin(x_phase)),
         y_shapes=(np.cos(y_phase), np.sin(y_phase)),
         edge_mean_axial_factors=edge_mean_axial_factors,
+        coupling_shape=(len(keys), count, count),
         coupling_rows=coupling_rows,
         coupling_flat_transposed=coupling_flat_transposed,
         energy_sparse=sparse.csr_matrix(energy_matrix),
@@ -3152,8 +3154,8 @@ def _with_imperfection_offset(field: MembraneField, imperfection: Sequence[float
     """Return the field for another initial deflection; the rest is shared."""
 
     initial = np.asarray(imperfection, dtype=float)
-    if initial.shape != (field.coupling.shape[1],):
-        initial = np.zeros(field.coupling.shape[1], dtype=float)
+    if initial.shape != (field.coupling_shape[1],):
+        initial = np.zeros(field.coupling_shape[1], dtype=float)
     return replace(field, imperfection_offset=_coupling_gradients(field, initial) @ initial)
 
 
@@ -3168,88 +3170,6 @@ def _sorted_csr(
     pointers = np.zeros(shape[0] + 1, dtype=np.int32)
     pointers[1:] = np.cumsum(np.bincount(rows, minlength=shape[0]))
     return sparse.csr_matrix((values, columns.astype(np.int32), pointers), shape=shape)
-
-
-@njit(cache=True)
-def _membrane_amplitudes_kernel(
-    coupling: np.ndarray,
-    imperfection_offset: np.ndarray,
-    total_deflection: np.ndarray,
-) -> np.ndarray:
-    harmonics = coupling.shape[0]
-    modes = total_deflection.shape[0]
-    result = np.empty(harmonics, dtype=np.float64)
-    for harmonic in range(harmonics):
-        value = 0.0
-        for i in range(modes):
-            qi = total_deflection[i]
-            for j in range(modes):
-                value += coupling[harmonic, i, j] * qi * total_deflection[j]
-        result[harmonic] = value - imperfection_offset[harmonic]
-    return result
-
-
-@njit(cache=True)
-def _membrane_force_kernel(
-    energy_coupling: np.ndarray,
-    total_deflection: np.ndarray,
-    amplitudes: np.ndarray,
-) -> np.ndarray:
-    harmonics = energy_coupling.shape[0]
-    modes = total_deflection.shape[0]
-    result = np.zeros(modes, dtype=np.float64)
-    for i in range(modes):
-        value = 0.0
-        for harmonic in range(harmonics):
-            weighted = amplitudes[harmonic]
-            for j in range(modes):
-                value += weighted * energy_coupling[harmonic, i, j] * total_deflection[j]
-        result[i] = 2.0 * value
-    return result
-
-
-@njit(cache=True)
-def _membrane_tangent_kernel(
-    coupling: np.ndarray,
-    imperfection_offset: np.ndarray,
-    energy_matrix: np.ndarray,
-    energy_coupling: np.ndarray,
-    total_deflection: np.ndarray,
-    amplitudes: np.ndarray,
-) -> np.ndarray:
-    harmonics = coupling.shape[0]
-    modes = total_deflection.shape[0]
-    gradients = np.zeros((harmonics, modes), dtype=np.float64)
-    for harmonic in range(harmonics):
-        for i in range(modes):
-            value = 0.0
-            for j in range(modes):
-                value += coupling[harmonic, i, j] * total_deflection[j]
-            gradients[harmonic, i] = value
-
-    weighted_gradients = np.zeros((harmonics, modes), dtype=np.float64)
-    for harmonic in range(harmonics):
-        for i in range(modes):
-            value = 0.0
-            for other in range(harmonics):
-                value += energy_matrix[harmonic, other] * gradients[other, i]
-            weighted_gradients[harmonic, i] = value
-
-    tangent = np.zeros((modes, modes), dtype=np.float64)
-    for i in range(modes):
-        for j in range(modes):
-            value = 0.0
-            for harmonic in range(harmonics):
-                value += gradients[harmonic, i] * weighted_gradients[harmonic, j]
-            tangent[i, j] = 4.0 * value
-
-    for i in range(modes):
-        for j in range(modes):
-            value = 0.0
-            for harmonic in range(harmonics):
-                value += amplitudes[harmonic] * energy_coupling[harmonic, i, j]
-            tangent[i, j] += 2.0 * value
-    return tangent
 
 
 @njit(cache=True)
@@ -3276,25 +3196,8 @@ def _max_von_mises_ratio_kernel(
 
 
 def _membrane_amplitudes(field: MembraneField, total_deflection: np.ndarray) -> np.ndarray:
-    if not NUMBA_AVAILABLE or field.coupling_rows is not None:
-        # sum_ij C_hij w_i w_j: (C w) contracts j, then w contracts i.
-        return _coupling_gradients(field, total_deflection) @ total_deflection - field.imperfection_offset
-    return _membrane_amplitudes_kernel(
-        field.coupling,
-        field.imperfection_offset,
-        total_deflection,
-    )
-
-
-def _membrane_force(
-    field: MembraneField,
-    total_deflection: np.ndarray,
-    amplitudes: np.ndarray,
-) -> np.ndarray:
-    if not NUMBA_AVAILABLE or field.coupling_rows is not None:
-        weighted = _energy_product(field, amplitudes)
-        return 2.0 * (_weighted_coupling(field, weighted) @ total_deflection)
-    return _membrane_force_kernel(field.energy_coupling, total_deflection, amplitudes)
+    # sum_ij C_hij w_i w_j: (C w) contracts j, then w contracts i.
+    return _coupling_gradients(field, total_deflection) @ total_deflection - field.imperfection_offset
 
 
 def _membrane_tangent(
@@ -3302,18 +3205,9 @@ def _membrane_tangent(
     total_deflection: np.ndarray,
     amplitudes: np.ndarray,
 ) -> np.ndarray:
-    if not NUMBA_AVAILABLE or field.coupling_rows is not None:
-        gradients = _coupling_gradients(field, total_deflection)
-        weighted = _energy_product(field, amplitudes)
-        return 4.0 * gradients.T @ _energy_product(field, gradients) + 2.0 * _weighted_coupling(field, weighted)
-    return _membrane_tangent_kernel(
-        field.coupling,
-        field.imperfection_offset,
-        field.energy_matrix,
-        field.energy_coupling,
-        total_deflection,
-        amplitudes,
-    )
+    gradients = _coupling_gradients(field, total_deflection)
+    weighted = _energy_product(field, amplitudes)
+    return 4.0 * gradients.T @ _energy_product(field, gradients) + 2.0 * _weighted_coupling(field, weighted)
 
 
 def _membrane_state_python(
@@ -3322,8 +3216,8 @@ def _membrane_state_python(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the membrane amplitudes, force and tangent from one set of contractions.
 
-    Same arithmetic as :func:`_membrane_amplitudes`, :func:`_membrane_force` and
-    :func:`_membrane_tangent` (Python path), but ``C w`` and
+    Same arithmetic as :func:`_membrane_amplitudes` and
+    :func:`_membrane_tangent`, but ``C w`` and
     ``sum_h (E a)_h C_h`` are formed once per Newton iteration instead of
     two or three times.
     """
@@ -3339,24 +3233,18 @@ def _membrane_state_python(
 def _coupling_gradients(field: MembraneField, total_deflection: np.ndarray) -> np.ndarray:
     """Return (C w)_hi = sum_j C_hij w_j as an (H, N) array."""
 
-    if field.coupling_rows is None:
-        return field.coupling @ total_deflection
-    return (field.coupling_rows @ total_deflection).reshape(field.coupling.shape[:2])
+    return (field.coupling_rows @ total_deflection).reshape(field.coupling_shape[:2])
 
 
 def _weighted_coupling(field: MembraneField, weighted: np.ndarray) -> np.ndarray:
     """Return sum_h weighted_h C_hij as an (N, N) array."""
 
-    if field.coupling_flat_transposed is None:
-        return np.tensordot(weighted, field.coupling, axes=1)
-    return (field.coupling_flat_transposed @ weighted).reshape(field.coupling.shape[1:])
+    return (field.coupling_flat_transposed @ weighted).reshape(field.coupling_shape[1:])
 
 
 def _energy_product(field: MembraneField, values: np.ndarray) -> np.ndarray:
     """Return E @ values."""
 
-    if field.energy_sparse is None:
-        return field.energy_matrix @ values
     return np.asarray(field.energy_sparse @ values)
 
 
@@ -3587,18 +3475,35 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
     return max(minimum, int(math.ceil(ratio - 1.0e-9)) + 1)
 
 
-# Plates with a short side above 80 t are loaded far beyond local buckling at
-# first yield: the buckles flatten and the yield point moves into narrow edge
-# strips.  Their basis reaches the third harmonic of the critical buckle in
-# both directions; above 140 t one step further.  Against a basis of
-# (5 a/b + 2) x 7 half-waves the first-yield usage factor of simply supported
-# plates is then at most 2 % low up to 110 t, 5 % up to 140 t and 7 % up to
-# 200 t, where the default basis is up to 35 % low.
-SLENDER_PLATE_RATIO = 80.0
+# Slender plates are loaded far beyond local buckling at first yield: the
+# buckles flatten and the yield point moves into narrow edge strips, which
+# takes more half-waves.  Rows: short side / t above which the row applies,
+# half-waves per aspect ratio and extra half-waves along the long side,
+# half-waves across the short side.  Each step starts where it changes the
+# first-yield usage factor by less than 0.5 %, so that the result does not
+# jump at the limit.
+SLENDER_PLATE_BASIS = (
+    (50.0, 3, 1, 4),
+    (80.0, 4, 2, 7),
+    (110.0, 5, 2, 9),
+)
+# Up to 140 t the usage factor is at most 1 % below the one with
+# (7 a/b + 2) x 13 half-waves, above it up to 2.4 % (pure shear at 200 t).
 VERY_SLENDER_PLATE_RATIO = 140.0
-# Beyond 200 t (also the range of validity in the PULS manual) the basis error
-# grows to more than 10 % on the unsafe side: such plates are refused.
+# Above this the load path is followed for both signs of the plate imperfection;
+# below, the opposite sign is first checked at the capacity found.
+OPPOSITE_SIGN_PATH_SLENDERNESS = 80.0
+# Plates above 200 t are outside the range of validity in the PULS manual.
 MAX_SHORT_SIDE_SLENDERNESS = 200.0
+
+
+def _exceeds(value: float, limit: float) -> bool:
+    """Return whether ``value`` is above ``limit`` by more than round-off.
+
+    A ratio of dimensions must not change sides when all dimensions are scaled.
+    """
+
+    return value > limit * (1.0 + 1.0e-9)
 
 
 def _short_side_slenderness(panel: S3PanelInput | U3PanelInput) -> float:
@@ -3622,7 +3527,7 @@ def plate_mode_tuples(
     unconservative at a/b = 12, and the ultimate needs about twice the
     half-waves of the elastic factor) and, for plates wider than long
     (b > a), about 2 b/a transverse half-waves.  Slender plates get more
-    half-waves in both directions, see ``SLENDER_PLATE_RATIO``.
+    half-waves in both directions, see ``SLENDER_PLATE_BASIS``.
     """
 
     longitudinal = tuple(config.longitudinal_modes)
@@ -3639,10 +3544,11 @@ def plate_mode_tuples(
             _auto_half_wave_count(panel.width, panel.length, 2),
         )
     slenderness = _short_side_slenderness(panel)
-    if slenderness > SLENDER_PLATE_RATIO:
-        extra, short_count = (2, 6) if slenderness > VERY_SLENDER_PLATE_RATIO else (1, 4)
+    rows = [row for row in SLENDER_PLATE_BASIS if _exceeds(slenderness, row[0])]
+    if rows:
+        _, per_ratio, extra, short_count = rows[-1]
         ratio = max(panel.length, panel.width) / max(min(panel.length, panel.width), EPS)
-        counts = (int(math.ceil(3.0 * ratio - 1.0e-9)) + extra, short_count)
+        counts = (int(math.ceil(per_ratio * ratio - 1.0e-9)) + extra, short_count)
         if panel.width > panel.length:
             counts = (counts[1], counts[0])
         longitudinal = _merged_mode_tuple(longitudinal, counts[0])
@@ -5321,106 +5227,6 @@ def _limit_newton_delta(
     return limited
 
 
-@njit(cache=True)
-def _solve_equilibrium_membrane_kernel(
-    linear: np.ndarray,
-    geometric: np.ndarray,
-    coupling: np.ndarray,
-    imperfection_offset: np.ndarray,
-    energy_matrix: np.ndarray,
-    energy_coupling: np.ndarray,
-    pressure: np.ndarray,
-    imperfection: np.ndarray,
-    max_delta_base: np.ndarray,
-    previous_amplitudes: np.ndarray,
-    load_factor: float,
-    newton_max_iterations: int,
-    newton_tolerance: float,
-) -> tuple[np.ndarray, bool, int]:
-    mode_count = previous_amplitudes.shape[0]
-    harmonic_count = coupling.shape[0]
-    q = previous_amplitudes.copy()
-    force = pressure + load_factor * (geometric @ imperfection)
-    tangent_linear = linear - load_factor * geometric
-    if np.max(np.abs(force)) <= EPS and np.max(np.abs(q)) <= EPS:
-        return np.zeros(mode_count, dtype=np.float64), True, 0
-
-    for iteration in range(1, newton_max_iterations + 1):
-        total_deflection = q + imperfection
-
-        membrane_amplitudes = np.empty(harmonic_count, dtype=np.float64)
-        for harmonic in range(harmonic_count):
-            value = 0.0
-            for i in range(mode_count):
-                qi = total_deflection[i]
-                for j in range(mode_count):
-                    value += coupling[harmonic, i, j] * qi * total_deflection[j]
-            membrane_amplitudes[harmonic] = value - imperfection_offset[harmonic]
-
-        nonlinear_response = np.zeros(mode_count, dtype=np.float64)
-        for i in range(mode_count):
-            value = 0.0
-            for harmonic in range(harmonic_count):
-                weighted = membrane_amplitudes[harmonic]
-                for j in range(mode_count):
-                    value += weighted * energy_coupling[harmonic, i, j] * total_deflection[j]
-            nonlinear_response[i] = 2.0 * value
-
-        linear_response = tangent_linear @ q
-        residual = linear_response + nonlinear_response - force
-        residual_norm = np.max(np.abs(residual))
-        scale = max(
-            np.max(np.abs(force)),
-            np.max(np.abs(linear_response)),
-            np.max(np.abs(nonlinear_response)),
-            1.0,
-        )
-        if residual_norm <= newton_tolerance * scale:
-            return q, True, iteration
-
-        gradients = np.zeros((harmonic_count, mode_count), dtype=np.float64)
-        for harmonic in range(harmonic_count):
-            for i in range(mode_count):
-                value = 0.0
-                for j in range(mode_count):
-                    value += coupling[harmonic, i, j] * total_deflection[j]
-                gradients[harmonic, i] = value
-
-        weighted_gradients = np.zeros((harmonic_count, mode_count), dtype=np.float64)
-        for harmonic in range(harmonic_count):
-            for i in range(mode_count):
-                value = 0.0
-                for other in range(harmonic_count):
-                    value += energy_matrix[harmonic, other] * gradients[other, i]
-                weighted_gradients[harmonic, i] = value
-
-        tangent = tangent_linear.copy()
-        for i in range(mode_count):
-            for j in range(mode_count):
-                value = 0.0
-                for harmonic in range(harmonic_count):
-                    value += gradients[harmonic, i] * weighted_gradients[harmonic, j]
-                tangent[i, j] += 4.0 * value
-
-        for i in range(mode_count):
-            for j in range(mode_count):
-                value = 0.0
-                for harmonic in range(harmonic_count):
-                    value += membrane_amplitudes[harmonic] * energy_coupling[harmonic, i, j]
-                tangent[i, j] += 2.0 * value
-
-        delta = np.linalg.solve(tangent, -residual)
-        for i in range(mode_count):
-            max_delta = max(max_delta_base[i], 0.5 * abs(q[i]))
-            if abs(delta[i]) > max_delta:
-                delta[i] = math.copysign(max_delta, delta[i])
-            q[i] += delta[i]
-            if not math.isfinite(q[i]):
-                return previous_amplitudes.copy(), False, iteration
-
-    return q, False, newton_max_iterations
-
-
 def _solve_equilibrium_amplitudes_python(
     panel: S3PanelInput | U3PanelInput,
     modes: Sequence[RitzMode],
@@ -5506,32 +5312,6 @@ def solve_equilibrium_amplitudes(
         return [], True, 0
 
     runtime = runtime or _build_ritz_runtime(panel, modes, config)
-    # The sparse Python contractions are faster than the dense numba kernel
-    # (the coupling tensor is about 1 % non-zero), so the kernel is used only
-    # for a field without sparse copies.
-    if NUMBA_AVAILABLE and runtime.membrane is not None and runtime.membrane.coupling_rows is None:
-        q = np.asarray(previous_amplitudes, dtype=float)
-        if q.shape != (len(modes),):
-            q = np.zeros(len(modes), dtype=float)
-        try:
-            solved, converged, iterations = _solve_equilibrium_membrane_kernel(
-                runtime.linear,
-                runtime.geometric,
-                runtime.membrane.coupling,
-                runtime.membrane.imperfection_offset,
-                runtime.membrane.energy_matrix,
-                runtime.membrane.energy_coupling,
-                runtime.pressure,
-                runtime.imperfection,
-                runtime.max_delta,
-                q,
-                load_factor,
-                config.newton_max_iterations,
-                config.newton_tolerance,
-            )
-            return solved.tolist(), bool(converged), int(iterations)
-        except Exception:
-            pass
     return _solve_equilibrium_amplitudes_python(
         panel,
         modes,
@@ -5674,7 +5454,9 @@ def _solve_stable_equilibrium(
         return amplitudes, converged, iterations
     if converged and _is_stable_state(runtime, amplitudes, load_factor):
         return amplitudes, converged, iterations
-    minimum = _minimize_potential_energy(runtime, load_factor, previous_amplitudes)
+    minimum = _minimize_potential_energy(
+        runtime, load_factor, previous_amplitudes, max(panel.length, panel.width)
+    )
     if minimum is not None:
         stable = solve_equilibrium_amplitudes(panel, modes, load_factor, minimum, config, runtime)
         if stable[1] and _is_stable_state(runtime, stable[0], load_factor):
@@ -5693,12 +5475,14 @@ def _minimize_potential_energy(
     runtime: RitzRuntime,
     load_factor: float,
     start: Sequence[float],
+    deflection_limit: float,
 ) -> np.ndarray | None:
     """Descend from ``start`` to a stable equilibrium, or return None.
 
     Newton steps with the absolute eigenvalues of the scaled tangent and a
     backtracking line search.  At a saddle the state moves along the negative
-    eigenvector, to the side with the lower energy.
+    eigenvector, to the side with the lower energy.  A deflection above
+    ``deflection_limit`` means that the energy has no minimum.
     """
 
     membrane = runtime.membrane
@@ -5737,7 +5521,8 @@ def _minimize_potential_energy(
                 return None
             q, current = q + amplitude * direction, lowest
             continue
-        floor = 1.0e-3 * float(np.max(np.abs(eigenvalues)))
+        unstable = eigenvalues[0] <= 0.0
+        floor = (1.0e-3 if unstable else EPS) * float(np.max(np.abs(eigenvalues)))
         step = -scale * (vectors @ ((vectors.T @ gradient) / np.maximum(np.abs(eigenvalues), floor)))
         length = 1.0
         descent = float((stiffness @ q + response - force) @ step)
@@ -5750,6 +5535,15 @@ def _minimize_potential_energy(
             # The energy change is below round-off: the state is converged as
             # far as the energy can tell and the final Newton solve decides.
             return q if eigenvalues[0] > 0.0 else None
+        while unstable and length >= 1.0:
+            # Go on along a direction of falling energy, to its minimum or
+            # until the deflection shows that there is none.
+            further = energy(q + 2.0 * length * step)
+            if further >= value:
+                break
+            length, value = 2.0 * length, further
+            if float(np.max(np.abs(q + length * step))) > deflection_limit:
+                return None
         q, current = q + length * step, value
     return None
 
@@ -7127,8 +6921,8 @@ def _attach_reliability(
 
 
 def _slender_plate_downgrades(panel: S3PanelInput | U3PanelInput) -> list[str]:
-    if _short_side_slenderness(panel) > VERY_SLENDER_PLATE_RATIO:
-        return ["very-slender-plate:first-yield-up-to-7-percent-unconservative"]
+    if _exceeds(_short_side_slenderness(panel), VERY_SLENDER_PLATE_RATIO):
+        return ["very-slender-plate:first-yield-up-to-3-percent-unconservative"]
     return []
 
 
@@ -7145,7 +6939,7 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
         modes = build_ritz_modes(panel, section, config)
         if not _opposite_imperfection_differs(panel, modes):
             return False
-        if _short_side_slenderness(panel) > SLENDER_PLATE_RATIO:
+        if _exceeds(_short_side_slenderness(panel), OPPOSITE_SIGN_PATH_SLENDERNESS):
             return True
         scale = local_global_stiffness_scale(
             panel, modes, [0.0 for _ in modes], capacity, config
@@ -7857,7 +7651,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
     def reaches_yield(result: S3Result, capacity: float) -> bool:
         if not _opposite_imperfection_differs(panel, build_u3_ritz_modes(panel, config)):
             return False
-        if _short_side_slenderness(panel) > SLENDER_PLATE_RATIO:
+        if _exceeds(_short_side_slenderness(panel), OPPOSITE_SIGN_PATH_SLENDERNESS):
             return True
         modes = build_u3_ritz_modes(panel, config, -1.0)
         runtime = _build_ritz_runtime(panel, modes, config)
