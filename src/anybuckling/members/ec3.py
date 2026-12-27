@@ -292,7 +292,10 @@ def _shear_lag(half_width, start, end, q, length):
             zeros = [half / a] + ([c / half] if half != 0 else [])
     result = []
     for x, value in peaks:
-        part = min([1.0] + [z for z in zeros if z > x]) - max([0.0] + [z for z in zeros if z < x])
+        first, last_x = max([0.0] + [z for z in zeros if z < x]), min([1.0] + [z for z in zeros if z > x])
+        part = last_x - first
+        if any(abs(other) > abs(value) and first <= at <= last_x and other * value > 0 for at, other in peaks):
+            continue                                        # the same part has a larger moment
         if abs(value) <= 1e-6 or part <= 0:                 # so small a moment counts as zero
             continue
         k, beta = half_width / (part * length), 1.0

@@ -43,7 +43,7 @@ thin to hold the compression flange in place; rolled sections outside Table 6.2;
 bending about z when z is the strong axis; a load height outside the section; moments about both axes when one of them
 has a small part of opposite sign over a short length.
 
-Input that is malformed raises `MemberInputError`. So do sections outside the range in which the section constants are
+Input that is malformed raises `MemberInputError`, and so does a yield strength outside 100 to 2000 MPa. So do sections outside the range in which the section constants are
 verified (the constructors say which), members shorter than 0.01 m or longer than 1000 m, buckling lengths outside 0.01 to 1000 m, and forces above 1e12.
 Loads below 1e-30 count as zero.
 
@@ -61,8 +61,8 @@ not covered, and neither is the web at supports and other points where a force i
 * The critical moment is calculated by an energy method for the actual moment diagram and load height, not with
   tabulated factors.
 * For an I-section, the first term of (6.62) uses the more severe of buckling about z and torsional buckling.
-* Table 6.2 gives two ratios for boxes with thick welds and does not say whether both must be below 30. One is enough
-  here, which gives the lower curve.
+* Table 6.2 gives two limits for boxes with thick welds, on b/tf and h/tw. Here one of them is enough for the lower curve
+  c, which is on the safe side.
 * The combined check (6.61) and (6.62) is written for axial compression. It is also made without compression, with
   N = 0, when there are moments about both axes. Nothing else would combine lateral-torsional buckling with Mz.
 * Annex B has one table for members that can twist and one for those that cannot. I-sections use the first one unless

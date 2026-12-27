@@ -378,6 +378,12 @@ def test_boxes_with_nearly_equal_inertias():
     assert a.uf == b.uf and 'lateral-torsional buckling' not in a.checks
 
 
+def test_small_end_moment_of_the_same_sign_is_not_a_part_of_its_own():
+    s = MemberSection.welded_i(.30, .34995, .016, .020)
+    r = run(s, L=.35, My=(10000, 100), Mz=(8000, 8000), torsionally_restrained=True)
+    assert r.uf == pytest.approx(.150895, abs=1e-5) and r.steps['shear lag y'] == pytest.approx(.477071, abs=1e-5)
+
+
 def test_small_opposite_moment_with_bending_about_the_other_axis():
     '''The web alone may carry the small moment only when the flanges have no other bending.'''
     s = MemberSection.welded_i(.30, .34995, .016, .020)
