@@ -46,6 +46,7 @@ class FlatStru():
                            else self._Girder, calculation_domain=calculation_domain)
         self._buckling_method = "DNV-RP-C201 - prescriptive"
         self._buckling_acceptance = "ultimate"
+        self._stiffener_spacing_given = None  # mm, only if passed to set_stiffener
 
     @property
     def calculation_domain(self):
@@ -218,6 +219,17 @@ class FlatStru():
         return api_result
 
 
+    def _apply_plate_spacing(self):
+        '''The plate spacing is the authority for the stiffener spacing in every check.'''
+        plate, stiffener = self._FlatStructure.Plate, self._FlatStructure.Stiffener
+        if stiffener is None or plate._spacing is None or stiffener._spacing is None:
+            return
+        given = self._stiffener_spacing_given
+        if given is not None and not math.isclose(given, plate.spacing, rel_tol=1e-9):
+            warnings.warn(f'set_stiffener spacing {given:g} mm differs from the plate spacing {plate.spacing:g} mm; '
+                          f'the plate spacing {plate.spacing:g} mm is used.', UserWarning, stacklevel=3)
+        stiffener.spacing = plate.spacing
+
     def get_available_buckling_methods(self):
         return api_helpers.BUCKLING_CALCULATION_METHODS
 
@@ -238,6 +250,7 @@ class FlatStru():
         '''
         calculation_method = self._buckling_method if calculation_method is None else calculation_method
         api_helpers.assert_choice(calculation_method, api_helpers.BUCKLING_CALCULATION_METHODS, 'calculation_method')
+        self._apply_plate_spacing()
 
         if calculation_method == "DNV-RP-C201 - prescriptive":
             return  self._FlatStructure.plate_buckling()
@@ -269,6 +282,9 @@ class FlatStru():
             if sub_cls is not None:
                 sub_cls.t = thickness
                 sub_cls.span = self._FlatStructure.Plate.span
+        stiffener = self._FlatStructure.Stiffener
+        if stiffener is not None and stiffener._spacing is not None and self._stiffener_spacing_given is None:
+            stiffener.spacing = spacing
 
 
     def set_stresses(self, pressure: float = 0, sigma_x1: float = 0,sigma_x2: float = 0, sigma_y1: float = 0,
@@ -311,7 +327,7 @@ class FlatStru():
         self._FlatStructure.lat_press = pressure
 
     def set_stiffener(self, hw: float = 260, tw: float = 12, bf: float = 49,
-                      tf: float = 27.3, stf_type: str = 'bulb', spacing: float = 608):
+                      tf: float = 27.3, stf_type: str = 'bulb', spacing: float = None):
         '''
         Sets the stiffener properties.
 
@@ -325,17 +341,20 @@ class FlatStru():
         :type tf: float
         :param stf_type: stiffener type, either T, FB, L or L-bulb
         :type stf_type: str
-        :param spacing: spacing between stiffeners
+        :param spacing: spacing between stiffeners, mm. If omitted, the plate spacing from set_plate_geometry is
+                        used (also if set later). The plate spacing is the authority: a different value given here
+                        is replaced by it at evaluation, with a UserWarning.
         :type spacing: float
         :return:
         :rtype:
         '''
+        self._stiffener_spacing_given = spacing
         self._FlatStructure.Stiffener.hw = hw
         self._FlatStructure.Stiffener.tw = tw
         self._FlatStructure.Stiffener.b = bf
         self._FlatStructure.Stiffener.tf = tf
         self._FlatStructure.Stiffener.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
-        self._FlatStructure.Stiffener.spacing = spacing
+        self._FlatStructure.Stiffener.spacing = self._FlatStructure.Plate.spacing if spacing is None else spacing
         self._FlatStructure.Stiffener.girder_lg = self._FlatStructure.Plate.girder_lg
         self._FlatStructure.Stiffener.t = self._FlatStructure.Plate.t
         self._FlatStructure.Stiffener.span = self._FlatStructure.Plate.span
@@ -549,6 +568,7 @@ class FlatStru():
         :return: minium dimensions and actual dimensions for the current structure in mm/mm^2/mm^3
         :rtype: dict
         '''
+        self._apply_plate_spacing()
         min_pl_thk = self.Plate.get_dnv_min_thickness(design_pressure_kpa=self._FlatStructure.lat_press * 1000)
         min_sec_mod = self.Stiffeners.get_dnv_min_section_modulus(
             design_pressure_kpa=self._FlatStructure.lat_press * 1000) * 1000**3

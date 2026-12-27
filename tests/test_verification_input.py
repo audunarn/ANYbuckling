@@ -94,3 +94,42 @@ def test_a3_girder_support_is_kept():
     assert sniped != _results(build())['Girder']
     panel.set_buckling_parameters()
     assert _results(panel)['Girder'] == sniped
+
+
+# ---------------------------------------------------------------- A4 stiffener spacing
+
+@pytest.mark.parametrize('method', [SA, RP])
+def test_a4_omitted_stiffener_spacing_is_the_plate_spacing(method):
+    omitted = _results(_flat(s=800, x=145, stf_spacing=None, method=method))
+    repeated = _results(_flat(s=800, x=145, method=method))
+    assert omitted == repeated
+
+
+def test_a4_omitted_spacing_follows_later_plate_geometry():
+    panel = _flat(s=600, stf_spacing=None)
+    panel.set_plate_geometry(spacing=800, thickness=10, span=3000)
+    assert _uf(panel) == _uf(_flat(s=800))
+    assert panel.get_special_provisions_results() == _flat(s=800).get_special_provisions_results()
+    assert panel.Stiffeners.spacing == pytest.approx(800)
+
+
+@pytest.mark.parametrize('method', [SA, RP])
+def test_a4_differing_spacing_warns_and_uses_the_plate_spacing(method):
+    panel = _flat(s=800, stf_spacing=600, method=method)
+    with pytest.warns(UserWarning, match=r'600.*800') as record:
+        result = panel.get_buckling_results()
+    assert len([w for w in record if issubclass(w.category, UserWarning)]) == 1
+    assert result == _results(_flat(s=800, method=method))
+
+
+def test_a4_special_provisions_use_the_plate_spacing():
+    panel = _flat(s=800, stf_spacing=600, p=0.1)
+    with pytest.warns(UserWarning, match=r'600.*800'):
+        result = panel.get_special_provisions_results()
+    assert result == _flat(s=800, p=0.1).get_special_provisions_results()
+
+
+def test_a4_equal_spacing_does_not_warn():
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UserWarning)
+        _flat(s=800).get_buckling_results()
