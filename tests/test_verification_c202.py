@@ -241,3 +241,23 @@ def test_v20_explicit_millimetres_for_a_small_cone():
         forces=[0] * 6, shell_t=2, shell_radius=50, shell_lenght_l=80, length_unit='mm', geometry=9,
         CylinderAndCurvedPlate=CylinderAndCurvedPlate, conical=True, psd=-0.2, cone_alpha=0)
     assert (res[0], res[4]) == pytest.approx((-2.5, -5.0))
+
+
+# ---------------------------------------------------------------------------------------------------------
+# V21: the limits in 3.10 are inclusive, and the messages state the limit in the right direction
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('sec', [Sec(120, 10, 0, 0, 'FB'), Sec(405, 10, 250, 10)])
+def test_v21_proportions_exactly_at_the_limit_are_accepted(sec):
+    # E/fy = 900: h <= 0.4*10*30 = 120 (3.10.6), h <= 1.35*10*30 = 405 (3.10.7), bf <= 0.4*10*30 = 120 (3.10.8)
+    c = build(FULL[1], S=sec, fy=230, e=207000)
+    c.set_stresses(sasd=-10)
+    assert c.get_buckling_results()['Stiffener check']['longitudinal'] is True
+
+
+def test_v21_message_states_an_upper_limit():
+    c = build(FULL[2], l=2000, R=Sec(240, 10, 100, 16, 'L'))
+    c.set_stresses(sasd=-10)
+    res = c.get_buckling_results()
+    # (3.10.5): ef/tw = 45/10 = 4.5, limit rf Aw/(3 h Af) = 1734*2400/(3*240*1600) = 3.6125
+    assert res['Stiffener check']['ring stiffener'] is False
+    assert 'ef/tw <= 3.6' in res['Stiffener check detailed']['ring stiffener']

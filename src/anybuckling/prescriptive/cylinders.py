@@ -1370,7 +1370,7 @@ class CylinderAndCurvedPlate():
         for idx in [0,1]:
 
             if Iy[idx] > 0:
-                uf_moment_of_inertia.append(9.999 if fr_used[idx] < 2*shRsd[idx] else IR[idx]/Iy[idx])
+                uf_moment_of_inertia.append(9.999 if fr_used[idx] <= 2*shRsd[idx] else IR[idx]/Iy[idx])
             else:
                 uf_moment_of_inertia.append(0)
 
@@ -2015,18 +2015,18 @@ class CylinderAndCurvedPlate():
         # print(hw_div_tw , '<', req_hw_div_tw)
         # print(ef_div_tw , '<', ef_div_tw_req)
 
-        chk1 = stf_req_h>np.array([np.nan if self._LongStf is None else self._LongStf.hw,
+        chk1 = stf_req_h>=np.array([np.nan if self._LongStf is None else self._LongStf.hw,
                                   np.nan if self._RingStf is None else self._RingStf.hw,
                                   np.nan if self._RingFrame is None else self._RingFrame.hw])
         chk1 = [np.nan if np.isnan(val) else chk1[idx] for idx, val in enumerate(stf_req_h)]
 
-        chk2 = stf_req_b > bf
+        chk2 = stf_req_b >= bf
         chk2 = [np.nan if np.isnan(val) else chk2[idx] for idx, val in enumerate(stf_req_b)]
 
-        chk3= hw_div_tw < req_hw_div_tw
+        chk3= hw_div_tw <= req_hw_div_tw
         chk3 = [np.nan if np.isnan(val) else chk3[idx] for idx, val in enumerate(req_hw_div_tw)]
 
-        chk4 = ef_div_tw < ef_div_tw_req
+        chk4 = ef_div_tw <= ef_div_tw_req
         chk4 = [np.nan if np.isnan(val) else chk4[idx] for idx, val in enumerate(ef_div_tw_req)]
 
         provide_data['stiffener check'] = {'longitudinal':all([chk1[0], chk2[0]]),
@@ -2035,22 +2035,22 @@ class CylinderAndCurvedPlate():
                                            'ring frame': None if self._RingFrame is None else
                                            True}
                                            #all([chk1[2],chk2[2],chk3[1],chk4[1]])} SKIP check for girders
-        provide_data['stiffener check detailed'] = {'longitudinal':'Web height < ' + str(round(stf_req_h[0],1)) if not chk1[0]
-        else '' + ' ' + 'flange width < ' +str(round(stf_req_b[0],1)) if not chk2[0] else ' ',
+        provide_data['stiffener check detailed'] = {'longitudinal':'Web height <= ' + str(round(stf_req_h[0],1)) if not chk1[0]
+        else '' + ' ' + 'flange width <= ' +str(round(stf_req_b[0],1)) if not chk2[0] else ' ',
                                                    'ring stiffener': None if self._RingStf is None
-                                                   else 'Web height < ' + str(round(stf_req_h[1],1)) if not chk1[1]
-                                                   else '' + ' ' + 'flange width < ' +str(round(stf_req_b[1],1)) if not chk2[1]
-                                                   else ' '  + ' ' + 'hw/tw >= ' + str(round(req_hw_div_tw[0],1))
+                                                   else 'Web height <= ' + str(round(stf_req_h[1],1)) if not chk1[1]
+                                                   else '' + ' ' + 'flange width <= ' +str(round(stf_req_b[1],1)) if not chk2[1]
+                                                   else ' '  + ' ' + 'hw/tw <= ' + str(round(req_hw_div_tw[0],1))
                                                    if not chk3[0]
-                                                   else ''+ ' ' + 'ef/tw >= ' + str(round(ef_div_tw_req[0],1))
+                                                   else ''+ ' ' + 'ef/tw <= ' + str(round(ef_div_tw_req[0],1))
                                                    if not chk4[0]
                                                    else '',
                                                    'ring frame': None if self._RingFrame is None
-                                                   else  'Web height < ' + str(round(stf_req_h[2],1)) if not chk1[2]
-                                                   else '' + ' ' + 'flange width < ' +str(round(stf_req_b[2],1)) if not chk2[2]
-                                                   else ' '  + ' ' + 'hw/tw >= ' + str(round(req_hw_div_tw[1],1))
+                                                   else  'Web height <= ' + str(round(stf_req_h[2],1)) if not chk1[2]
+                                                   else '' + ' ' + 'flange width <= ' +str(round(stf_req_b[2],1)) if not chk2[2]
+                                                   else ' '  + ' ' + 'hw/tw <= ' + str(round(req_hw_div_tw[1],1))
                                                    if not chk3[1]
-                                                   else ''+ ' ' + 'ef/tw >= ' + str(round(ef_div_tw_req[1],1))
+                                                   else ''+ ' ' + 'ef/tw <= ' + str(round(ef_div_tw_req[1],1))
                                                    if not chk4[1]
                                                    else ''}
 
