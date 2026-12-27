@@ -66,10 +66,13 @@ not covered, and neither is the web at supports and other points where a force i
   part of the member in which the moment keeps its sign is checked with its own largest moment and its own length. The
   length is not extended beyond an end, because the neighbouring span is unknown. The factor is 1.0 when half the
   flange width is at most 1/50 of that length. The whole section is then reduced by the factor, also for
-  the axial force, and by its square for bending of an I-section about z. This is at least as severe as an exact
-  reduction of the flanges, and most of all for short members with a large axial force. A moment below 5 % of the largest one in
+  the axial force, and by its square for bending of an I-section about z. This increases the usage factor at least as
+  much as an exact reduction of the flanges, and most of all for short members with a large axial force. A moment below 5 % of the largest one in
   the member, in a part of its own, may instead be carried by the web alone, with the flanges in axial stress only.
   Otherwise a very small moment of opposite sign at an end would give a very short part and a meaningless result.
+* The rule for thin webs, (8.1) of EN 1993-1-5, applies when a flange is compressed. In tension with bending, this is
+  judged from the bending stress increased for shear lag and the axial stress of the gross section. Members whose
+  flanges are only just in tension may therefore be refused.
 * The torsion constant of rolled sections uses own finite-difference results for the junction of web and flange. It is
   below the exact value: by 0.4 to 1 % for ordinary proportions, and by a few per cent for very stocky sections. It is
   also up to 3 % below published tables, whose usual expression is too high for large root radii. For the other
@@ -86,8 +89,10 @@ not covered, and neither is the web at supports and other points where a force i
   L/1000. 324 cases, of which 60 are refused as class 4. For members that fail by buckling, the
   largest of the usage factors for the plane of bending lies between 0.98 and 1.59 at the failure load of the model, so the standard is mostly on the safe side.
 * `docs/review/checks/verify_members_shear_lag.py`: the increase from shear lag against exact capacities of sections with
-  reduced flanges, for 1000 random I-sections and boxes. The rule is never below the exact increase by more than the
-  resolution of the fibres (0.1 %), and up to 18 % above it.
+  reduced flanges, for 1000 random I-sections and boxes with constant moments. The rule gives 1.00 to 1.21 times
+  the exact usage factor, never less. This is
+  about the rule for shear lag alone. The deviation of (6.36) to (6.40) described below comes in addition, with and
+  without shear lag.
 * Equations (6.36) to (6.40) give no reduction of the plastic moment for a small axial force. At a fixed axial force
   they allow up to 8 % more than the exact plastic moment in the sections of the script (box 300 x 200 x 12,
   N/Npl = 0.25), and nearly 9 % in a square box. This is a property of the standard, and the code follows it.

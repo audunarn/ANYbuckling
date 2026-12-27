@@ -281,8 +281,10 @@ def _shear_lag(half_width, start, end, q, length):
         top, root = -b / (2 * a), b * b - 4 * a * c
         if 0 < top < 1:
             peaks.append((top, c - b * b / (4 * a)))
-        if abs(root) <= 1e-6 * abs(a):                      # the diagram touches zero, within 1e-6 of the largest moment
-            zeros = [top]
+        rounding = 1e-12 * abs(a)
+        if -rounding < root < 1e-6 * abs(a):                # the diagram just touches zero: make the parts beside it shorter
+            half = math.sqrt(max(root, 0.0) + rounding) / 2 / abs(a)
+            zeros = [top - half, top + half]
         elif root > 0:
             half = -(b + math.copysign(math.sqrt(root), b)) / 2
             zeros = [half / a] + ([c / half] if half != 0 else [])

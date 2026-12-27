@@ -504,6 +504,19 @@ def test_moment_that_only_just_reaches_zero():
     assert r.steps['shear lag y'] == pytest.approx(52000 / max(parts), rel=1e-3)
 
 
+def test_two_zeros_close_together():
+    '''Each end part ends at its own zero, 0.2499012 m from the end. That puts it just beyond 0.7 in Table 3.1.'''
+    s = MemberSection.welded_i(.30, .34995, .016, .020)
+    r = run(s, L=.5, My=(1000, 1000), Mz=(23500, 23500), qz=-32000.005, load_height=0.0, torsionally_restrained=True)
+    assert r.steps['shear lag y'] == pytest.approx(1 / (8.6 * .174975 / .249901179) ** (.174975 / .249901179), rel=1e-6)
+    assert r.uf == pytest.approx(1.006162, abs=2e-5)
+
+
+def test_nearly_constant_moment_has_no_zero():
+    for q in (1e-9, -1e-9, 1e-3, -1e-3):
+        assert run(HEB200, L=2.0, My=(5e4, 5e4), qz=q, load_height=0.0).steps['shear lag y'] == pytest.approx(lag(.1, 2.0))
+
+
 def test_shear_lag_just_above_its_limit():
     s = MemberSection.welded_i(.16, .80, .003, .035)
     r = run(s, L=19.9, qz=-2500, load_height=0.0, torsionally_restrained=True)
