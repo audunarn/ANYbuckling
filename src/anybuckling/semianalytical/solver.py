@@ -32,6 +32,7 @@ from typing import Any, Iterable, Iterator, Mapping, MutableMapping, Sequence
 
 import numpy as np
 from scipy import sparse
+from scipy.linalg import cho_factor, cho_solve
 
 try:
     from numba import njit
@@ -289,14 +290,8 @@ class S3SolverConfig:
     # Load-factor step; the continuation also limits every step relative to the
     # local elastic factor and the current load, see ``_next_load_step``.
     initial_load_step: float = 0.05
-    load_step_growth: float = 1.08
-    max_load_step: float = 1.5
-    min_load_step: float = 1.0e-4
-    load_step_cutback: float = 0.5
-    max_load_step_cutbacks: int = 12
-    use_accelerated_s3_continuation: bool = False
-    continuation_refinement_tolerance: float = 1.0e-5
-    continuation_refinement_max_iterations: int = 10
+    load_step_growth: float = 2.0
+    max_load_step: float | None = None
     newton_max_iterations: int = 40
     newton_tolerance: float = 1.0e-7
     min_aspect_ratio: float = 0.15
@@ -3385,89 +3380,133 @@ def _assign_family_imperfections(
     return updated
 
 
-def _with_shear_critical_imperfection(
+# Elastic modes within this fraction of the lowest factor are all used as shape
+# of the plate imperfection; the highest usage factor counts.  Modes tie
+# exactly at some aspect ratios (sqrt(2), sqrt(6), ...), where round-off would
+# select one of them.  The value is a choice: a mode just above it is ignored.
+CRITICAL_MODE_MARGIN = 0.01
+# The critical mode gives the shape of the plate imperfection up to an elastic
+# factor of this many times the yield factor.  At higher factors buckling is
+# irrelevant (at yield it enlarges the imperfection by about 1 %) and the
+# shape goes over into the fundamental one, so that it is continuous when the
+# compression or shear that defines the critical mode vanishes.
+CRITICAL_MODE_YIELD_RANGE = 100.0
+
+
+def _plate_imperfection_shapes(
     panel: S3PanelInput | U3PanelInput,
-    modes: list[RitzMode],
+    modes: Sequence[RitzMode],
     family: str,
     amplitude: float,
-) -> list[RitzMode]:
-    """Give a plate family the shape of its critical mode under shear.
+) -> list[np.ndarray]:
+    """Return the plate imperfections to be solved, one entry per mode, the critical one first.
 
-    Without shear the critical mode is one sine product, which
-    :func:`_assign_family_imperfections` already selects.  Shear couples the
-    sine products, so the critical mode is inclined; a single product then
-    excites it only weakly and the first-yield load is overestimated.  The
-    eigenvector of the coupled problem is scaled to the tolerance amplitude at
-    its largest deflection (DNV-CG-0128 Sec.6: imperfections in the critical
-    eigenmode).
+    DNV-CG-0128 Sec.6: imperfections in the critical eigenmode, here scaled to
+    the tolerance amplitude at the largest deflection.  Without shear a mode
+    is one sine product.  Shear couples products of equal parity of ``m + n``,
+    so the critical mode is inclined; a single product then excites it only
+    weakly and the first-yield load is overestimated.  All modes within
+    ``CRITICAL_MODE_MARGIN`` of the lowest factor are returned.  Without
+    compression and shear the fundamental shape is used, see also
+    ``CRITICAL_MODE_YIELD_RANGE``.
     """
 
-    if abs(panel.shear_stress) * panel.plate_thickness <= EPS or amplitude <= EPS:
-        return modes
-    indices = [index for index, mode in enumerate(modes) if mode.family == family]
-    if len(indices) < 2:
-        return modes
+    count = len(modes)
+    indices = np.asarray([index for index, mode in enumerate(modes) if mode.family == family])
+    if not len(indices) or amplitude <= 0.0:
+        return [np.zeros(count)]
     family_modes = [modes[index] for index in indices]
-    geometric, coupling = _ritz_geometric_matrix(panel, family_modes)
-    if coupling["coupled_terms"] == 0:
-        return modes
-    scale = 1.0 / np.sqrt(np.asarray([mode.linear_stiffness for mode in family_modes]))
-    eigenvalues, vectors = np.linalg.eigh(geometric * scale[:, None] * scale[None, :])
-    if eigenvalues[-1] <= EPS:
-        return modes
-    shape = scale * vectors[:, -1]
+    linear = np.asarray([mode.linear_stiffness for mode in family_modes])
     m = np.asarray([mode.m for mode in family_modes])
     n = np.asarray([mode.n for mode in family_modes])
-    x = np.linspace(0.0, 1.0, 8 * int(m.max()) + 1)
-    y = np.linspace(0.0, 1.0, 8 * int(n.max()) + 1)
-    deflection = np.sin(math.pi * np.outer(x, m)) @ (
-        shape[:, None] * np.sin(math.pi * np.outer(n, y))
+    fundamental = np.zeros(len(indices))
+    fundamental[int(np.argmin(linear))] = 1.0
+    geometric, coupling = _ritz_geometric_matrix(panel, family_modes)
+    scale = 1.0 / np.sqrt(linear)
+    scaled = geometric * scale[:, None] * scale[None, :]
+    critical: list[tuple[float, np.ndarray]] = []
+    if coupling["coupled_terms"]:
+        for parity in (0, 1):
+            group = np.nonzero((m + n) % 2 == parity)[0]
+            if not len(group):
+                continue
+            values, vectors = np.linalg.eigh(scaled[np.ix_(group, group)])
+            for value, vector in zip(values, vectors.T):
+                shape = np.zeros(len(indices))
+                shape[group] = scale[group] * vector
+                critical.append((float(value), shape))
+    else:
+        critical = [(float(value), unit) for value, unit in zip(np.diagonal(scaled), np.eye(len(indices)))]
+    # The inverse of the largest value is the lowest elastic factor.
+    largest = max(value for value, _ in critical)
+    nominal = max(
+        _stress_von_mises(axial, transverse, panel.shear_stress)
+        for axial in _axial_edge_stresses(panel)
+        for transverse in (panel.transverse_stress_1, panel.transverse_stress_2)
     )
-    peak = float(deflection.flat[int(np.argmax(np.abs(deflection)))])
-    updated = list(modes)
-    for index, value in zip(indices, shape * (amplitude / peak)):
-        updated[index] = replace(updated[index], imperfection=float(value))
-    return updated
+    share = 0.0
+    if nominal > 0.0 and largest > 0.0:
+        share = min(1.0, CRITICAL_MODE_YIELD_RANGE * panel.yield_stress_plate / nominal * largest)
+    if share <= 0.0:
+        shapes = [fundamental]
+    else:
+        lowest = largest / (1.0 + CRITICAL_MODE_MARGIN) * (1.0 - 1.0e-9)
+        selected = sorted((item for item in critical if item[0] >= lowest), key=lambda item: -item[0])
+        shapes = []
+        for _, shape in selected:
+            if coupling["coupled_terms"]:
+                x = np.linspace(0.0, 1.0, 8 * int(m.max()) + 1)
+                y = np.linspace(0.0, 1.0, 8 * int(n.max()) + 1)
+                deflection = np.sin(math.pi * np.outer(x, m)) @ (
+                    shape[:, None] * np.sin(math.pi * np.outer(n, y))
+                )
+                shape = shape / float(deflection.flat[int(np.argmax(np.abs(deflection)))])
+            if share >= 1.0 or np.array_equal(shape, fundamental):
+                shapes.append(shape)
+            else:
+                # The sign of an eigenvector is arbitrary: both are used.
+                shapes.append((1.0 - share) * fundamental + share * shape)
+                shapes.append((1.0 - share) * fundamental - share * shape)
+    result = []
+    for shape in shapes:
+        full = np.zeros(count)
+        full[indices] = amplitude * shape
+        result.append(full)
+    return result
 
 
-def _with_imperfection_sign(modes: list[RitzMode], family: str, sign: float) -> list[RitzMode]:
-    if sign > 0.0:
-        return modes
+def _with_plate_imperfection(modes: Sequence[RitzMode], imperfection: Sequence[float]) -> list[RitzMode]:
+    """Add the imperfection (one value per mode; empty: none) to the modes."""
+
+    if not len(imperfection):
+        return list(modes)
     return [
-        replace(mode, imperfection=-mode.imperfection)
-        if mode.family == family and mode.imperfection != 0.0
-        else mode
-        for mode in modes
+        mode if value == 0.0 else replace(mode, imperfection=mode.imperfection + float(value))
+        for mode, value in zip(modes, imperfection)
     ]
 
 
 def _opposite_imperfection_differs(
     panel: S3PanelInput | U3PanelInput,
     modes: Sequence[RitzMode],
+    imperfection: Sequence[float],
 ) -> bool:
     """Return whether the plate imperfection of opposite sign is another problem.
 
-    The sign of the production imperfection is unknown.  It is immaterial
+    ``imperfection`` is the production imperfection alone; ``modes`` give the
+    other initial deflections.  Its sign is unknown.  It is immaterial
     when a mirror image of the panel in x or y (or both, or the reversal of
     all deflections) has the same loads and all other deflections, and only
     the plate imperfection reversed.  Lateral pressure acts to one side, the
     stiffener bow of the S3 panel fixes a direction of its own, shear changes
     sign under a single mirror, and unequal ends exclude the mirror in that
-    direction.  A (1, 1) imperfection adds to the pressure deflection, so its
-    opposite is always milder.
+    direction.
     """
 
-    family = "local" if isinstance(panel, S3PanelInput) else "plate"
-    imperfect = [mode for mode in modes if mode.family == family and mode.imperfection != 0.0]
+    imperfect = [mode for mode, value in zip(modes, imperfection) if value != 0.0]
     if not imperfect:
         return False
     pressure = panel.pressure > 0.0
-    largest = max(imperfect, key=lambda mode: abs(mode.imperfection))
-    if pressure and largest.m == 1 and largest.n == 1:
-        return False
-    if isinstance(panel, S3PanelInput) and pressure:
-        # The (1, 1) entry then carries the pressure deflection as well.
-        imperfect = [mode for mode in imperfect if (mode.m, mode.n) != (1, 1)] or [largest]
     bows = [mode for mode in modes if mode.family == "global-cylindrical" and mode.imperfection != 0.0]
     axial = _axial_edge_stresses(panel)
     uniform_x = panel.transverse_stress_1 == panel.transverse_stress_2
@@ -3539,16 +3578,13 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 # first-yield usage factor by less than 0.5 %, so that the result does not
 # jump at the limit.
 SLENDER_PLATE_BASIS = (
-    (50.0, 3, 1, 4),
-    (80.0, 4, 2, 7),
+    (45.0, 3, 1, 4),
+    (65.0, 4, 2, 7),
     (110.0, 5, 2, 9),
 )
 # Up to 140 t the usage factor is at most 1 % below the one with
 # (7 a/b + 2) x 13 half-waves, above it up to 2.4 % (pure shear at 200 t).
 VERY_SLENDER_PLATE_RATIO = 140.0
-# Above this the load path is followed for both signs of the plate imperfection;
-# below, the opposite sign is first checked at the capacity found.
-OPPOSITE_SIGN_PATH_SLENDERNESS = 80.0
 # Plates above 200 t are outside the range of validity in the PULS manual.
 MAX_SHORT_SIDE_SLENDERNESS = 200.0
 
@@ -3630,8 +3666,14 @@ def build_ritz_modes(
     section: S3SectionProperties,
     config: S3SolverConfig,
     global_stiffness_scale: float = 1.0,
-    imperfection_sign: float = 1.0,
+    plate_imperfection: Sequence[float] | None = None,
 ) -> list[RitzMode]:
+    """Return the S3 modes.
+
+    ``plate_imperfection`` (one value per mode) defaults to the first shape of
+    :func:`_plate_imperfection_shapes`.
+    """
+
     modes: list[RitzMode] = []
     global_pressure_share = (
         0.0
@@ -3750,15 +3792,15 @@ def build_ritz_modes(
     modes = _assign_family_imperfections(
         modes,
         {
-            "local": config.plate_imperfection_breadth_fraction * panel.width,
             "global-cylindrical": config.stiffener_imperfection_length_fraction
             * panel.length,
         },
     )
-    modes = _with_shear_critical_imperfection(
-        panel, modes, "local", config.plate_imperfection_breadth_fraction * panel.width
-    )
-    modes = _with_imperfection_sign(modes, "local", imperfection_sign)
+    if plate_imperfection is None:
+        plate_imperfection = _plate_imperfection_shapes(
+            panel, modes, "local", config.plate_imperfection_breadth_fraction * panel.width
+        )[0]
+    modes = _with_plate_imperfection(modes, plate_imperfection)
     # The pressure-induced extra local deflection keeps its own symmetric
     # long-wave shape: it adds to the fundamental (1,1) local mode rather than
     # to whichever local mode is elastically critical.
@@ -3788,7 +3830,7 @@ def _isotropic_plate_stiffness(panel: U3PanelInput | S3PanelInput) -> Orthotropi
 def build_u3_ritz_modes(
     panel: U3PanelInput,
     config: S3SolverConfig,
-    imperfection_sign: float = 1.0,
+    plate_imperfection: Sequence[float] | None = None,
 ) -> list[RitzMode]:
     """Return the plate-only Rayleigh-Ritz modes used by the U3 solver."""
 
@@ -3819,9 +3861,9 @@ def build_u3_ritz_modes(
                 )
             )
     amplitude = config.plate_imperfection_breadth_fraction * min(panel.length, panel.width)
-    modes = _assign_family_imperfections(modes, {"plate": amplitude})
-    modes = _with_shear_critical_imperfection(panel, modes, "plate", amplitude)
-    return _with_imperfection_sign(modes, "plate", imperfection_sign)
+    if plate_imperfection is None:
+        plate_imperfection = _plate_imperfection_shapes(panel, modes, "plate", amplitude)[0]
+    return _with_plate_imperfection(modes, plate_imperfection)
 
 
 def _elastic_shear_modes(
@@ -4058,14 +4100,7 @@ def _build_ritz_runtime(
 ) -> RitzRuntime:
     geometric, coupling = _ritz_geometric_matrix(panel, modes)
     max_delta = np.asarray(
-        [
-            max(
-                1.0,
-                0.10 / max(mode.kx, mode.ky, EPS),
-            )
-            for mode in modes
-        ],
-        dtype=float,
+        [max(panel.plate_thickness, 0.10 / max(mode.kx, mode.ky)) for mode in modes], dtype=float
     )
     membrane = _cached_membrane_field(
         modes,
@@ -5286,28 +5321,9 @@ def elastic_u3_buckling_factors(
     }
 
 
-def _limit_newton_delta(
-    modes: Sequence[RitzMode],
-    amplitudes: np.ndarray,
-    delta: np.ndarray,
-    runtime: RitzRuntime | None = None,
-) -> np.ndarray:
-    limited = delta.copy()
-    if runtime is not None:
-        max_delta_values = np.maximum(runtime.max_delta, 0.5 * np.abs(amplitudes))
-        mask = np.abs(limited) > max_delta_values
-        if np.any(mask):
-            limited[mask] = np.sign(limited[mask]) * max_delta_values[mask]
-        return limited
-    for index, mode in enumerate(modes):
-        max_delta = max(
-            1.0,
-            0.5 * abs(float(amplitudes[index])),
-            0.10 / max(mode.kx, mode.ky, EPS),
-        )
-        if abs(float(limited[index])) > max_delta:
-            limited[index] = math.copysign(max_delta, float(limited[index]))
-    return limited
+def _limit_newton_delta(amplitudes: np.ndarray, delta: np.ndarray, runtime: RitzRuntime) -> np.ndarray:
+    largest = np.maximum(runtime.max_delta, 0.5 * np.abs(amplitudes))
+    return np.clip(delta, -largest, largest)
 
 
 def _solve_equilibrium_amplitudes_python(
@@ -5349,7 +5365,6 @@ def _solve_equilibrium_amplitudes_python(
             float(np.max(np.abs(force))),
             float(np.max(np.abs(linear_response))),
             float(np.max(np.abs(nonlinear_response))),
-            1.0,
         )
         if float(np.max(np.abs(residual))) <= config.newton_tolerance * scale:
             if membrane is not None:
@@ -5367,7 +5382,7 @@ def _solve_equilibrium_amplitudes_python(
             delta = np.linalg.solve(tangent, -residual)
         except np.linalg.LinAlgError:
             delta = np.linalg.lstsq(tangent, -residual, rcond=None)[0]
-        delta = _limit_newton_delta(modes, q, delta, runtime)
+        delta = _limit_newton_delta(q, delta, runtime)
         q += delta
         if not np.all(np.isfinite(q)):
             return list(previous_amplitudes), False, iteration
@@ -5407,13 +5422,11 @@ def solve_equilibrium_amplitudes(
 
 GLOBAL_STABILITY_FAMILIES = ("global", "global-cylindrical")
 # Load-step limits (numerical, not calibrated): at least five steps up to the
-# local elastic factor and ten per e-fold of load beyond it, and the first
-# failure located within 0.02 % of the load.
+# local elastic factor and ten per e-fold of load beyond it, and the relative
+# accuracy of the first-yield load.
 LOAD_STEP_ELASTIC_FRACTION = 0.2
 LOAD_STEP_GROWTH_FRACTION = 0.1
-DEEP_POSTBUCKLING_RATIO = 4.0
-SMALL_LOAD_YIELD_FACTOR = 20.0
-FAILURE_LOAD_TOLERANCE = 2.0e-4
+FAILURE_LOAD_TOLERANCE = 1.0e-8
 
 
 def _path_reference(
@@ -5423,12 +5436,7 @@ def _path_reference(
 ) -> dict[str, Any]:
     """Return the load factors that set the step size and the range of the path.
 
-    ``deep`` marks plating whose nominal yield factor exceeds
-    ``DEEP_POSTBUCKLING_RATIO`` times the local elastic factor (plate
-    slenderness above 2).  Both quantities scale with the inverse of the
-    applied load, so the flag is a panel property.  ``small_load`` marks applied
-    loads so small that the configured steps do not reach yield in a
-    reasonable number.  ``load_range`` ends beyond yield of the plate.
+    ``load_range`` ends beyond yield of the plate.
     """
 
     nominal = _stress_von_mises(
@@ -5445,42 +5453,35 @@ def _path_reference(
     return {
         "elastic_factor": elastic_factor,
         "yield_factor": yield_factor,
-        "deep": elastic_factor is not None and yield_factor > DEEP_POSTBUCKLING_RATIO * elastic_factor,
-        "small_load": yield_factor > SMALL_LOAD_YIELD_FACTOR,
         # The von Mises stress is convex, so its peak is not below the value of
         # the mean membrane stresses, which are the applied ones: yield is
-        # reached before the mean stress yields.
+        # reached before the mean stress yields.  Without a mean stress
+        # (opposite stresses at the ends) the largest stress sets the range.
         "load_range": max(
             config.max_load_factor,
-            1.01 * panel.yield_stress_plate / nominal if nominal > EPS else 0.0,
+            min(
+                1.01 * panel.yield_stress_plate / nominal if nominal > 0.0 else math.inf,
+                100.0 * yield_factor,
+            ),
         ),
     }
 
 
-def _next_load_step(
-    current_step: float,
-    load_factor: float,
-    reference: Mapping[str, Any],
-    cutbacks: int,
-) -> float:
-    """Return a step that follows the path through local buckling.
+def _next_load_step(current_step: float, load_factor: float, reference: Mapping[str, Any]) -> float:
+    """Return the largest step allowed from this load.
 
-    A step that is large compared with the elastic factor starts Newton beyond
-    the bifurcation, where it finds the unstable, nearly flat branch.  Slender
-    plating (``deep``) can jump between buckling modes, so its steps are taken
-    from the panel alone: the path is then the same for every load level.  So
-    are the steps for a small applied load.
+    ``current_step`` starts at the configured value and grows; the limit comes
+    from the panel, so the path beyond the first steps is the same for every
+    level of the applied loads.
     """
 
-    if reference["elastic_factor"] is None and not reference["small_load"]:
-        return current_step
     scale = min(
         value for value in (reference["elastic_factor"], reference["yield_factor"]) if value is not None
     )
-    limit = max(LOAD_STEP_ELASTIC_FRACTION * scale, LOAD_STEP_GROWTH_FRACTION * load_factor)
-    if (reference["deep"] or reference["small_load"]) and cutbacks == 0:
-        return limit
-    return min(current_step, limit)
+    return min(
+        current_step,
+        max(LOAD_STEP_ELASTIC_FRACTION * scale, LOAD_STEP_GROWTH_FRACTION * load_factor),
+    )
 
 
 def _refine_failure_load(
@@ -5493,42 +5494,35 @@ def _refine_failure_load(
 ) -> float:
     """Return the load at which ``evaluate(load)`` reaches ``limit``.
 
-    ``lower`` is a passing and ``upper`` a failing load.  The linear
-    interpolation between them is accepted when the ratio evaluated there puts
-    the root within ``FAILURE_LOAD_TOLERANCE`` (secant from the passing load);
-    otherwise the bracket is narrowed.  An infinite ratio (loss of global stability, or a column moment beyond its
-    elastic load) has no slope and is bisected.  A jump across the limit
-    returns the last passing load.
+    ``lower`` is a passing and ``upper`` a failing load of one certified step,
+    between which the ratio is continuous.  Bracketed secant (Illinois).  An
+    infinite ratio (a column moment beyond its elastic load) has no slope and
+    is bisected.
     """
 
-    tolerance = FAILURE_LOAD_TOLERANCE
-    for _ in range(60):
-        if math.isfinite(upper_ratio):
-            trial = _interpolate_capacity(lower, lower_ratio, upper, upper_ratio, limit)
+    low, high = lower_ratio - limit, upper_ratio - limit
+    side = 0
+    trial = lower
+    for _ in range(100):
+        if upper - lower <= FAILURE_LOAD_TOLERANCE * upper:
+            break
+        if math.isfinite(high):
+            trial = lower - low * (upper - lower) / (high - low)
+            # Inside the bracket also after round-off.
+            trial = min(max(trial, lower + 1.0e-3 * (upper - lower)), upper - 1.0e-3 * (upper - lower))
         else:
             trial = 0.5 * (lower + upper)
-        if upper - lower <= tolerance * upper:
-            return lower
-        # Keep the trial inside the bracket so that every pass narrows it.
-        margin = 0.25 * tolerance * upper
-        inner = min(max(trial, lower + margin), upper - margin)
-        ratio = evaluate(inner)
-        if inner == trial and math.isfinite(ratio) and ratio > lower_ratio:
-            slope = (ratio - lower_ratio) / (trial - lower)
-            if abs(ratio - limit) <= slope * tolerance * trial:
-                return trial
-        width = upper - lower
-        if ratio >= limit:
-            upper, upper_ratio = inner, ratio
+        gap = evaluate(trial) - limit
+        if abs(gap) <= FAILURE_LOAD_TOLERANCE * limit:
+            return trial
+        if gap >= 0.0:
+            upper, high = trial, gap
+            low *= 0.5 if side > 0 else 1.0
+            side = 1
         else:
-            lower, lower_ratio = inner, ratio
-        if upper - lower > 0.5 * width:
-            middle = 0.5 * (lower + upper)
-            ratio = evaluate(middle)
-            if ratio >= limit:
-                upper, upper_ratio = middle, ratio
-            else:
-                lower, lower_ratio = middle, ratio
+            lower, low = trial, gap
+            high *= 0.5 if side < 0 else 1.0
+            side = -1
     return lower
 
 
@@ -5548,8 +5542,7 @@ def _solve_stable_equilibrium(
     converges to a minimum beyond an energy barrier: that is another buckled
     shape, and which one it finds depends on rounding.  A converged saddle is
     returned only when no minimum is found: the energy then falls without
-    limit, which the callers treat as loss of stability
-    (:func:`_continuation_stability_loss`).
+    limit, and the load path has no stable start.
     """
 
     amplitudes, converged, iterations = solve_equilibrium_amplitudes(
@@ -5562,7 +5555,7 @@ def _solve_stable_equilibrium(
         if _is_stable_state(runtime, midpoint, load_factor):
             return amplitudes, converged, iterations
     minimum = _minimize_potential_energy(
-        runtime, load_factor, previous_amplitudes, max(panel.length, panel.width)
+        runtime, load_factor, previous_amplitudes, max(panel.length, panel.width), panel.plate_thickness
     )
     if minimum is not None:
         stable = solve_equilibrium_amplitudes(panel, modes, load_factor, minimum, config, runtime)
@@ -5586,6 +5579,7 @@ def _minimize_potential_energy(
     load_factor: float,
     start: Sequence[float],
     deflection_limit: float,
+    plate_thickness: float,
 ) -> np.ndarray | None:
     """Descend from ``start`` to a stable equilibrium, or return None.
 
@@ -5622,8 +5616,8 @@ def _minimize_potential_energy(
             direction = scale * vectors[:, 0]
             direction = direction / np.max(np.abs(direction))
             trials = [
-                (energy(q + sign * amplitude * direction), sign * amplitude)
-                for amplitude in (0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0)
+                (energy(q + sign * share * plate_thickness * direction), sign * share * plate_thickness)
+                for share in (0.001, 0.003, 0.01, 0.03, 0.1, 0.3, 1.0)
                 for sign in (1.0, -1.0)
             ]
             lowest, amplitude = min(trials)
@@ -5692,53 +5686,6 @@ def _scaled_tangent(tangent: np.ndarray, runtime: RitzRuntime) -> np.ndarray:
     return tangent * scale[:, None] * scale[None, :]
 
 
-def _continuation_stability_loss(
-    modes: Sequence[RitzMode],
-    runtime: RitzRuntime,
-    amplitudes: Sequence[float],
-    load_factor: float,
-    previous_modes: Sequence[RitzMode],
-    previous_runtime: RitzRuntime,
-    previous_amplitudes: Sequence[float],
-    previous_load: float,
-) -> dict[str, Any] | None:
-    """Return a global loss-of-stability record for an accepted step, or None.
-
-    A converged state whose tangent stiffness is not positive definite lies on
-    an unstable branch.  :func:`_solve_stable_equilibrium` returns such a state
-    only when no stable one is found, so a change of the plate buckling mode
-    does not count.  The instability load is interpolated from the lowest
-    scaled tangent eigenvalue of the last stable step.
-    """
-
-    scaled = _scaled_tangent(_continuation_tangent(runtime, amplitudes, load_factor), runtime)
-    if _is_positive_definite(scaled):
-        return None
-    current = _lowest_tangent_mode(modes, scaled)
-    previous = _lowest_tangent_mode(
-        previous_modes,
-        _scaled_tangent(
-            _continuation_tangent(previous_runtime, previous_amplitudes, previous_load),
-            previous_runtime,
-        ),
-    )
-    upper = float(current["eigenvalue"])
-    lower = float(previous["eigenvalue"])
-    if lower > 0.0 and upper < 0.0:
-        estimate = previous_load + (load_factor - previous_load) * lower / (lower - upper)
-    else:
-        estimate = previous_load
-    return {
-        "load_factor": estimate,
-        "last_stable_load_factor": previous_load,
-        "first_unstable_load_factor": load_factor,
-        "lowest_scaled_eigenvalue": upper,
-        "previous_lowest_scaled_eigenvalue": lower,
-        "global_share": current["global_share"],
-        "dominant_mode": current["dominant_mode"],
-    }
-
-
 def _is_positive_definite(matrix: np.ndarray) -> bool:
     try:
         np.linalg.cholesky(0.5 * (matrix + matrix.T))
@@ -5747,22 +5694,712 @@ def _is_positive_definite(matrix: np.ndarray) -> bool:
     return True
 
 
-def _lowest_tangent_mode(
-    modes: Sequence[RitzMode],
-    scaled_tangent: np.ndarray,
+# ---------------------------------------------------------------------------------------------------------------------
+# Load path.  The equilibrium path is followed from the unloaded (pressure) state to the first of yield, limit point
+# (fold) and loss of stability at a bifurcation.  Every step between two states is certified, see
+# :func:`_certified_segment`, so that a limit point between them is not passed unseen.
+# ---------------------------------------------------------------------------------------------------------------------
+
+# A step is accepted when the cubic through both ends meets the equilibrium half-way within this part of the step ...
+PATH_MIDPOINT_TOLERANCE = 0.03
+# ... and Newton contracts from there by at least this factor (affine invariant Newton-Kantorovich test).
+PATH_CONTRACTION_LIMIT = 0.25
+# Smallest arc length relative to the size of the state.
+PATH_MIN_ARC = 1.0e-7
+PATH_MAX_STEPS = 3000
+# A limit point is located within this relative distance in load.
+LIMIT_POINT_TOLERANCE = 2.0e-5
+
+
+@dataclass
+class _PathState:
+    """A converged state; ``y`` are the amplitudes times the root of the linear stiffness."""
+
+    y: np.ndarray
+    load: float
+    tangent: np.ndarray
+    load_gradient: np.ndarray
+    lowest: float
+    vector: np.ndarray
+    negative: int
+
+
+@dataclass
+class _Segment:
+    """Two neighbouring states and the direction in which their distance is measured.
+
+    ``direction`` (one entry per amplitude and one for the load) gives the
+    parameter ``s = direction . (x - x_start)``, ``length`` its value at the
+    end; ``start_rate`` and ``end_rate`` are ``dx/ds``.
+    """
+
+    start: _PathState
+    end: _PathState
+    direction: np.ndarray
+    length: float
+    start_rate: np.ndarray
+    end_rate: np.ndarray
+
+    def point(self, s: float) -> np.ndarray:
+        """Return the cubic Hermite interpolation at ``s``."""
+
+        r = s / self.length
+        a = np.append(self.start.y, self.start.load)
+        b = np.append(self.end.y, self.end.load)
+        return (
+            (1.0 + 2.0 * r) * (1.0 - r) ** 2 * a
+            + r * r * (3.0 - 2.0 * r) * b
+            + self.length * (r * (1.0 - r) ** 2 * self.start_rate - r * r * (1.0 - r) * self.end_rate)
+        )
+
+    def load(self, s: float) -> float:
+        r = s / self.length
+        return (
+            (1.0 + 2.0 * r) * (1.0 - r) ** 2 * self.start.load
+            + r * r * (3.0 - 2.0 * r) * self.end.load
+            + self.length
+            * (r * (1.0 - r) ** 2 * float(self.start_rate[-1]) - r * r * (1.0 - r) * float(self.end_rate[-1]))
+        )
+
+    def load_maximum(self) -> float | None:
+        """Return the first ``s`` at which the load stops growing, or None."""
+
+        first, last = float(self.start_rate[-1]), float(self.end_rate[-1])
+        mean = (self.end.load - self.start.load) / self.length
+        # d load / d r = first + (6 mean - 4 first - 2 last) r + (3 first + 3 last - 6 mean) r^2
+        linear, square = 6.0 * mean - 4.0 * first - 2.0 * last, 3.0 * (first + last - 2.0 * mean)
+        if first <= 0.0:
+            return 0.0
+        roots = []
+        if abs(square) <= 1.0e-12 * (abs(first) + abs(last) + abs(mean)):
+            if linear < 0.0:
+                roots.append(-first / linear)
+        else:
+            discriminant = linear * linear - 4.0 * square * first
+            if discriminant >= 0.0:
+                q = -0.5 * (linear + math.copysign(math.sqrt(discriminant), linear))
+                roots.extend(([q / square] if square else []) + ([first / q] if q else []))
+        roots = [root for root in roots if 0.0 < root <= 1.0]
+        if roots:
+            return min(roots) * self.length
+        return self.length if last <= 0.0 else None
+
+    def at_load(self, load: float) -> float:
+        """Return ``s`` for a load between the ends of a segment with growing load."""
+
+        low, high = 0.0, self.length
+        for _ in range(60):
+            middle = 0.5 * (low + high)
+            if self.load(middle) < load:
+                low = middle
+            else:
+                high = middle
+        return 0.5 * (low + high)
+
+
+class _LoadPath:
+    """Equilibrium equations of the Ritz model with the load factor as an unknown.
+
+    ``(L(load) - load G) q + N(q + q0) = p + load G q0`` with the membrane
+    force ``N``.  In the S3 model the longitudinal stiffness of the global
+    modes falls with the load once the plating has buckled
+    (:func:`local_global_stiffness_scale`): ``L = L1 - (1 - scale) slope``.
+    That law has a kink at the local elastic factor ``kink``; ``reduced``
+    selects the side, and no step crosses it.
+    """
+
+    def __init__(
+        self,
+        runtime: RitzRuntime,
+        config: S3SolverConfig,
+        slope: np.ndarray | None = None,
+        kink: float | None = None,
+    ) -> None:
+        self.runtime = runtime
+        self.config = config
+        self.linear = np.diagonal(runtime.linear).copy()
+        self.slope = slope
+        self.kink = kink if slope is not None else None
+        self.reduced = False
+        self.size = 1.0 / np.sqrt(np.maximum(self.linear, np.finfo(float).tiny))
+        self.geometric = runtime.geometric * self.size[:, None] * self.size[None, :]
+        self.offset = runtime.imperfection / self.size
+        self.pressure = runtime.pressure * self.size
+
+    def amplitudes(self, state: _PathState) -> np.ndarray:
+        return state.y * self.size
+
+    def _stiffness(self, load: float) -> tuple[np.ndarray, np.ndarray]:
+        """Return the scaled linear stiffness (diagonal) and its derivative with the load."""
+
+        if not self.reduced or self.kink is None:
+            return np.ones(len(self.linear)), np.zeros(len(self.linear))
+        ratio = 2.0 * load / self.kink - 1.0
+        scale = 0.5 * (1.0 + 1.0 / ratio)
+        relative = self.slope / self.linear
+        return 1.0 - (1.0 - scale) * relative, -relative / (self.kink * ratio * ratio)
+
+    def equations(
+        self, y: np.ndarray, load: float, with_tangent: bool = True
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, float]:
+        """Return residual, tangent stiffness, derivative with the load and the size of the terms."""
+
+        stiffness, stiffness_rate = self._stiffness(load)
+        field = self.runtime.membrane
+        tangent = None
+        if field is None:
+            q = y * self.size
+            force = self.size * self.runtime.nonlinear * q**3
+            if with_tangent:
+                tangent = np.diag(3.0 * self.runtime.nonlinear * (q * self.size) ** 2)
+        elif with_tangent:
+            _, force, tangent = _membrane_state_python(field, (y + self.offset) * self.size)
+            force = force * self.size
+            tangent = tangent * self.size[:, None] * self.size[None, :]
+        else:
+            total = (y + self.offset) * self.size
+            gradients = _coupling_gradients(field, total)
+            harmonics = gradients @ total - field.imperfection_offset
+            force = 2.0 * self.size * (_energy_product(field, harmonics) @ gradients)
+        drive = self.geometric @ (y + self.offset)
+        elastic = stiffness * y
+        residual = elastic + force - load * drive - self.pressure
+        magnitude = max(
+            float(np.abs(elastic).max()),
+            float(np.abs(force).max()),
+            abs(load) * float(np.abs(drive).max()),
+            float(np.abs(self.pressure).max()),
+        )
+        if tangent is not None:
+            tangent = tangent - load * self.geometric
+            tangent.flat[:: len(y) + 1] += stiffness
+        return residual, tangent, stiffness_rate * y - drive, magnitude
+
+    def solve(
+        self,
+        y: np.ndarray,
+        load: float,
+        direction: np.ndarray | None = None,
+        with_tangent: bool = True,
+    ) -> tuple[np.ndarray, float, np.ndarray, np.ndarray] | None:
+        """Newton from ``(y, load)`` at constant load, or in the plane normal to ``direction``.
+
+        The tangent stiffness is kept while the steps shrink quickly.
+        """
+
+        y = np.array(y, dtype=float)
+        residual, tangent, load_gradient, magnitude = self.equations(y, load)
+        current = True
+        last = math.inf
+        inverse = None
+        for _ in range(self.config.newton_max_iterations):
+            if not math.isfinite(magnitude):
+                return None
+            if float(np.abs(residual).max()) <= self.config.newton_tolerance * magnitude:
+                if not current and with_tangent:
+                    _, tangent, load_gradient, _ = self.equations(y, load)
+                return y, load, tangent, load_gradient
+            try:
+                if inverse is None:
+                    inverse = np.linalg.inv(
+                        tangent if direction is None else _bordered(tangent, load_gradient, direction)
+                    )
+            except np.linalg.LinAlgError:
+                return None
+            step = -(inverse[: len(y), : len(y)] @ residual)
+            size = float(np.abs(step).max())
+            if not math.isfinite(size) or size > 2.0 * last:
+                return None
+            if direction is not None:
+                load -= float(inverse[-1, :-1] @ residual)
+            y += step
+            if size > 0.1 * last:
+                residual, tangent, load_gradient, magnitude = self.equations(y, load)
+                current, inverse = True, None
+            else:
+                residual, _, load_gradient, magnitude = self.equations(y, load, False)
+                current = False
+            last = size
+        return None
+
+    def state(
+        self, y: np.ndarray, load: float, tangent: np.ndarray, load_gradient: np.ndarray, near: np.ndarray | None = None
+    ) -> _PathState:
+        lowest, vector, negative = _lowest_eigenpair(tangent, near)
+        return _PathState(y, load, tangent, load_gradient, lowest, vector, negative)
+
+    def rate(self, state: _PathState, direction: np.ndarray | None) -> np.ndarray | None:
+        """Return the path tangent ``dx/ds`` with ``direction . dx/ds = 1`` (None: load as parameter)."""
+
+        try:
+            if direction is None:
+                return np.append(np.linalg.solve(state.tangent, -state.load_gradient), 1.0)
+            unit = np.zeros(len(state.y) + 1)
+            unit[-1] = 1.0
+            return np.linalg.solve(_bordered(state.tangent, state.load_gradient, direction), unit)
+        except np.linalg.LinAlgError:
+            return None
+
+    def eigenvalue_rate(self, state: _PathState, rate: np.ndarray) -> float:
+        """Return the derivative of the lowest eigenvalue along the path."""
+
+        v = state.vector
+        _, stiffness_rate = self._stiffness(state.load)
+        value = float(rate[-1]) * float(v @ (stiffness_rate * v) - v @ (self.geometric @ v))
+        shape, change = v * self.size, rate[:-1] * self.size
+        field = self.runtime.membrane
+        if field is None:
+            q = state.y * self.size
+            return value + float(np.sum(6.0 * self.runtime.nonlinear * q * change * shape * shape))
+        gradients = _coupling_gradients(field, (state.y + self.offset) * self.size)
+        shape_gradients = _coupling_gradients(field, shape)
+        return value + float(
+            8.0 * (shape_gradients @ change) @ _energy_product(field, gradients @ shape)
+            + 4.0 * (gradients @ change) @ _energy_product(field, shape_gradients @ shape)
+        )
+
+
+def _bordered(tangent: np.ndarray, load_gradient: np.ndarray, direction: np.ndarray) -> np.ndarray:
+    count = len(load_gradient)
+    matrix = np.empty((count + 1, count + 1))
+    matrix[:count, :count] = tangent
+    matrix[:count, count] = load_gradient
+    matrix[count] = direction
+    return matrix
+
+
+def _lowest_eigenpair(matrix: np.ndarray, near: np.ndarray | None = None) -> tuple[float, np.ndarray, int]:
+    """Return the lowest eigenvalue, its vector and the number of eigenvalues that are not positive.
+
+    Large positive definite matrices use inverse iteration from ``near``.
+    """
+
+    if near is not None and len(matrix) > 60:
+        try:
+            factor = cho_factor(matrix, check_finite=False)
+        except np.linalg.LinAlgError:
+            factor = None
+        if factor is not None:
+            vector = near + 1.0e-2 * np.cos(np.arange(len(near)) ** 2) / math.sqrt(len(near))
+            value = math.inf
+            for _ in range(12):
+                vector = cho_solve(factor, vector, check_finite=False)
+                vector /= math.sqrt(float(vector @ vector))
+                new = float(vector @ (matrix @ vector))
+                if abs(new - value) <= 0.02 * new:
+                    return new, vector, 0
+                value = new
+    values, vectors = np.linalg.eigh(matrix)
+    return float(values[0]), vectors[:, 0], int(np.count_nonzero(values <= 0.0))
+
+
+def _certified_segment(
+    path: _LoadPath,
+    start: _PathState,
+    start_rate: np.ndarray,
+    end: _PathState,
+    direction: np.ndarray | None,
+    length: float,
+) -> tuple[_Segment, _PathState] | None:
+    """Return the segment between two states when the path between them is certain, or None.
+
+    Two converged states may lie on different branches with a limit point
+    between them.  The segment is accepted when
+
+    * the cubic through both states and their tangents meets the equilibrium
+      half-way: the Newton correction there is below
+      ``PATH_MIDPOINT_TOLERANCE`` of the step and the next one contracts by
+      ``PATH_CONTRACTION_LIMIT``, so that the state half-way is on the same
+      branch as both ends;
+    * the lowest eigenvalue of the tangent stiffness does not extrapolate to
+      zero, from either end or from the middle, within the half next to it.
+      Towards a limit point it falls with the root of the distance in load,
+      and linearly with the distance along the path.
+    """
+
+    end_rate = path.rate(end, direction)
+    if end_rate is None:
+        return None
+    line = np.zeros(len(start.y) + 1)
+    if direction is None:
+        line[-1] = 1.0
+    segment = _Segment(start, end, line if direction is None else direction, length, start_rate, end_rate)
+    middle = segment.point(0.5 * length)
+    residual, tangent, load_gradient, magnitude = path.equations(middle[:-1], float(middle[-1]))
+    try:
+        inverse = np.linalg.inv(_bordered(tangent, load_gradient, segment.direction))
+    except np.linalg.LinAlgError:
+        return None
+    first = inverse @ np.append(-residual, 0.0)
+    weight = path_weight(path, end)
+    chord = np.append(end.y - start.y, weight * (end.load - start.load))
+    distance = math.sqrt(float(chord @ chord))
+    first_size = math.sqrt(float(first[:-1] @ first[:-1]) + (weight * float(first[-1])) ** 2)
+    if first_size > PATH_MIDPOINT_TOLERANCE * distance:
+        return None
+    if first_size > 1.0e-3 * distance:
+        residual, *_ = path.equations(middle[:-1] + first[:-1], float(middle[-1] + first[-1]), False)
+        second = inverse @ np.append(-residual, 0.0)
+        second_size = math.sqrt(float(second[:-1] @ second[:-1]) + (weight * float(second[-1])) ** 2)
+        if second_size > PATH_CONTRACTION_LIMIT * first_size:
+            return None
+    between = path.state(middle[:-1], float(middle[-1]), tangent, load_gradient, end.vector)
+    if direction is None and (between.negative or end.negative):
+        return None
+    middle_rate = inverse[:, -1]
+    reach = 1.0 if direction is None else 0.5
+    if not start.negative and not between.negative:
+        fall = -path.eigenvalue_rate(start, start_rate) * length * reach
+        if fall > start.lowest:
+            return None
+        change = path.eigenvalue_rate(between, middle_rate) * length * reach
+        if change > between.lowest or (-change > between.lowest and not end.negative):
+            return None
+        if not end.negative and path.eigenvalue_rate(end, end_rate) * length * reach > end.lowest:
+            return None
+    return segment, between
+
+
+def path_weight(path: _LoadPath, state: _PathState) -> float:
+    """Return the weight of the load factor in the arc length (same size as the state)."""
+
+    total = state.y + path.offset
+    return max(math.sqrt(float(total @ total)) / max(abs(state.load), EPS), EPS)
+
+
+@dataclass
+class _PathResult:
+    """End of a load path: ``kind`` is yield, stability, passed, range or non-convergence."""
+
+    kind: str
+    load: float
+    amplitudes: np.ndarray
+    steps: int = 0
+    rejected: int = 0
+    smallest: float | None = None
+    largest: float | None = None
+    stability: dict[str, Any] | None = None
+
+
+def _follow_load_path(
+    path: _LoadPath,
+    amplitudes: Sequence[float],
+    start_ratio: float,
+    yield_ratio: Any,
+    limit: float,
+    reference: Mapping[str, Any],
+    stop: float | None = None,
+) -> _PathResult:
+    """Follow the path from zero load to the first failure.
+
+    ``yield_ratio(amplitudes, load)`` fails at ``limit``.  Steps are taken at
+    constant load first and along the arc when such a step is not certified
+    (near a limit point or a change of the buckled shape).  Without failure
+    up to ``stop`` the kind is ``passed``.
+    """
+
+    config = path.config
+    y = np.asarray(amplitudes, dtype=float) / path.size
+    residual_state = path.equations(y, 0.0)
+    state = path.state(y, 0.0, residual_state[1], residual_state[2])
+    ratio = start_ratio
+    end_load = reference["load_range"] if stop is None else min(stop, reference["load_range"])
+    result = _PathResult("range" if stop is None else "passed", 0.0, path.amplitudes(state))
+    largest_step = math.inf if config.max_load_step is None else max(config.max_load_step, EPS)
+    step = min(max(config.initial_load_step, EPS), largest_step)
+    arc: float | None = None
+    branch_direction: np.ndarray | None = None
+
+    def locate_yield(segment: _Segment, low_ratio: float, high_load: float, high_ratio: float) -> _PathResult:
+        """Return the load between the start of the segment and ``high_load`` at which yield is reached."""
+
+        def amplitudes_at(load: float) -> np.ndarray | None:
+            found = path.solve(segment.point(segment.at_load(load))[:-1], load, None, False)
+            return None if found is None else found[0] * path.size
+
+        def evaluate(load: float) -> float:
+            state = amplitudes_at(load)
+            return math.inf if state is None else yield_ratio(state, load)
+
+        load = _refine_failure_load(evaluate, segment.start.load, low_ratio, high_load, high_ratio, limit)
+        final = amplitudes_at(load)
+        result.kind, result.load = "yield", load
+        result.amplitudes = path.amplitudes(segment.start) if final is None else final
+        return result
+
+    while state.load < end_load * (1.0 - 1.0e-9) and result.steps + result.rejected < PATH_MAX_STEPS:
+        if path.kink is not None and not path.reduced and state.load >= path.kink * (1.0 - 1.0e-12):
+            path.reduced = True
+            fresh = path.equations(state.y, state.load)
+            state = path.state(state.y, state.load, fresh[1], fresh[2], state.vector)
+        barrier = end_load if path.kink is None or path.reduced else min(end_load, path.kink)
+        allowed = _next_load_step(step, state.load, reference)
+        segment = None
+        if arc is None:
+            rate = path.rate(state, None)
+            target = min(state.load + allowed, barrier)
+            if barrier - target < 1.0e-6 * barrier:
+                target = barrier
+            length = target - state.load
+            found = None if rate is None else path.solve(state.y + length * rate[:-1], target)
+            if found is not None:
+                certified = _certified_segment(
+                    path, state, rate, path.state(*found, state.vector), None, length
+                )
+                segment = None if certified is None else certified[0]
+            if segment is None:
+                result.rejected += 1
+                if rate is None:
+                    result.kind = "non-convergence"
+                    return result
+                weight = path_weight(path, state) if state.load > 0.0 else path_weight(
+                    path, replace(state, y=state.y + length * rate[:-1], load=target)
+                )
+                arc = 0.5 * length * math.sqrt(float(rate[:-1] @ rate[:-1]) + weight * weight)
+                continue
+        else:
+            weight = path_weight(path, state) if state.load > 0.0 else 1.0 / max(allowed, EPS)
+            rate = path.rate(state, None)
+            if rate is None:
+                result.kind = "non-convergence"
+                return result
+            if arc < PATH_MIN_ARC * max(weight * state.load, math.sqrt(float(state.y @ state.y)), EPS):
+                result.kind = "non-convergence"
+                return result
+            metric = np.append(np.ones(len(state.y)), weight * weight)
+            speed = math.sqrt(float(rate @ (metric * rate)))
+            arc = min(arc, allowed * speed)
+            unit = rate / speed
+            direction = metric * unit
+            guess = np.append(state.y, state.load) + arc * unit
+            found = path.solve(guess[:-1], float(guess[-1]), direction)
+            certified = None
+            if found is not None:
+                end = path.state(*found, state.vector)
+                if end.negative <= 1:
+                    certified = _certified_segment(path, state, unit, end, direction, arc)
+            if certified is None:
+                result.rejected += 1
+                arc *= 0.5
+                continue
+            segment, between = certified
+            top = segment.load_maximum()
+            if top is not None or segment.end.negative or between.negative:
+                outcome = _critical_point(path, segment, top)
+                if outcome is None:
+                    result.rejected += 1
+                    arc *= 0.5
+                    continue
+                critical, kind = outcome
+                if critical.load >= barrier:
+                    # The critical point is beyond the end of this part of the path.
+                    segment = _segment_to_load(path, segment, barrier)
+                    if segment is None:
+                        result.kind = "non-convergence"
+                        return result
+                else:
+                    value = yield_ratio(path.amplitudes(critical), critical.load)
+                    if value >= limit:
+                        short = _segment_to_load(path, segment, critical.load, critical)
+                        return locate_yield(short or segment, ratio, critical.load, value)
+                    branch = _stable_branch(path, critical, segment) if kind == "bifurcation" else None
+                    if branch is None:
+                        result.kind, result.load = "stability", critical.load
+                        result.amplitudes = path.amplitudes(critical)
+                        result.stability = _stability_record(path, critical, state, kind)
+                        return result
+                    result.steps += 1
+                    state, arc = branch
+                    ratio = value
+                    value = yield_ratio(path.amplitudes(state), state.load)
+                    if value >= limit:
+                        result.kind, result.load = "yield", critical.load
+                        result.amplitudes = path.amplitudes(critical)
+                        return result
+                    ratio = value
+                    continue
+            elif segment.end.load > barrier:
+                segment = _segment_to_load(path, segment, barrier)
+                if segment is None:
+                    result.kind = "non-convergence"
+                    return result
+            if arc >= 0.5 * allowed * speed:
+                arc = None
+            else:
+                arc *= 2.0
+
+        taken = segment.end.load - segment.start.load
+        value = yield_ratio(path.amplitudes(segment.end), segment.end.load)
+        result.steps += 1
+        result.smallest = taken if result.smallest is None else min(result.smallest, taken)
+        result.largest = taken if result.largest is None else max(result.largest, taken)
+        if value >= limit:
+            return locate_yield(segment, ratio, segment.end.load, value)
+        state, ratio = segment.end, value
+        result.load, result.amplitudes = state.load, path.amplitudes(state)
+        step = min(step * config.load_step_growth, largest_step)
+    if state.load < end_load * (1.0 - 1.0e-9):
+        result.kind = "non-convergence"
+    return result
+
+
+def _segment_to_load(
+    path: _LoadPath, segment: _Segment, load: float, end: _PathState | None = None
+) -> _Segment | None:
+    """Return the part of a certified segment up to a load."""
+
+    if end is None:
+        top = segment.load_maximum()
+        low, high = 0.0, segment.length if top is None else top
+        for _ in range(60):
+            middle = 0.5 * (low + high)
+            low, high = (middle, high) if segment.load(middle) < load else (low, middle)
+        found = path.solve(segment.point(0.5 * (low + high))[:-1], load)
+        if found is None:
+            return None
+        end = path.state(*found, segment.start.vector)
+        if end.negative:
+            return None
+    length = float(segment.direction @ np.append(end.y - segment.start.y, end.load - segment.start.load))
+    rate = path.rate(end, segment.direction)
+    if rate is None or length <= 0.0:
+        return None
+    return _Segment(segment.start, end, segment.direction, length, segment.start_rate, rate)
+
+
+def _critical_point(
+    path: _LoadPath, segment: _Segment, top: float | None
+) -> tuple[_PathState, str] | None:
+    """Return the first point of the segment at which the tangent stiffness is singular.
+
+    At a limit point the load is stationary; at a bifurcation the load still
+    grows.  None when the point is not isolated (shorter step needed).
+    """
+
+    low, high = 0.0, segment.length
+    if top is not None:
+        # The load maximum of the cubic, corrected until it stays in place.
+        part, base = segment, 0.0
+        state = None
+        for _ in range(12):
+            if top <= 0.0 or top > part.length:
+                return None
+            point = part.point(top)
+            found = path.solve(point[:-1], float(point[-1]), segment.direction)
+            if found is None:
+                return None
+            state = path.state(*found)
+            rate = path.rate(state, segment.direction)
+            if rate is None:
+                return None
+            if abs(float(rate[-1])) * segment.length <= LIMIT_POINT_TOLERANCE * state.load:
+                break
+            if float(rate[-1]) < 0.0:
+                part = _Segment(part.start, state, segment.direction, top, part.start_rate, rate)
+            else:
+                remaining = part.length - top
+                part = _Segment(state, part.end, segment.direction, remaining, rate, part.end_rate)
+                base += top
+            top = part.load_maximum()
+            if top is None:
+                return None
+        if state is None or state.negative > 1:
+            return None
+        if state.negative and abs(state.lowest) > 1.0e-2:
+            # The stiffness is singular before the load is stationary.
+            high = base + (top or 0.0)
+        else:
+            return state, "limit-point"
+    good, bad = None, None
+    for _ in range(60):
+        middle = 0.5 * (low + high)
+        point = segment.point(middle)
+        found = path.solve(point[:-1], float(point[-1]), segment.direction)
+        if found is None:
+            return None
+        state = path.state(*found)
+        if state.negative > 1:
+            return None
+        if state.negative:
+            high, bad = middle, state
+        else:
+            low, good = middle, state
+        if abs(state.lowest) <= 1.0e-7 or high - low <= 1.0e-9 * segment.length:
+            break
+    state = good or bad
+    return (state, "bifurcation") if state is not None else None
+
+
+def _stable_branch(
+    path: _LoadPath, critical: _PathState, segment: _Segment
+) -> tuple[_PathState, float] | None:
+    """Return a state on the stable branch beyond a symmetric bifurcation, or None.
+
+    A deflection that is symmetric in the imperfection and the loads reaches a
+    point where an antimetric shape ``v`` joins it.  Koiter's reduced energy
+    ``b eps^4`` at that load decides: with ``b > 0`` stable states continue at
+    growing load without a jump; otherwise the state is lost.
+    """
+
+    field = path.runtime.membrane
+    rate = path.rate(critical, segment.direction)
+    if field is None or rate is None or float(rate[-1]) <= 0.0:
+        return None
+    fall = path.eigenvalue_rate(critical, rate) / float(rate[-1])
+    if fall >= 0.0:
+        return None
+    v = critical.vector
+    shape = v * path.size
+    gradients = _coupling_gradients(field, (critical.y + path.offset) * path.size)
+    shape_gradients = _coupling_gradients(field, shape)
+    linear, square = 2.0 * gradients @ shape, shape_gradients @ shape
+    energy_linear, energy_square = _energy_product(field, linear), _energy_product(field, square)
+    cubic = float(linear @ energy_square)
+    load_vector = path.size * (2.0 * gradients.T @ energy_square + 2.0 * shape_gradients.T @ energy_linear)
+    values, vectors = np.linalg.eigh(critical.tangent)
+    if len(values) < 2 or values[1] <= 0.0:
+        return None
+    parts = (vectors.T @ load_vector)[1:]
+    second = -vectors[:, 1:] @ (parts / values[1:])
+    quartic = 0.5 * float(square @ energy_square) - 0.5 * float(np.sum(parts * parts / values[1:]))
+    if quartic <= 0.0:
+        return None
+    primary = rate[:-1] / float(rate[-1])
+    direction = np.append(v, 0.0)
+    for share in (1.0e-3, 1.0e-4, 1.0e-5):
+        growth = share * critical.load
+        size = math.sqrt(-fall * growth / (4.0 * quartic))
+        if abs(cubic) > 1.0e-2 * quartic * size:
+            return None
+        guess = critical.y + primary * growth + size * v + size * size * second
+        found = path.solve(guess, critical.load + growth, direction)
+        if found is None:
+            continue
+        state = path.state(*found)
+        gap = state.y - guess
+        if state.negative or state.load <= critical.load or math.sqrt(float(gap @ gap)) > 0.2 * size:
+            continue
+        return state, 2.0 * size
+    return None
+
+
+def _stability_record(
+    path: _LoadPath, critical: _PathState, last: _PathState, kind: str
 ) -> dict[str, Any]:
-    eigenvalues, eigenvectors = np.linalg.eigh(0.5 * (scaled_tangent + scaled_tangent.T))
-    vector = eigenvectors[:, 0]
-    weights = vector * vector
-    total = float(np.sum(weights))
-    global_share = float(
+    modes = path.runtime.modes
+    weights = critical.vector**2
+    share = float(
         sum(weight for mode, weight in zip(modes, weights) if mode.family in GLOBAL_STABILITY_FAMILIES)
-    ) / max(total, EPS)
-    dominant = int(np.argmax(weights))
+    ) / max(float(np.sum(weights)), EPS)
     return {
-        "eigenvalue": float(eigenvalues[0]),
-        "global_share": global_share,
-        "dominant_mode": modes[dominant].label if modes else None,
+        "load_factor": critical.load,
+        "last_stable_load_factor": last.load,
+        "first_unstable_load_factor": critical.load,
+        "lowest_scaled_eigenvalue": critical.lowest,
+        "previous_lowest_scaled_eigenvalue": last.lowest,
+        "global_share": share,
+        "dominant_mode": modes[int(np.argmax(weights))].label,
+        "type": kind,
     }
 
 
@@ -6152,6 +6789,8 @@ def _sniped_stiffener_yield_ratios(
 # Stations of the search along a sniped stiffener, x / L.
 SNIPED_STATIONS = 41
 _SNIPED_STATION_FRACTIONS = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, SNIPED_STATIONS)))
+
+
 def _beam_column_shapes(parameter: float, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return the moments along a hinged beam-column due to end moments and uniform load.
 
@@ -6715,47 +7354,18 @@ def yield_utilization(
     }
 
 
-def _continuation_summary(
-    accepted_steps: int,
-    rejected_steps: int,
-    cutbacks: int,
-    last_accepted_load_factor: float,
-    min_accepted_step: float | None,
-    max_accepted_step: float | None,
-    current_step: float,
-    config: S3SolverConfig,
-) -> dict[str, Any]:
+def _continuation_summary(followed: _PathResult, config: S3SolverConfig) -> dict[str, Any]:
     return {
-        "accepted_steps": accepted_steps,
-        "rejected_steps": rejected_steps,
-        "cutbacks": cutbacks,
-        "last_accepted_load_factor": last_accepted_load_factor,
-        "min_accepted_step": min_accepted_step,
-        "max_accepted_step": max_accepted_step,
-        "current_step": current_step,
+        "end": followed.kind,
+        "accepted_steps": followed.steps,
+        "rejected_steps": followed.rejected,
+        "last_accepted_load_factor": followed.load,
+        "min_accepted_step": followed.smallest,
+        "max_accepted_step": followed.largest,
         "configured_initial_step": config.initial_load_step,
         "configured_max_step": config.max_load_step,
-        "configured_min_step": config.min_load_step,
-        "configured_cutback": config.load_step_cutback,
-        "configured_max_cutbacks": config.max_load_step_cutbacks,
-        "accelerated": config.use_accelerated_s3_continuation,
-        "refinement_tolerance": config.continuation_refinement_tolerance,
-        "refinement_max_iterations": config.continuation_refinement_max_iterations,
+        "configured_step_growth": config.load_step_growth,
     }
-
-
-def _interpolate_capacity(
-    previous_load: float,
-    previous_ratio: float,
-    load_factor: float,
-    ratio: float,
-    limit: float,
-) -> float:
-    if ratio <= previous_ratio + EPS:
-        return load_factor
-    fraction = (limit - previous_ratio) / (ratio - previous_ratio)
-    fraction = min(max(fraction, 0.0), 1.0)
-    return previous_load + fraction * (load_factor - previous_load)
 
 
 def _notes() -> list[str]:
@@ -7191,57 +7801,30 @@ def _ultimate_load_panel(
 def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) -> S3Result:
     """Solve the reduced S3 load path and return usage-factor diagnostics.
 
-    The local plate imperfection gets the sign that gives the lower capacity.
+    The local plate imperfection gets the critical shape and sign that give
+    the lowest capacity (:func:`_plate_imperfection_shapes`).
     """
 
     config = config or S3SolverConfig()
-
-    def reaches_yield(result: S3Result, capacity: float) -> bool:
-        section = build_section_properties(panel)
-        path_panel, _ = _ultimate_load_panel(panel, section, config)
-        modes = build_ritz_modes(path_panel, section, config)
-        if not _opposite_imperfection_differs(path_panel, modes):
-            return False
-        if _exceeds(_short_side_slenderness(path_panel), OPPOSITE_SIGN_PATH_SLENDERNESS):
-            return True
-        scale = local_global_stiffness_scale(
-            path_panel, modes, [0.0 for _ in modes], capacity, config
-        )["scale"]
-        modes = build_ritz_modes(path_panel, section, config, scale, -1.0)
-        runtime = _build_ritz_runtime(path_panel, modes, config)
-        amplitudes = _state_at_load(path_panel, modes, capacity, config, runtime)
-        if amplitudes is None:
-            return True
-        stiffener_section, _ = build_effective_stiffener_section(path_panel, config)
-        ratio = yield_utilization(
-            path_panel,
-            section,
-            stiffener_section,
-            modes,
-            amplitudes,
-            capacity,
-            config,
-            (
-                result.diagnostics["governing_global_factor"]
-                if config.include_lateral_deformation_in_ultimate_yield
-                else None
-            ),
-            runtime,
-            result.diagnostics["sniped_column_force"],
-        )["max"]
-        return ratio > OPPOSITE_SIGN_MARGIN * _s3_major_yield_utilization_limit(config)
-
-    return _governing_imperfection_sign(
-        panel, config, lambda sign: _solve_s3_path(panel, config, sign), reaches_yield
+    shared: dict[str, Any] = {}
+    return _governing_imperfection(
+        lambda imperfection, stop: _solve_s3_path(panel, config, shared, imperfection, stop), shared
     )
 
 
 def _solve_s3_path(
     panel: S3PanelInput,
     config: S3SolverConfig,
-    imperfection_sign: float,
-) -> S3Result:
-    """Follow the S3 load path for one sign of the local plate imperfection."""
+    shared: dict[str, Any],
+    imperfection: np.ndarray | None,
+    stop: float | None,
+) -> S3Result | None:
+    """Follow the S3 load path for one local plate imperfection.
+
+    Without ``imperfection`` the first candidate is solved and all of them are
+    stored in ``shared``, with what does not depend on them.  None when the
+    path passes the load factor ``stop`` without failure.
+    """
 
     validation_reasons = collect_s3_validation_reasons(panel, config)
     validation_error = validation_reasons[0] if validation_reasons else None
@@ -7269,7 +7852,13 @@ def _solve_s3_path(
     applied_panel = panel
     panel, inplane_stress_factor = _ultimate_load_panel(panel, section, config)
     stiffener_section, effective_width = build_effective_stiffener_section(panel, config)
-    modes = build_ritz_modes(panel, section, config, imperfection_sign=imperfection_sign)
+    if imperfection is None:
+        bare = build_ritz_modes(panel, section, config, plate_imperfection=())
+        shared["candidates"] = _imperfection_candidates(
+            panel, bare, "local", config.plate_imperfection_breadth_fraction * panel.width
+        )
+        imperfection = shared["candidates"][0]
+    modes = build_ritz_modes(panel, section, config, plate_imperfection=imperfection)
     runtime = _build_ritz_runtime(panel, modes, config)
     amplitudes = [0.0 for _ in modes]
     amplitudes, pressure_converged, pressure_iterations = _solve_stable_equilibrium(
@@ -7356,18 +7945,20 @@ def _solve_s3_path(
             validation_reasons,
         )
 
-    buckling = elastic_buckling_factors(panel, section, modes, config, stiffener_section)
-    applied_buckling = (
-        buckling
-        if panel is applied_panel
-        else elastic_buckling_factors(
-            applied_panel,
-            section,
-            build_ritz_modes(applied_panel, section, config, imperfection_sign=imperfection_sign),
-            config,
-            stiffener_section,
+    if "buckling" not in shared:
+        shared["buckling"] = elastic_buckling_factors(panel, section, modes, config, stiffener_section)
+        shared["applied_buckling"] = (
+            shared["buckling"]
+            if panel is applied_panel
+            else elastic_buckling_factors(
+                applied_panel,
+                section,
+                build_ritz_modes(applied_panel, section, config, plate_imperfection=imperfection),
+                config,
+                stiffener_section,
+            )
         )
-    )
+    buckling, applied_buckling = shared["buckling"], shared["applied_buckling"]
     buckling_factor = applied_buckling["critical_factor"]
     elastic_buckling_usage = None if buckling_factor is None else 1.0 / max(buckling_factor, EPS)
     column_family = buckling["modeled_failure_families"].get("global-stiffener-cutoff", {})
@@ -7406,331 +7997,76 @@ def _solve_s3_path(
         panel, _optional_float(buckling["elastic_global_coupling"]["local_reference_factor"]), config
     )
 
-    previous_load = 0.0
-    previous_yield = pressure_yield["max"]
-    yield_capacity_factor: float | None = None
-    max_iterations = pressure_iterations
-    collapse_state = "major-yield"
-    final_yield = pressure_yield
-    local_global_coupling = local_global_stiffness_scale(panel, modes, amplitudes, 0.0, config)
-    stability_loss: dict[str, Any] | None = None
-
-    accepted_steps = 0
-    rejected_steps = 0
-    cutbacks = 0
-    refinement_steps = 0
-    min_accepted_step: float | None = None
-    max_accepted_step: float | None = None
-    current_step = min(
-        max(config.initial_load_step, config.min_load_step, EPS),
-        max(config.max_load_step, config.min_load_step, EPS),
+    ultimate_yield_global_factor = (
+        governing_global_factor if config.include_lateral_deformation_in_ultimate_yield else None
     )
-    cutback_factor = min(max(config.load_step_cutback, EPS), 0.95)
 
-    while previous_load < path_reference["load_range"] * (1.0 - 1.0e-9):
-        step = _next_load_step(current_step, previous_load, path_reference, cutbacks)
-        load_factor = min(previous_load + step, path_reference["load_range"])
-        attempted_step = load_factor - previous_load
-        local_global_coupling = local_global_stiffness_scale(panel, modes, amplitudes, load_factor, config)
-        if local_global_coupling["scale"] < 1.0:
-            modes = build_ritz_modes(
-                panel,
-                section,
-                config,
-                global_stiffness_scale=local_global_coupling["scale"],
-                imperfection_sign=imperfection_sign,
-            )
-            runtime = _build_ritz_runtime(panel, modes, config)
-        trial_amplitudes, converged, iterations = _solve_stable_equilibrium(
-            panel,
-            modes,
-            load_factor,
-            amplitudes,
-            config,
-            runtime,
-        )
-        max_iterations = max(max_iterations, iterations)
-        if not converged:
-            rejected_steps += 1
-            next_step = attempted_step * cutback_factor
-            if (
-                next_step < max(config.min_load_step, EPS)
-                or cutbacks >= config.max_load_step_cutbacks
-            ):
-                continuation = _continuation_summary(
-                    accepted_steps,
-                    rejected_steps,
-                    cutbacks,
-                    previous_load,
-                    min_accepted_step,
-                    max_accepted_step,
-                    current_step,
-                    config,
-                )
-                continuation["refinement_steps"] = refinement_steps
-                continuation["attempted_load_factor"] = load_factor
-                continuation["attempted_step"] = attempted_step
-                continuation["next_cutback_step"] = next_step
-                continuation["newton_iterations"] = iterations
-                continuation["cutback_exhausted"] = True
-                return _attach_reliability(
-                    _invalid_result(
-                        "non-convergence",
-                        {
-                            "stage": "in-plane-continuation",
-                            "load_factor": load_factor,
-                            "iterations": iterations,
-                            "buckling": buckling,
-                            "continuation": continuation,
-                        },
-                    ),
-                    applied_panel,
-                    config,
-                    "S3",
-                    solve_s3_panel,
-                    validation_reasons,
-                )
-            current_step = next_step
-            cutbacks += 1
-            continue
-
-        lower_load = previous_load
-        lower_yield = previous_yield
-        lower_amplitudes = amplitudes
-        lower_modes = modes
-        lower_runtime = runtime
-        lower_coupling = local_global_coupling
-        amplitudes = trial_amplitudes
-        accepted_steps += 1
-        min_accepted_step = (
-            attempted_step
-            if min_accepted_step is None
-            else min(min_accepted_step, attempted_step)
-        )
-        max_accepted_step = (
-            attempted_step
-            if max_accepted_step is None
-            else max(max_accepted_step, attempted_step)
-        )
-
-        def refine_failure(upper_ratio: float) -> tuple[float, str]:
-            """Locate the first failure between the last passing load and this one."""
-
-            state = {
-                "amplitudes": lower_amplitudes,
-                "modes": lower_modes,
-                "runtime": lower_runtime,
-                "scale": local_global_coupling["scale"],
-                "failure": "major-yield" if math.isfinite(upper_ratio) else "global-stability-loss",
-            }
-
-            def yield_ratio_at(trial_load: float) -> float:
-                scale = local_global_stiffness_scale(
-                    panel, state["modes"], state["amplitudes"], trial_load, config
-                )["scale"]
-                if scale != state["scale"]:
-                    state["modes"] = build_ritz_modes(
-                        panel,
-                        section,
-                        config,
-                        global_stiffness_scale=scale,
-                        imperfection_sign=imperfection_sign,
-                    )
-                    state["runtime"] = _build_ritz_runtime(panel, state["modes"], config)
-                    state["scale"] = scale
-                trial, trial_converged, _ = _solve_stable_equilibrium(
-                    panel, state["modes"], trial_load, state["amplitudes"], config, state["runtime"]
-                )
-                if not trial_converged:
-                    return math.inf
-                tangent = _continuation_tangent(state["runtime"], trial, trial_load)
-                if not _is_positive_definite(_scaled_tangent(tangent, state["runtime"])):
-                    state["failure"] = "global-stability-loss"
-                    return math.inf
-                ratio = float(
-                    yield_utilization(
-                        panel,
-                        section,
-                        stiffener_section,
-                        state["modes"],
-                        trial,
-                        trial_load,
-                        config,
-                        ultimate_yield_global_factor,
-                        state["runtime"],
-                        column_force,
-                    )["max"]
-                )
-                if ratio < s3_major_yield_limit:
-                    state["amplitudes"] = trial
-                else:
-                    state["failure"] = "major-yield"
-                return ratio
-
-            refined = _refine_failure_load(
-                yield_ratio_at,
-                lower_load,
-                lower_yield,
-                load_factor,
-                upper_ratio,
-                s3_major_yield_limit,
-            )
-            return refined, state["failure"]
-
-        ultimate_yield_global_factor = (
-            governing_global_factor
-            if config.include_lateral_deformation_in_ultimate_yield
-            else None
-        )
-        stability_loss = _continuation_stability_loss(
-            modes,
-            runtime,
-            amplitudes,
-            load_factor,
-            lower_modes,
-            lower_runtime,
-            lower_amplitudes,
-            lower_load,
-        )
-        if stability_loss is not None:
-            # The converged state lies on an unstable global branch: the load
-            # path passed the global (column-type) instability between the
-            # last stable step and this one.  No post-buckling reserve.
-            yield_capacity_factor, collapse_state = refine_failure(math.inf)
-            yield_capacity_factor = max(yield_capacity_factor, EPS)
-            previous_load = load_factor
-            break
-        final_yield = yield_utilization(
+    def utilization(state: Sequence[float], load: float) -> dict[str, Any]:
+        return yield_utilization(
             panel,
             section,
             stiffener_section,
             modes,
-            amplitudes,
-            load_factor,
+            state,
+            load,
             config,
             ultimate_yield_global_factor,
             runtime,
             column_force,
         )
-        if final_yield["max"] >= s3_major_yield_limit:
-            high_load = load_factor
-            high_yield = final_yield
-            high_amplitudes = amplitudes
-            high_modes = modes
-            high_runtime = runtime
-            high_coupling = local_global_coupling
-            if config.use_accelerated_s3_continuation:
-                tolerance = max(config.continuation_refinement_tolerance, EPS)
-                for _ in range(max(config.continuation_refinement_max_iterations, 0)):
-                    bracket = max(high_load - lower_load, 0.0)
-                    if bracket <= tolerance * max(1.0, high_load):
-                        break
-                    denominator = high_yield["max"] - lower_yield
-                    if abs(denominator) > EPS:
-                        refined_load = lower_load + (
-                            (s3_major_yield_limit - lower_yield)
-                            * (high_load - lower_load)
-                            / denominator
-                        )
-                        lower_bound = lower_load + 0.20 * (high_load - lower_load)
-                        upper_bound = lower_load + 0.80 * (high_load - lower_load)
-                        refined_load = min(max(refined_load, lower_bound), upper_bound)
-                    else:
-                        refined_load = 0.5 * (lower_load + high_load)
-                    refined_coupling = local_global_stiffness_scale(
-                        panel,
-                        lower_modes,
-                        lower_amplitudes,
-                        refined_load,
-                        config,
-                    )
-                    refined_modes = lower_modes
-                    refined_runtime = lower_runtime
-                    if refined_coupling["scale"] < 1.0:
-                        refined_modes = build_ritz_modes(
-                            panel,
-                            section,
-                            config,
-                            global_stiffness_scale=refined_coupling["scale"],
-                            imperfection_sign=imperfection_sign,
-                        )
-                        refined_runtime = _build_ritz_runtime(panel, refined_modes, config)
-                    refined_amplitudes, refined_converged, refined_iterations = (
-                        _solve_stable_equilibrium(
-                            panel,
-                            refined_modes,
-                            refined_load,
-                            lower_amplitudes,
-                            config,
-                            refined_runtime,
-                        )
-                    )
-                    max_iterations = max(max_iterations, refined_iterations)
-                    if not refined_converged:
-                        rejected_steps += 1
-                        break
-                    refinement_steps += 1
-                    refined_yield = yield_utilization(
-                        panel,
-                        section,
-                        stiffener_section,
-                        refined_modes,
-                        refined_amplitudes,
-                        refined_load,
-                        config,
-                        ultimate_yield_global_factor,
-                        refined_runtime,
-                        column_force,
-                    )
-                    if refined_yield["max"] >= s3_major_yield_limit:
-                        high_load = refined_load
-                        high_yield = refined_yield
-                        high_amplitudes = refined_amplitudes
-                        high_modes = refined_modes
-                        high_runtime = refined_runtime
-                        high_coupling = refined_coupling
-                    else:
-                        lower_load = refined_load
-                        lower_yield = refined_yield["max"]
-                        lower_amplitudes = refined_amplitudes
-                        lower_modes = refined_modes
-                        lower_runtime = refined_runtime
-                        lower_coupling = refined_coupling
-                amplitudes = high_amplitudes
-                modes = high_modes
-                runtime = high_runtime
-                final_yield = high_yield
-                local_global_coupling = high_coupling
-                previous_load = high_load
-                yield_capacity_factor = _interpolate_capacity(
-                    lower_load,
-                    lower_yield,
-                    previous_load,
-                    final_yield["max"],
-                    s3_major_yield_limit,
-                )
-            else:
-                previous_load = load_factor
-                yield_capacity_factor, collapse_state = refine_failure(float(final_yield["max"]))
-            break
-        previous_load = load_factor
-        previous_yield = final_yield["max"]
-        if config.use_accelerated_s3_continuation or previous_load >= 2.0:
-            current_step = min(current_step * config.load_step_growth, max(config.max_load_step, step))
 
-    continuation = _continuation_summary(
-        accepted_steps,
-        rejected_steps,
-        cutbacks,
-        previous_load,
-        min_accepted_step,
-        max_accepted_step,
-        current_step,
+    local_factors = [
+        mode.linear_stiffness / mode.geometric_stiffness
+        for mode in modes
+        if mode.family == "local" and mode.geometric_stiffness > 0.0
+    ]
+    path = _LoadPath(
+        runtime,
         config,
+        _global_longitudinal_stiffness(panel, section, config, modes),
+        min(local_factors) if local_factors else None,
     )
-    continuation["refinement_steps"] = refinement_steps
-
-    ultimate_capacity_factor = yield_capacity_factor
+    followed = _follow_load_path(
+        path,
+        amplitudes,
+        pressure_yield["max"],
+        lambda state, load: float(utilization(state, load)["max"]),
+        s3_major_yield_limit,
+        path_reference,
+        stop,
+    )
+    if followed.kind == "passed":
+        return None
+    amplitudes = followed.amplitudes.tolist()
+    continuation = _continuation_summary(followed, config)
+    if followed.kind == "non-convergence":
+        return _attach_reliability(
+            _invalid_result(
+                "non-convergence",
+                {
+                    "stage": "in-plane-continuation",
+                    "load_factor": followed.load,
+                    "buckling": buckling,
+                    "continuation": continuation,
+                },
+            ),
+            applied_panel,
+            config,
+            "S3",
+            solve_s3_panel,
+            validation_reasons,
+        )
+    final_yield = utilization(amplitudes, followed.load) if followed.load > 0.0 else pressure_yield
+    local_global_coupling = local_global_stiffness_scale(panel, modes, amplitudes, followed.load, config)
+    stability_loss = followed.stability
+    collapse_state = "major-yield"
+    if stability_loss is not None:
+        collapse_state = (
+            "global-stability-loss" if stability_loss["global_share"] >= 0.5 else "local-stability-loss"
+        )
+    ultimate_capacity_factor = yield_capacity_factor = (
+        None if followed.kind == "range" else followed.load
+    )
     if ultimate_capacity_factor is None or ultimate_capacity_factor <= EPS:
         return _attach_reliability(
             _invalid_result(
@@ -7765,7 +8101,7 @@ def _solve_s3_path(
             confidence_downgrades.append("ultimate-capped-at-global-column-elastic-factor")
         elif ultimate_capacity_factor >= GLOBAL_CAP_PROXIMITY * cap_factor:
             confidence_downgrades.append("ultimate-close-to-global-column-elastic-factor")
-    if stability_loss is not None or collapse_state == "global-stability-loss":
+    if stability_loss is not None:
         confidence_downgrades.append("continuation-lost-stability")
 
     pressure_dominated_yield = _pressure_dominated_yield_limit(
@@ -7845,7 +8181,7 @@ def _solve_s3_path(
         "governing_global_factor": governing_global_factor,
         "sniped_column_force": column_force,
         "sniped_stress_convention": sniped_convention,
-        "plate_imperfection_sign": imperfection_sign,
+        "plate_imperfection": _imperfection_summary(modes, imperfection, shared["candidates"]),
         "s3_major_yield_utilization_limit": s3_major_yield_limit,
         "s3_major_yield_reserve_factor": config.s3_major_yield_reserve_factor,
         "ultimate_yield_includes_lateral_deformation": (
@@ -7858,7 +8194,7 @@ def _solve_s3_path(
         "pressure_preload_yield_utilization": pressure_yield,
         "pressure_preload_response": pressure_preload_response,
         "final_yield_utilization": final_yield,
-        "max_newton_iterations": max_iterations,
+        "pressure_preload_iterations": pressure_iterations,
         "mode_count": len(modes),
         "ritz_basis": _ritz_basis_summary(panel, config),
         "section": asdict(section),
@@ -7880,11 +8216,11 @@ def _solve_s3_path(
         "governing_global_factor": governing_global_factor,
         "sniped_column_force": column_force,
         "sniped_stress_convention": sniped_convention,
-        "plate_imperfection_sign": imperfection_sign,
+        "plate_imperfection": _imperfection_summary(modes, imperfection, shared["candidates"]),
         "global_elastic_cutoff_factor": global_elastic_cutoff_factor,
         "global_column_elastic_cap": global_column_cap,
         "continuation_stability_loss": stability_loss,
-        "max_newton_iterations": max_iterations,
+        "pressure_preload_iterations": pressure_iterations,
         "mode_count": len(modes),
         "support_notes": _support_model_notes(panel),
         "continuation": continuation,
@@ -7909,87 +8245,96 @@ def _solve_s3_path(
     )
 
 
-# The failure load is located within FAILURE_LOAD_TOLERANCE, so a yield ratio
-# this close to the limit is the same capacity.
-OPPOSITE_SIGN_MARGIN = 1.005
-
-
-def _governing_imperfection_sign(
+def _imperfection_candidates(
     panel: S3PanelInput | U3PanelInput,
-    config: S3SolverConfig,
-    solve: Any,
-    reaches_yield: Any,
-) -> S3Result:
-    """Solve with the plate imperfection of the sign that fails first.
+    modes: Sequence[RitzMode],
+    family: str,
+    amplitude: float,
+) -> list[np.ndarray]:
+    """Return every plate imperfection whose load path has to be followed (shapes and signs)."""
 
-    ``solve(sign)`` runs the load path and ``reaches_yield`` tells whether the
-    opposite imperfection fails at the capacity found.  Only then
-    is its load path followed; when it cannot be, the panel is refused.
+    candidates = []
+    for shape in _plate_imperfection_shapes(panel, modes, family, amplitude):
+        candidates.append(shape)
+        if _opposite_imperfection_differs(panel, modes, shape):
+            candidates.append(-shape)
+    return candidates
+
+
+def _imperfection_summary(
+    modes: Sequence[RitzMode], imperfection: np.ndarray, candidates: Sequence[np.ndarray]
+) -> dict[str, Any]:
+    largest = int(np.argmax(np.abs(imperfection)))
+    return {
+        "candidates": len(candidates),
+        "index": next(index for index, item in enumerate(candidates) if item is imperfection),
+        "largest_mode": modes[largest].label,
+        "largest_amplitude": float(imperfection[largest]),
+    }
+
+
+def _governing_imperfection(solve: Any, shared: Mapping[str, Any]) -> S3Result:
+    """Solve all plate imperfections and return the result with the lowest capacity.
+
+    ``solve(imperfection, stop)`` follows one load path, for a further
+    candidate only up to the lowest capacity so far.  When one candidate
+    cannot be solved, the panel is refused.
     """
 
-    result = solve(1.0)
-    if not result.valid:
-        return result
-    capacity = 1.0 / max(float(result.ultimate_usage_factor), EPS)
-    if not reaches_yield(result, capacity):
-        return result
-    opposite = solve(-1.0)
-    if not opposite.valid or opposite.ultimate_usage_factor > result.ultimate_usage_factor:
-        return opposite
-    return result
+    governing = solve(None, None)
+    if not governing.valid:
+        return governing
+    for imperfection in shared["candidates"][1:]:
+        result = solve(imperfection, 1.0 / max(float(governing.ultimate_usage_factor), EPS))
+        if result is None:
+            continue
+        if not result.valid:
+            return result
+        if result.ultimate_usage_factor > governing.ultimate_usage_factor:
+            governing = result
+    return governing
+
+
+def _global_longitudinal_stiffness(
+    panel: S3PanelInput,
+    section: S3SectionProperties,
+    config: S3SolverConfig,
+    modes: Sequence[RitzMode],
+) -> np.ndarray:
+    """Return the part of the linear stiffness that is proportional to the global D11."""
+
+    d11 = build_orthotropic_stiffness(panel, section, "global", config).d11
+    area = panel.length * panel.width
+    shares = {
+        "global": 0.25,
+        "global-pressure": 0.25 * max(config.s3_pressure_mode_stiffness_factor, EPS),
+        "global-cylindrical": 0.5,
+    }
+    return np.asarray([shares.get(mode.family, 0.0) * area * d11 * mode.kx**4 for mode in modes])
 
 
 def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) -> S3Result:
     """Solve the reduced U3 load path and return usage-factor diagnostics.
 
-    The plate imperfection gets the sign that gives the lower capacity.
+    The plate imperfection gets the critical shape and sign that give the
+    lowest capacity (:func:`_plate_imperfection_shapes`).
     """
 
     config = config or S3SolverConfig()
-
-    def reaches_yield(result: S3Result, capacity: float) -> bool:
-        if not _opposite_imperfection_differs(panel, build_u3_ritz_modes(panel, config)):
-            return False
-        if _exceeds(_short_side_slenderness(panel), OPPOSITE_SIGN_PATH_SLENDERNESS):
-            return True
-        modes = build_u3_ritz_modes(panel, config, -1.0)
-        runtime = _build_ritz_runtime(panel, modes, config)
-        amplitudes = _state_at_load(panel, modes, capacity, config, runtime)
-        if amplitudes is None:
-            return True
-        ratio = u3_yield_utilization(panel, modes, amplitudes, capacity, config, runtime)["max"]
-        return ratio > OPPOSITE_SIGN_MARGIN * config.yield_utilization_limit
-
-    return _governing_imperfection_sign(
-        panel, config, lambda sign: _solve_u3_path(panel, config, sign), reaches_yield
+    shared: dict[str, Any] = {}
+    return _governing_imperfection(
+        lambda imperfection, stop: _solve_u3_path(panel, config, shared, imperfection, stop), shared
     )
-
-
-def _state_at_load(
-    panel: S3PanelInput | U3PanelInput,
-    modes: Sequence[RitzMode],
-    load_factor: float,
-    config: S3SolverConfig,
-    runtime: RitzRuntime,
-) -> list[float] | None:
-    """Return the stable state at one load, reached in three steps, or None."""
-
-    amplitudes = [0.0 for _ in modes]
-    for fraction in (0.0, 0.5, 0.8, 1.0):
-        amplitudes, converged, _ = _solve_stable_equilibrium(
-            panel, modes, fraction * load_factor, amplitudes, config, runtime
-        )
-        if not converged:
-            return None
-    return amplitudes
 
 
 def _solve_u3_path(
     panel: U3PanelInput,
     config: S3SolverConfig,
-    imperfection_sign: float,
-) -> S3Result:
-    """Follow the U3 load path for one sign of the plate imperfection."""
+    shared: dict[str, Any],
+    imperfection: np.ndarray | None,
+    stop: float | None,
+) -> S3Result | None:
+    """Follow the U3 load path for one plate imperfection, see :func:`_solve_s3_path`."""
 
     validation_reasons = collect_u3_validation_reasons(panel, config)
     validation_error = validation_reasons[0] if validation_reasons else None
@@ -8013,7 +8358,15 @@ def _solve_u3_path(
             ["zero-variable-load"],
         )
 
-    modes = build_u3_ritz_modes(panel, config, imperfection_sign)
+    if imperfection is None:
+        shared["candidates"] = _imperfection_candidates(
+            panel,
+            build_u3_ritz_modes(panel, config, ()),
+            "plate",
+            config.plate_imperfection_breadth_fraction * min(panel.length, panel.width),
+        )
+        imperfection = shared["candidates"][0]
+    modes = build_u3_ritz_modes(panel, config, imperfection)
     runtime = _build_ritz_runtime(panel, modes, config)
     amplitudes = [0.0 for _ in modes]
     amplitudes, pressure_converged, pressure_iterations = _solve_stable_equilibrium(
@@ -8071,141 +8424,51 @@ def _solve_u3_path(
             validation_reasons,
         )
 
-    buckling = elastic_u3_buckling_factors(panel, modes, config)
+    if "buckling" not in shared:
+        shared["buckling"] = elastic_u3_buckling_factors(panel, modes, config)
+    buckling = shared["buckling"]
     buckling_factor = buckling["critical_factor"]
     path_reference = _path_reference(panel, _optional_float(buckling_factor), config)
     elastic_buckling_usage = None if buckling_factor is None else 1.0 / max(buckling_factor, EPS)
 
-    previous_load = 0.0
-    previous_yield = pressure_yield["max"]
-    yield_capacity_factor: float | None = None
-    max_iterations = pressure_iterations
-    collapse_state = "first-yield"
-    final_yield = pressure_yield
-
-    accepted_steps = 0
-    rejected_steps = 0
-    cutbacks = 0
-    min_accepted_step: float | None = None
-    max_accepted_step: float | None = None
-    current_step = min(
-        max(config.initial_load_step, config.min_load_step, EPS),
-        max(config.max_load_step, config.min_load_step, EPS),
+    followed = _follow_load_path(
+        _LoadPath(runtime, config),
+        amplitudes,
+        pressure_yield["max"],
+        lambda state, load: float(u3_yield_utilization(panel, modes, state, load, config, runtime)["max"]),
+        config.yield_utilization_limit,
+        path_reference,
+        stop,
     )
-    cutback_factor = min(max(config.load_step_cutback, EPS), 0.95)
-
-    while previous_load < path_reference["load_range"] * (1.0 - 1.0e-9):
-        step = _next_load_step(current_step, previous_load, path_reference, cutbacks)
-        load_factor = min(previous_load + step, path_reference["load_range"])
-        attempted_step = load_factor - previous_load
-        trial_amplitudes, converged, iterations = _solve_stable_equilibrium(
+    if followed.kind == "passed":
+        return None
+    amplitudes = followed.amplitudes.tolist()
+    continuation = _continuation_summary(followed, config)
+    if followed.kind == "non-convergence":
+        return _attach_reliability(
+            _invalid_u3_result(
+                "non-convergence",
+                {
+                    "stage": "in-plane-continuation",
+                    "load_factor": followed.load,
+                    "buckling": buckling,
+                    "continuation": continuation,
+                },
+            ),
             panel,
-            modes,
-            load_factor,
-            amplitudes,
             config,
-            runtime,
+            "U3",
+            solve_u3_panel,
+            validation_reasons,
         )
-        max_iterations = max(max_iterations, iterations)
-        if not converged:
-            rejected_steps += 1
-            next_step = attempted_step * cutback_factor
-            if (
-                next_step < max(config.min_load_step, EPS)
-                or cutbacks >= config.max_load_step_cutbacks
-            ):
-                continuation = _continuation_summary(
-                    accepted_steps,
-                    rejected_steps,
-                    cutbacks,
-                    previous_load,
-                    min_accepted_step,
-                    max_accepted_step,
-                    current_step,
-                    config,
-                )
-                continuation["attempted_load_factor"] = load_factor
-                continuation["attempted_step"] = attempted_step
-                continuation["next_cutback_step"] = next_step
-                continuation["newton_iterations"] = iterations
-                continuation["cutback_exhausted"] = True
-                return _attach_reliability(
-                    _invalid_u3_result(
-                        "non-convergence",
-                        {
-                            "stage": "in-plane-continuation",
-                            "load_factor": load_factor,
-                            "iterations": iterations,
-                            "buckling": buckling,
-                            "continuation": continuation,
-                        },
-                    ),
-                    panel,
-                    config,
-                    "U3",
-                    solve_u3_panel,
-                    validation_reasons,
-                )
-            current_step = next_step
-            cutbacks += 1
-            continue
-
-        lower_amplitudes = amplitudes
-        amplitudes = trial_amplitudes
-        accepted_steps += 1
-        min_accepted_step = (
-            attempted_step
-            if min_accepted_step is None
-            else min(min_accepted_step, attempted_step)
-        )
-        max_accepted_step = (
-            attempted_step
-            if max_accepted_step is None
-            else max(max_accepted_step, attempted_step)
-        )
-        final_yield = u3_yield_utilization(panel, modes, amplitudes, load_factor, config, runtime)
-        if final_yield["max"] >= config.yield_utilization_limit:
-
-            def yield_ratio_at(trial_load: float) -> float:
-                nonlocal lower_amplitudes
-                state, trial_converged, _ = _solve_stable_equilibrium(
-                    panel, modes, trial_load, lower_amplitudes, config, runtime
-                )
-                if not trial_converged:
-                    return math.inf
-                ratio = float(
-                    u3_yield_utilization(panel, modes, state, trial_load, config, runtime)["max"]
-                )
-                if ratio < config.yield_utilization_limit:
-                    lower_amplitudes = state
-                return ratio
-
-            yield_capacity_factor = _refine_failure_load(
-                yield_ratio_at,
-                previous_load,
-                previous_yield,
-                load_factor,
-                final_yield["max"],
-                config.yield_utilization_limit,
-            )
-            previous_load = load_factor
-            break
-        previous_load = load_factor
-        previous_yield = final_yield["max"]
-        if previous_load >= 2.0:
-            current_step = min(current_step * config.load_step_growth, max(config.max_load_step, step))
-
-    continuation = _continuation_summary(
-        accepted_steps,
-        rejected_steps,
-        cutbacks,
-        previous_load,
-        min_accepted_step,
-        max_accepted_step,
-        current_step,
-        config,
+    final_yield = (
+        u3_yield_utilization(panel, modes, amplitudes, followed.load, config, runtime)
+        if followed.load > 0.0
+        else pressure_yield
     )
-
+    stability_loss = followed.stability
+    collapse_state = "first-yield" if stability_loss is None else "local-stability-loss"
+    yield_capacity_factor = None if followed.kind == "range" else followed.load
     if yield_capacity_factor is None or yield_capacity_factor <= EPS:
         return _attach_reliability(
             _invalid_u3_result(
@@ -8232,6 +8495,8 @@ def _solve_u3_path(
     )
     raw_ultimate_capacity_factor = yield_capacity_factor
     confidence_downgrades = _slender_plate_downgrades(panel)
+    if stability_loss is not None:
+        confidence_downgrades.append("continuation-lost-stability")
     # Never lifted to the elastic envelope (the reported ultimate capacity is
     # the first-yield capacity).
     reported_ultimate_capacity_factor = raw_ultimate_capacity_factor
@@ -8254,7 +8519,8 @@ def _solve_u3_path(
     diagnostics = {
         "panel_family": "U3",
         "collapse_state": collapse_state,
-        "plate_imperfection_sign": imperfection_sign,
+        "continuation_stability_loss": stability_loss,
+        "plate_imperfection": _imperfection_summary(modes, imperfection, shared["candidates"]),
         "capacity_factor": reported_ultimate_capacity_factor,
         "raw_capacity_factor": raw_ultimate_capacity_factor,
         "yield_capacity_factor": yield_capacity_factor,
@@ -8262,7 +8528,7 @@ def _solve_u3_path(
         "pressure_preload_yield_utilization": pressure_yield,
         "pressure_preload_response": pressure_preload_response,
         "final_yield_utilization": final_yield,
-        "max_newton_iterations": max_iterations,
+        "pressure_preload_iterations": pressure_iterations,
         "mode_count": len(modes),
         "ritz_basis": _ritz_basis_summary(panel, config),
         "load_components": normalized_load_components(panel),
@@ -8279,11 +8545,12 @@ def _solve_u3_path(
     } if config.include_solver_diagnostics else {
         "panel_family": "U3",
         "collapse_state": collapse_state,
-        "plate_imperfection_sign": imperfection_sign,
+        "continuation_stability_loss": stability_loss,
+        "plate_imperfection": _imperfection_summary(modes, imperfection, shared["candidates"]),
         "capacity_factor": reported_ultimate_capacity_factor,
         "raw_capacity_factor": raw_ultimate_capacity_factor,
         "yield_capacity_factor": yield_capacity_factor,
-        "max_newton_iterations": max_iterations,
+        "pressure_preload_iterations": pressure_iterations,
         "mode_count": len(modes),
         "support_notes": _support_model_notes(panel),
         "continuation": continuation,

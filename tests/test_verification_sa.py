@@ -14,6 +14,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+import reference_path
+
 from anybuckling.semianalytical import solver as S
 
 E, NU = 210000.0, 0.3
@@ -197,7 +199,9 @@ def test_b1_stress_peak_is_found_between_the_configured_grid_points(panel):
 @pytest.mark.parametrize('panel, reference', [
     (u3(4000, 800, 6.667, tau=150), 1.231),
     (u3(4000, 800, 6.667, sx=115, tau=69), 1.126),
-    (u3(2400, 800, 6.667, sx=170, p=0.0197), 1.218),  # the imperfection against the pressure governs
+    # The imperfection against the pressure governs.  It yields at 1.218 after a jump at a limit point, which the load
+    # steps of that solution passed; the independent path follower finds the limit point at 1 / 1.27970.
+    (u3(2400, 800, 6.667, sx=170, p=0.0197), 1.2797),
     (u3(800, 800, 6.667, sx=110, sy=110), 1.069),
     (u3(2400, 800, 4, sx=140), 1.171),
     (u3(4000, 800, 5.333, sy=340), 9.033),
@@ -381,7 +385,9 @@ def test_a2_plate_membrane_action_does_not_relieve_the_beam_column():
     (s3(4120, 738, 13, ('Angle', 238, 11, 238, 26), fy=325, sx=16.8, sy=84.8, tau=38.8), 1.026836, (13, 2)),
     (s3(4911.919547136329, 632.6175532400342, 5.270820570211069,
         ('T-bar', 214.75840551508372, 9.62027875447307, 375.8730046972029, 21.244786421153485), fy=390,
-        sx=218.8561719468798, sy=103.86666529140159, tau=20.02036437141193), 3.49494, (25, 4)),
+        # 3.49494 was the yield beyond a limit point at 1 / 3.7571 with the imperfection (2,1), see test_s1_row_912.
+        # The imperfection (1,1), within 1 % of the lowest elastic factor, yields at 1 / 4.0046.
+        sx=218.8561719468798, sy=103.86666529140159, tau=20.02036437141193), 4.0046, (25, 4)),
     (s3(4118.3616764732315, 737.9833270617548, 12.965910476567755,
         ('Angle', 237.8705266374554, 10.946652293553255, 237.8705266374554, 25.98457173980806),
         sx=41.95812130249663, sy=211.8531972426081, tau=97.09424901935166), 2.52625, (13, 2)),
@@ -712,6 +718,178 @@ def test_r1_the_load_path_does_not_jump_to_another_buckled_shape():
 
 
 # Review round 2 (specs/sa-r3.md) -------------------------------------------------------------------------------------------
+def paths(panel, **config):
+    '''Every load path of a panel: (solver result, imperfection), the governing one or not.'''
+    config, shared = S.S3SolverConfig(**config), {}
+    follow = S._solve_u3_path if isinstance(panel, S.U3PanelInput) else S._solve_s3_path
+    first = follow(panel, config, shared, None, None)
+    assert first.valid, first.invalid_reason
+    for imperfection in shared['candidates']:
+        result = follow(panel, config, shared, imperfection, None)
+        assert result.valid, result.invalid_reason
+        yield result, reference_path.panel_energy(S, panel, config, imperfection)
+
+
+FOLDS = [
+    # Review: displacement-controlled continuation of the same energy, limit point at 0.762890 (15 x 9: 0.762812).
+    (s3(2000, 800, 800 / 110, ('T-bar', 350, 14, 180, 20), sx=120, p=.075), 1.31080),
+    # Row 776 of the random comparison: limit point at 1.210942, was 0.4194.
+    (s3(4285.705159147585, 766.8980758680364, 4.179399405845645,
+        ('T-bar', 354.3633381026013, 13.212282698485538, 742.418227568182, 29.028666473789198), fy=390.0,
+        sx=-54.49181012662849, sy=-36.10953575335216, tau=37.62290328190947, p=0.0358565340557722), 0.8258),
+]
+
+
+@pytest.mark.parametrize('panel, reference', FOLDS)
+@pytest.mark.parametrize('step', [0.005, 0.05, 0.5])
+def test_s1_the_first_limit_point_ends_the_load_path(panel, reference, step):
+    result = solve(panel, initial_load_step=step)
+    assert result.ultimate_usage_factor == pytest.approx(reference, rel=1e-4)
+    loss = result.diagnostics['continuation_stability_loss']
+    assert loss['type'] == 'limit-point' and result.confidence == 'low'
+
+
+def test_s1_reference_energy_is_consistent():
+    '''Gradient and Hessian of the independent energy against finite differences.'''
+    panel = replace(FOLDS[0][0], shear_stress=30.0)
+    _, energy = next(paths(panel, auto_mode_count=False))
+    r = np.random.default_rng(0)
+    q, d = [r.normal(size=len(energy.linear)) * 2e3 / np.sqrt(energy.linear) for _ in range(2)]
+    load, h = 1.7 * energy.kink, 1e-4
+    gradient, hessian, rate = energy.derivatives(q, load)
+    assert (energy.energy(q + h * d, load) - energy.energy(q - h * d, load)) / 2 / h == pytest.approx(gradient @ d, rel=1e-6)
+    differences = [(energy.derivatives(q + h * d, load)[0] - energy.derivatives(q - h * d, load)[0]) / 2 / h - hessian @ d,
+                   (energy.derivatives(q, load + h)[0] - energy.derivatives(q, load - h)[0]) / 2 / h - rate]
+    for difference, value in zip(differences, (hessian @ d, rate)):
+        assert np.abs(difference).max() <= 1e-6 * np.abs(value).max()
+
+
+def test_s1_row_912():
+    '''Imperfection (2,1): the load path ends at the limit point of the independent energy (was yield at 1 / 3.49494).'''
+    panel = s3(4911.919547136329, 632.6175532400342, 5.270820570211069,
+               ('T-bar', 214.75840551508372, 9.62027875447307, 375.8730046972029, 21.244786421153485), fy=390,
+               sx=218.8561719468798, sy=103.86666529140159, tau=20.02036437141193)
+    basis = dict(auto_mode_count=False, longitudinal_modes=tuple(range(1, 26)), transverse_modes=(1, 2, 3, 4))
+    result, energy = next(paths(panel, **basis))
+    assert result.diagnostics['plate_imperfection']['largest_mode'] == 'local:2,1'
+    assert 1 / result.ultimate_usage_factor == pytest.approx(reference_path.first_singular_load(energy, 0.3), rel=1e-4)
+
+
+def slender_panels(count, seed):
+    import random
+    r = random.Random(seed)
+    for i in range(count):
+        b = r.uniform(500, 900)
+        t = b / r.uniform(60, 160)
+        sx, sy, tau = [r.choice([0, 1, 1]) * r.uniform(-.3, 1) * f for f in (250, 170, 140)]
+        if max(sx, sy, abs(tau)) < 20:
+            sx = 140
+        p = r.choice([0, 1]) * r.uniform(.1, .6) * 2 * (t / b) ** 2 * 355
+        load = dict(sx=sx, sy=sy, sy2=sy * r.choice([1, .5]), tau=tau, p=p)
+        if i % 3 == 0:
+            yield u3(b * r.uniform(1, 3), b, t, **load)
+        else:
+            stf = (r.choice(['T-bar', 'Angle']), r.uniform(200, 400), r.uniform(9, 14), r.uniform(100, 200), r.uniform(12, 25))
+            yield s3(min(3 * b, r.uniform(1500, 3000)), b, t, stf, end='Sniped' if i % 3 == 1 else 'Cont', **load)
+
+
+def check_against_follower(panel, **config):
+    '''No capacity beyond the first singular point of the independent path, and no stability loss without one.'''
+    lost = 0
+    for result, energy in paths(panel, **config):
+        capacity = result.diagnostics['yield_capacity_factor']
+        if result.diagnostics['continuation_stability_loss'] is None:
+            assert reference_path.first_singular_load(energy, 0.998 * capacity) is None, panel
+        else:
+            lost += 1
+            singular = reference_path.first_singular_load(energy, 1.02 * capacity)
+            assert singular == pytest.approx(capacity, rel=2e-3), panel
+    return lost
+
+
+def test_s1_no_capacity_beyond_the_first_limit_point():
+    '''Small basis to keep the time short; the same check with the full basis for 330 panels is in the round 3 report.'''
+    basis = dict(auto_mode_count=False, longitudinal_modes=(1, 2, 3, 4), transverse_modes=(1, 2, 3))
+    lost = sum(check_against_follower(panel, **basis) for panel in slender_panels(60, 7))
+    assert lost + check_against_follower(FOLDS[0][0], **basis) >= 1
+
+
+def test_s2_pressure_does_not_hide_the_governing_imperfection_sign():
+    '''Review: independent energy continuation 0.961635 / 1.016334 for the two signs, both stable up to yield.'''
+    panel = s3(3200, 800, 800 / 110, ('T-bar', 300, 14, 160, 20), sx=112, sy=28, tau=56, p=.0556)
+    assert solve(panel).ultimate_usage_factor == pytest.approx(1.016334, rel=2e-4)
+    signs = [result.ultimate_usage_factor for result, _ in paths(panel)][:2]
+    assert sorted(signs) == pytest.approx([0.961635, 1.016334], rel=2e-4)
+    assert solve(panel).ultimate_usage_factor == max(signs)
+
+
+@pytest.mark.parametrize('panel', [
+    u3(2400, 800, 10, sx=100, p=0.02), u3(800, 800, 9, sx=100, p=0.03),
+    s3(2400, 800, 12, ('T-bar', 300, 12, 150, 20), sy=70, p=0.05)])
+def test_s2_both_signs_are_solved_under_pressure(panel):
+    solve_all = [result.ultimate_usage_factor for result, _ in paths(panel)]
+    assert len(solve_all) >= 2 and min(solve_all) < max(solve_all)
+    assert solve(panel).ultimate_usage_factor == pytest.approx(max(solve_all), rel=1e-9)
+
+
+@pytest.mark.parametrize('scale', [1, 0.69, 1.3])
+def test_s3_tied_critical_modes_are_all_solved(scale):
+    '''Aspect ratio sqrt(2): (1,1) and (2,1) have the same factor.  Independent Marguerre solution (review, 8 x 5 modes,
+    Gauss integration): 0.781170 and 1.077871.  S3 at sqrt(12): 0.883234 and 1.043631.'''
+    plate = u3(800 * 2 ** .5, 800, 800 / 85, sx=180)
+    assert solve(scale_size(plate, scale)).ultimate_usage_factor == pytest.approx(1.077871, rel=5e-4)
+    factors = [result.ultimate_usage_factor for result, _ in paths(scale_size(plate, scale))]
+    assert sorted(factors) == pytest.approx([0.781170, 1.077871], rel=5e-4)
+    assert solve(scale_size(plate, scale)).ultimate_usage_factor == max(factors)
+    panel = s3(800 * 12 ** .5, 800, 800 / 90, ('T-bar', 350, 14, 180, 20), sx=180)
+    assert solve(scale_size(panel, scale)).ultimate_usage_factor == pytest.approx(1.043631, rel=2e-3)
+
+
+def panels_of_all_kinds(count, seed, highest_slenderness):
+    '''Every second panel has two critical modes with exactly the same factor.'''
+    import random
+    r = random.Random(seed)
+    for i in range(count):
+        b = r.uniform(500, 900)
+        t = b / r.uniform(25, highest_slenderness)
+        if i % 2:
+            m = r.choice([1, 2, 3])
+            length, sx, sy, tau = b * math.sqrt(m * (m + 1)), r.uniform(80, 250), 0.0, 0.0
+        else:
+            length = b * r.uniform(1, 4)
+            sx, sy, tau = [r.choice([0, 1, 1]) * r.uniform(-.6, 1) * f for f in (250, 150, 140)]
+            sx = sx if sx or sy or tau else 150.0
+        load = dict(sx=sx, sy=sy, tau=tau, p=r.choice([0, 0, 1]) * r.uniform(.02, .4) * 2 * (t / b) ** 2 * 355)
+        kind = r.choice(['plate', 'T-bar', 'Angle', 'Flatbar', 'L-bulb'])
+        if kind == 'plate':
+            yield u3(length, b, t, **load)
+        else:
+            stf = {'Flatbar': ('Flatbar', r.uniform(100, 200), 14, 0, 0),
+                   'L-bulb': ('L-bulb', r.uniform(200, 400), r.uniform(9, 14), r.uniform(30, 50), r.uniform(15, 30))}.get(
+                kind, (kind, r.uniform(200, 400), r.uniform(9, 14), r.uniform(80, 180), r.uniform(12, 25)))
+            yield s3(length, b, t, stf, end=r.choice(['Cont', 'Cont', 'Sniped']), **load)
+
+
+def test_s3_similar_panels_have_the_same_usage_factors():
+    '''Item 3 (0.3 to 3) and item 7 (0.001 and 10): under equal stresses only ratios of lengths matter.'''
+    for i, panel in enumerate(panels_of_all_kinds(200, 5, 90)):
+        base = solve(panel)
+        for factor in ((0.3, 3) if i % 4 else (0.001, 10)):
+            scaled = solve(scale_size(panel, factor))
+            assert scaled.valid == base.valid and scaled.invalid_reason == base.invalid_reason
+            if base.valid:
+                for name in ('ultimate_usage_factor', 'buckling_usage_factor', 'elastic_buckling_usage_factor'):
+                    assert getattr(scaled, name) == pytest.approx(getattr(base, name), rel=1e-6), (panel, factor)
+
+
+@pytest.mark.parametrize('slenderness', [45, 65, 110])
+def test_s3_change_of_basis_stays_small_with_tied_modes(slenderness):
+    for load in (dict(tau=120), dict(sx=100, sy=50), dict(sx=100, tau=70), dict(sx=60, sy=60, tau=60)):
+        below, above = [solve(u3(1600, 800, 800 / (slenderness * f), **load)).ultimate_usage_factor
+                        for f in (1 - 1e-6, 1 + 1e-6)]
+        assert above == pytest.approx(below, rel=5e-3)
+
+
 @pytest.mark.parametrize('convention, reference', [('puls', 1.010484), ('mechanical', 1.002230)])
 @pytest.mark.parametrize('side', ['stiffener', 'both'])
 def test_s4_yield_between_the_end_and_midspan_of_a_sniped_stiffener(convention, reference, side):
@@ -826,6 +1004,32 @@ def test_s5_a_refused_second_solve_is_not_valid(monkeypatch):
     assert list(vector[:3]) == [math.inf, math.inf, 0.0]
 
 
+def test_s6_tiny_shear_gives_the_result_without_shear():
+    '''Review: 1.019842 without shear, 0.981332 with 0.00001 MPa.'''
+    factors = [solve(u3(2400, 800, 800 / 70, sx=-334, p=.6 * 355 / 70 ** 2, tau=tau)).ultimate_usage_factor
+               for tau in (0, 1e-9, 1e-5, -1e-5)]
+    assert max(factors) <= min(factors) * (1 + 1e-6)
+
+
+def test_s6_usage_factor_is_continuous_where_a_stress_vanishes():
+    '''One-sided limits at zero shear, sigma_x and sigma_y.'''
+    compared = 0
+    for panel in panels_of_all_kinds(200, 11, 70):
+        axial = [name for name in vars(panel) if name.startswith('axial_stress')]
+        for names in (['shear_stress'], axial, ['transverse_stress_1', 'transverse_stress_2']):
+            zero = replace(panel, **{name: 0.0 for name in names})
+            if not S._has_variable_load(zero) or zero == panel and names != ['shear_stress']:
+                continue
+            base = solve(zero)
+            for change in (1e-6, -1e-6):
+                near = solve(replace(panel, **{name: change for name in names}))
+                assert near.valid == base.valid, panel
+                if base.valid:
+                    compared += 1
+                    assert near.ultimate_usage_factor == pytest.approx(base.ultimate_usage_factor, rel=2e-5), (panel, names)
+    assert compared > 500
+
+
 @pytest.mark.parametrize('stf', [('T-bar', 250, 10, 100, 15), ('Angle', 300, 11, 100, 16), ('Flatbar', 180, 14, 0, 0),
                                  ('L-bulb', 240, 10, 40, 22)])
 @pytest.mark.parametrize('end', ['Cont', 'Sniped'])
@@ -847,3 +1051,22 @@ def test_s7_torsional_stress_is_the_warping_stress_of_the_rotating_stiffener(stf
             panel.flange_width - (web * panel.web_thickness ** 2 + flange * panel.flange_width ** 2)
             / 2 / (web * panel.web_thickness + flange * panel.flange_width))
         assert torsion['stress'] == pytest.approx(E * edge * curvature, rel=1e-4)
+
+
+def test_s8_opposite_end_stresses_without_mean_are_solved():
+    '''The path range came from the mean stress, which is zero here.  UF is proportional to the load.'''
+    factors = [solve(u3(2400, 800, 16, sx=load, sx2=-load)).ultimate_usage_factor / load for load in (1, 10, 100)]
+    near = solve(u3(2400, 800, 16, sx=1, sx2=-1.00001)).ultimate_usage_factor
+    assert max(factors + [near]) <= min(factors + [near]) * (1 + 1e-4)
+    panel = s3(2400, 800, 16, ('T-bar', 250, 12, 120, 16), sy=1, sy2=-1)
+    assert solve(panel).ultimate_usage_factor == pytest.approx(solve(scale_loads(panel, 80)).ultimate_usage_factor / 80, rel=1e-6)
+
+
+@pytest.mark.parametrize('panel', [
+    s3(3000, 600, 14, ('T-bar', 250, 10, 100, 15), sx=-190, p=.16, end='Sniped'),
+    s3(2400, 700, 12, ('T-bar', 300, 12, 150, 20), sx=120, sy=40, p=.05), u3(2400, 800, 12, sx=120, tau=40)])
+@pytest.mark.parametrize('step', [0.005, 0.5])
+def test_s8_diagnostics_describe_the_state_at_the_capacity(panel, step):
+    result = solve(panel, initial_load_step=step)
+    assert result.diagnostics['collapse_state'] in ('major-yield', 'first-yield')
+    assert result.diagnostics['final_yield_utilization']['max'] == pytest.approx(1, abs=1e-6)
