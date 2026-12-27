@@ -2536,6 +2536,7 @@ def _validation_domain(
         "aspect_ratio_limits": [config.min_aspect_ratio, config.max_aspect_ratio],
         "plate_slenderness": plate_slenderness,
         "max_plate_slenderness": config.max_plate_slenderness,
+        "max_short_side_slenderness": MAX_SHORT_SIDE_SLENDERNESS,
         "in_plane_support": panel.in_plane_support,
         "support_model": SUPPORTED_IN_PLANE_SUPPORTS.get(panel.in_plane_support),
         "pressure": panel.pressure,
@@ -2632,7 +2633,10 @@ def collect_s3_validation_reasons(panel: S3PanelInput, config: S3SolverConfig) -
         aspect_ratio = panel.length / panel.width
         if aspect_ratio < config.min_aspect_ratio or aspect_ratio > config.max_aspect_ratio:
             reasons.append("aspect ratio")
-    if panel.plate_thickness > EPS and panel.width / panel.plate_thickness > config.max_plate_slenderness:
+    if panel.plate_thickness > EPS and (
+        panel.width / panel.plate_thickness > config.max_plate_slenderness
+        or _short_side_slenderness(panel) > MAX_SHORT_SIDE_SLENDERNESS
+    ):
         reasons.append("slenderness")
     if panel.web_thickness > EPS and panel.stiffener_height / panel.web_thickness > config.max_web_slenderness:
         reasons.append("slenderness")
@@ -2697,7 +2701,10 @@ def collect_u3_validation_reasons(panel: U3PanelInput, config: S3SolverConfig) -
         aspect_ratio = panel.length / panel.width
         if aspect_ratio < config.min_aspect_ratio or aspect_ratio > config.max_aspect_ratio:
             reasons.append("aspect ratio")
-    if panel.plate_thickness > EPS and panel.width / panel.plate_thickness > config.max_plate_slenderness:
+    if panel.plate_thickness > EPS and (
+        panel.width / panel.plate_thickness > config.max_plate_slenderness
+        or _short_side_slenderness(panel) > MAX_SHORT_SIDE_SLENDERNESS
+    ):
         reasons.append("slenderness")
     return list(dict.fromkeys(reasons))
 
@@ -3358,6 +3365,116 @@ def _assign_family_imperfections(
     return updated
 
 
+def _with_shear_critical_imperfection(
+    panel: S3PanelInput | U3PanelInput,
+    modes: list[RitzMode],
+    family: str,
+    amplitude: float,
+) -> list[RitzMode]:
+    """Give a plate family the shape of its critical mode under shear.
+
+    Without shear the critical mode is one sine product, which
+    :func:`_assign_family_imperfections` already selects.  Shear couples the
+    sine products, so the critical mode is inclined; a single product then
+    excites it only weakly and the first-yield load is overestimated.  The
+    eigenvector of the coupled problem is scaled to the tolerance amplitude at
+    its largest deflection (DNV-CG-0128 Sec.6: imperfections in the critical
+    eigenmode).
+    """
+
+    if abs(panel.shear_stress) * panel.plate_thickness <= EPS or amplitude <= EPS:
+        return modes
+    indices = [index for index, mode in enumerate(modes) if mode.family == family]
+    if len(indices) < 2:
+        return modes
+    family_modes = [modes[index] for index in indices]
+    geometric, coupling = _ritz_geometric_matrix(panel, family_modes)
+    if coupling["coupled_terms"] == 0:
+        return modes
+    scale = 1.0 / np.sqrt(np.asarray([mode.linear_stiffness for mode in family_modes]))
+    eigenvalues, vectors = np.linalg.eigh(geometric * scale[:, None] * scale[None, :])
+    if eigenvalues[-1] <= EPS:
+        return modes
+    shape = scale * vectors[:, -1]
+    m = np.asarray([mode.m for mode in family_modes])
+    n = np.asarray([mode.n for mode in family_modes])
+    x = np.linspace(0.0, 1.0, 8 * int(m.max()) + 1)
+    y = np.linspace(0.0, 1.0, 8 * int(n.max()) + 1)
+    deflection = np.sin(math.pi * np.outer(x, m)) @ (
+        shape[:, None] * np.sin(math.pi * np.outer(n, y))
+    )
+    peak = float(deflection.flat[int(np.argmax(np.abs(deflection)))])
+    updated = list(modes)
+    for index, value in zip(indices, shape * (amplitude / peak)):
+        updated[index] = replace(updated[index], imperfection=float(value))
+    return updated
+
+
+def _with_imperfection_sign(modes: list[RitzMode], family: str, sign: float) -> list[RitzMode]:
+    if sign > 0.0:
+        return modes
+    return [
+        replace(mode, imperfection=-mode.imperfection)
+        if mode.family == family and mode.imperfection != 0.0
+        else mode
+        for mode in modes
+    ]
+
+
+def _opposite_imperfection_differs(
+    panel: S3PanelInput | U3PanelInput,
+    modes: Sequence[RitzMode],
+) -> bool:
+    """Return whether the plate imperfection of opposite sign is another problem.
+
+    The sign of the production imperfection is unknown.  It is immaterial
+    when a mirror image of the panel in x or y (or both, or the reversal of
+    all deflections) has the same loads and all other deflections, and only
+    the plate imperfection reversed.  Lateral pressure acts to one side, the
+    stiffener bow of the S3 panel fixes a direction of its own, shear changes
+    sign under a single mirror, and unequal ends exclude the mirror in that
+    direction.  A (1, 1) imperfection adds to the pressure deflection, so its
+    opposite is always milder.
+    """
+
+    family = "local" if isinstance(panel, S3PanelInput) else "plate"
+    imperfect = [mode for mode in modes if mode.family == family and mode.imperfection != 0.0]
+    if not imperfect:
+        return False
+    pressure = panel.pressure > 0.0
+    largest = max(imperfect, key=lambda mode: abs(mode.imperfection))
+    if pressure and largest.m == 1 and largest.n == 1:
+        return False
+    if isinstance(panel, S3PanelInput) and pressure:
+        # The (1, 1) entry then carries the pressure deflection as well.
+        imperfect = [mode for mode in imperfect if (mode.m, mode.n) != (1, 1)] or [largest]
+    bows = [mode for mode in modes if mode.family == "global-cylindrical" and mode.imperfection != 0.0]
+    axial = _axial_edge_stresses(panel)
+    uniform_x = panel.transverse_stress_1 == panel.transverse_stress_2
+    uniform_y = axial[0] == axial[1]
+    shear = panel.shear_stress != 0.0
+
+    def signs(group: Sequence[RitzMode], mirror_x: bool, mirror_y: bool) -> set[int]:
+        return {
+            (-1) ** ((mode.m + 1) * mirror_x + (mode.n + 1) * (mirror_y and mode.n > 0))
+            for mode in group
+        }
+
+    for mirror_x, mirror_y in ((False, False), (True, False), (False, True), (True, True)):
+        if (mirror_x and not uniform_x) or (mirror_y and not uniform_y):
+            continue
+        if shear and mirror_x != mirror_y:
+            continue
+        for reversal in (1, -1):
+            if pressure and reversal < 0:
+                continue
+            plate = {reversal * sign for sign in signs(imperfect, mirror_x, mirror_y)}
+            bow = {reversal * sign for sign in signs(bows, mirror_x, mirror_y)}
+            if plate == {-1} and bow <= {1}:
+                return False
+    return True
+
+
 def _local_pressure_imperfection(panel: S3PanelInput) -> float:
     """Return the pressure-induced extra local plate imperfection.
 
@@ -3394,6 +3511,24 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
     return max(minimum, int(math.ceil(ratio - 1.0e-9)) + 1)
 
 
+# Plates with a short side above 80 t are loaded far beyond local buckling at
+# first yield: the buckles flatten and the yield point moves into narrow edge
+# strips.  Their basis reaches the third harmonic of the critical buckle in
+# both directions; above 140 t one step further.  Against a basis of
+# (5 a/b + 2) x 7 half-waves the first-yield usage factor of simply supported
+# plates is then at most 2 % low up to 110 t, 5 % up to 140 t and 7 % up to
+# 200 t, where the default basis is up to 35 % low.
+SLENDER_PLATE_RATIO = 80.0
+VERY_SLENDER_PLATE_RATIO = 140.0
+# Beyond 200 t (also the range of validity in the PULS manual) the basis error
+# grows to more than 10 % on the unsafe side: such plates are refused.
+MAX_SHORT_SIDE_SLENDERNESS = 200.0
+
+
+def _short_side_slenderness(panel: S3PanelInput | U3PanelInput) -> float:
+    return min(panel.length, panel.width) / max(panel.plate_thickness, EPS)
+
+
 def _merged_mode_tuple(configured: Sequence[int], count: int) -> tuple[int, ...]:
     return tuple(sorted(set(int(value) for value in configured) | set(range(1, count + 1))))
 
@@ -3410,7 +3545,8 @@ def plate_mode_tuples(
     (S1 of the calculation review: a fixed m <= 3 basis is up to +352 %
     unconservative at a/b = 12, and the ultimate needs about twice the
     half-waves of the elastic factor) and, for plates wider than long
-    (b > a), about 2 b/a transverse half-waves.
+    (b > a), about 2 b/a transverse half-waves.  Slender plates get more
+    half-waves in both directions, see ``SLENDER_PLATE_RATIO``.
     """
 
     longitudinal = tuple(config.longitudinal_modes)
@@ -3426,6 +3562,15 @@ def plate_mode_tuples(
             transverse,
             _auto_half_wave_count(panel.width, panel.length, 2),
         )
+    slenderness = _short_side_slenderness(panel)
+    if slenderness > SLENDER_PLATE_RATIO:
+        extra, short_count = (2, 6) if slenderness > VERY_SLENDER_PLATE_RATIO else (1, 4)
+        ratio = max(panel.length, panel.width) / max(min(panel.length, panel.width), EPS)
+        counts = (int(math.ceil(3.0 * ratio - 1.0e-9)) + extra, short_count)
+        if panel.width > panel.length:
+            counts = (counts[1], counts[0])
+        longitudinal = _merged_mode_tuple(longitudinal, counts[0])
+        transverse = _merged_mode_tuple(transverse, counts[1])
     return longitudinal, transverse
 
 
@@ -3447,6 +3592,7 @@ def build_ritz_modes(
     section: S3SectionProperties,
     config: S3SolverConfig,
     global_stiffness_scale: float = 1.0,
+    imperfection_sign: float = 1.0,
 ) -> list[RitzMode]:
     modes: list[RitzMode] = []
     global_pressure_share = (
@@ -3571,6 +3717,10 @@ def build_ritz_modes(
             * panel.length,
         },
     )
+    modes = _with_shear_critical_imperfection(
+        panel, modes, "local", config.plate_imperfection_breadth_fraction * panel.width
+    )
+    modes = _with_imperfection_sign(modes, "local", imperfection_sign)
     # The pressure-induced extra local deflection keeps its own symmetric
     # long-wave shape: it adds to the fundamental (1,1) local mode rather than
     # to whichever local mode is elastically critical.
@@ -3597,7 +3747,11 @@ def _isotropic_plate_stiffness(panel: U3PanelInput | S3PanelInput) -> Orthotropi
     )
 
 
-def build_u3_ritz_modes(panel: U3PanelInput, config: S3SolverConfig) -> list[RitzMode]:
+def build_u3_ritz_modes(
+    panel: U3PanelInput,
+    config: S3SolverConfig,
+    imperfection_sign: float = 1.0,
+) -> list[RitzMode]:
     """Return the plate-only Rayleigh-Ritz modes used by the U3 solver."""
 
     modes: list[RitzMode] = []
@@ -3626,19 +3780,58 @@ def build_u3_ritz_modes(panel: U3PanelInput, config: S3SolverConfig) -> list[Rit
                     nonlinear_stiffness=max(nonlinear, EPS),
                 )
             )
-    return _assign_family_imperfections(
-        modes,
-        {
-            "plate": config.plate_imperfection_breadth_fraction
-            * min(panel.length, panel.width),
-        },
+    amplitude = config.plate_imperfection_breadth_fraction * min(panel.length, panel.width)
+    modes = _assign_family_imperfections(modes, {"plate": amplitude})
+    modes = _with_shear_critical_imperfection(panel, modes, "plate", amplitude)
+    return _with_imperfection_sign(modes, "plate", imperfection_sign)
+
+
+def _elastic_shear_modes(
+    panel: S3PanelInput | U3PanelInput,
+    config: S3SolverConfig,
+    family: str,
+) -> list[RitzMode]:
+    """Return the plate modes for the elastic factor under combined shear.
+
+    Inclined buckles need at least four half-waves across the short side: with
+    two the factor is up to 3 % too high.  The elastic problem is linear, so
+    this basis is richer than the one of the load path at almost no cost.
+    """
+
+    longitudinal, transverse = plate_mode_tuples(panel, config)
+    longitudinal = _merged_mode_tuple(longitudinal, max(longitudinal[-1] + 2, 4))
+    transverse = _merged_mode_tuple(transverse, max(transverse[-1] + 2, 4))
+    stiffness = (
+        build_orthotropic_stiffness(panel, build_section_properties(panel), "local", config)
+        if isinstance(panel, S3PanelInput)
+        else _isotropic_plate_stiffness(panel)
     )
+    modes = []
+    for m in longitudinal:
+        for n in transverse:
+            kx, ky, linear, geometric, _ = _mode_linear_terms(panel, stiffness, config, m, n)
+            modes.append(
+                RitzMode(
+                    family=family,
+                    m=m,
+                    n=n,
+                    kx=kx,
+                    ky=ky,
+                    linear_stiffness=linear,
+                    geometric_stiffness=geometric,
+                    pressure_force=0.0,
+                    imperfection=0.0,
+                    nonlinear_stiffness=EPS,
+                )
+            )
+    return modes
 
 
 def ritz_combined_buckling_factor(
     panel: S3PanelInput,
     modes: Sequence[RitzMode],
     family: str,
+    config: S3SolverConfig | None = None,
 ) -> dict[str, Any] | None:
     """Return a coupled linear Ritz factor for compression plus panel shear.
 
@@ -3646,10 +3839,13 @@ def ritz_combined_buckling_factor(
     opposite-parity Fourier terms and is the mechanism that lets a double
     Fourier expansion describe inclined elastic shear shapes.  This truncated
     candidate makes that interaction explicit without replacing the classical
-    pure-shear plate diagnostic retained for a narrow reduced basis.
+    pure-shear plate diagnostic retained for a narrow reduced basis.  With an
+    adaptive basis the plate families use :func:`_elastic_shear_modes`.
     """
 
     family_modes = [mode for mode in modes if mode.family == family]
+    if config is not None and config.auto_mode_count and family in ("local", "plate"):
+        family_modes = _elastic_shear_modes(panel, config, family)
     if len(family_modes) < 2:
         return None
 
@@ -4701,7 +4897,7 @@ def elastic_buckling_factors(
             }
         )
     coupled_shear_factors = {
-        family: ritz_combined_buckling_factor(panel, modes, family)
+        family: ritz_combined_buckling_factor(panel, modes, family, config)
         for family in ("local", "global")
     }
     for family, factor in coupled_shear_factors.items():
@@ -4934,7 +5130,7 @@ def elastic_u3_buckling_factors(
                 "failure_family": "plate-shear",
             }
         )
-    coupled_shear = {"plate": ritz_combined_buckling_factor(panel, modes, "plate")}
+    coupled_shear = {"plate": ritz_combined_buckling_factor(panel, modes, "plate", config)}
     if coupled_shear["plate"] is not None:
         factor_rows.append(
             {
@@ -6699,10 +6895,65 @@ def _attach_reliability(
     )
 
 
+def _slender_plate_downgrades(panel: S3PanelInput | U3PanelInput) -> list[str]:
+    if _short_side_slenderness(panel) > VERY_SLENDER_PLATE_RATIO:
+        return ["very-slender-plate:first-yield-up-to-7-percent-unconservative"]
+    return []
+
+
 def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) -> S3Result:
-    """Solve the reduced S3 load path and return usage-factor diagnostics."""
+    """Solve the reduced S3 load path and return usage-factor diagnostics.
+
+    The local plate imperfection gets the sign that gives the lower capacity.
+    """
 
     config = config or S3SolverConfig()
+
+    def reaches_yield(result: S3Result, capacity: float) -> bool:
+        section = build_section_properties(panel)
+        modes = build_ritz_modes(panel, section, config)
+        if not _opposite_imperfection_differs(panel, modes):
+            return False
+        if _short_side_slenderness(panel) > SLENDER_PLATE_RATIO:
+            return True
+        scale = local_global_stiffness_scale(
+            panel, modes, [0.0 for _ in modes], capacity, config
+        )["scale"]
+        modes = build_ritz_modes(panel, section, config, scale, -1.0)
+        runtime = _build_ritz_runtime(panel, modes, config)
+        amplitudes = _state_at_load(panel, modes, capacity, config, runtime)
+        if amplitudes is None:
+            return True
+        stiffener_section, _ = build_effective_stiffener_section(panel, config)
+        ratio = yield_utilization(
+            panel,
+            section,
+            stiffener_section,
+            modes,
+            amplitudes,
+            capacity,
+            config,
+            (
+                result.diagnostics["governing_global_factor"]
+                if config.include_lateral_deformation_in_ultimate_yield
+                else None
+            ),
+            runtime,
+        )["max"]
+        return ratio > OPPOSITE_SIGN_MARGIN * _s3_major_yield_utilization_limit(config)
+
+    return _governing_imperfection_sign(
+        panel, config, lambda sign: _solve_s3_path(panel, config, sign), reaches_yield
+    )
+
+
+def _solve_s3_path(
+    panel: S3PanelInput,
+    config: S3SolverConfig,
+    imperfection_sign: float,
+) -> S3Result:
+    """Follow the S3 load path for one sign of the local plate imperfection."""
+
     validation_reasons = collect_s3_validation_reasons(panel, config)
     validation_error = validation_reasons[0] if validation_reasons else None
     if validation_error is not None:
@@ -6727,7 +6978,7 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
 
     section = build_section_properties(panel)
     stiffener_section, effective_width = build_effective_stiffener_section(panel, config)
-    modes = build_ritz_modes(panel, section, config)
+    modes = build_ritz_modes(panel, section, config, imperfection_sign=imperfection_sign)
     runtime = _build_ritz_runtime(panel, modes, config)
     amplitudes = [0.0 for _ in modes]
     amplitudes, pressure_converged, pressure_iterations = solve_equilibrium_amplitudes(
@@ -6873,6 +7124,7 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
                 section,
                 config,
                 global_stiffness_scale=local_global_coupling["scale"],
+                imperfection_sign=imperfection_sign,
             )
             runtime = _build_ritz_runtime(panel, modes, config)
         trial_amplitudes, converged, iterations = _solve_stable_equilibrium(
@@ -6964,7 +7216,11 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
                 )["scale"]
                 if scale != state["scale"]:
                     state["modes"] = build_ritz_modes(
-                        panel, section, config, global_stiffness_scale=scale
+                        panel,
+                        section,
+                        config,
+                        global_stiffness_scale=scale,
+                        imperfection_sign=imperfection_sign,
                     )
                     state["runtime"] = _build_ritz_runtime(panel, state["modes"], config)
                     state["scale"] = scale
@@ -7080,6 +7336,7 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
                             section,
                             config,
                             global_stiffness_scale=refined_coupling["scale"],
+                            imperfection_sign=imperfection_sign,
                         )
                         refined_runtime = _build_ritz_runtime(panel, refined_modes, config)
                     refined_amplitudes, refined_converged, refined_iterations = (
@@ -7186,7 +7443,7 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
 
     # Raw first-yield / collapse capacity of the continuation, before any cap.
     raw_ultimate_capacity_factor = ultimate_capacity_factor
-    confidence_downgrades: list[str] = []
+    confidence_downgrades = _slender_plate_downgrades(panel)
     global_column_cap = _global_column_elastic_cap(buckling)
     if global_column_cap is not None:
         cap_factor = float(global_column_cap["factor"])
@@ -7265,6 +7522,8 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
         "capacity_factor": reported_ultimate_capacity_factor,
         "raw_capacity_factor": raw_ultimate_capacity_factor,
         "yield_capacity_factor": yield_capacity_factor,
+        "governing_global_factor": governing_global_factor,
+        "plate_imperfection_sign": imperfection_sign,
         "s3_major_yield_utilization_limit": s3_major_yield_limit,
         "s3_major_yield_reserve_factor": config.s3_major_yield_reserve_factor,
         "ultimate_yield_includes_lateral_deformation": (
@@ -7296,6 +7555,8 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
         "capacity_factor": reported_ultimate_capacity_factor,
         "raw_capacity_factor": raw_ultimate_capacity_factor,
         "yield_capacity_factor": yield_capacity_factor,
+        "governing_global_factor": governing_global_factor,
+        "plate_imperfection_sign": imperfection_sign,
         "global_elastic_cutoff_factor": global_elastic_cutoff_factor,
         "global_column_elastic_cap": global_column_cap,
         "continuation_stability_loss": stability_loss,
@@ -7324,10 +7585,88 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
     )
 
 
+# The failure load is located within FAILURE_LOAD_TOLERANCE, so a yield ratio
+# this close to the limit is the same capacity.
+OPPOSITE_SIGN_MARGIN = 1.005
+
+
+def _governing_imperfection_sign(
+    panel: S3PanelInput | U3PanelInput,
+    config: S3SolverConfig,
+    solve: Any,
+    reaches_yield: Any,
+) -> S3Result:
+    """Solve with the plate imperfection of the sign that fails first.
+
+    ``solve(sign)`` runs the load path and ``reaches_yield`` tells whether the
+    opposite imperfection fails at the capacity found.  Only then
+    is its load path followed; when it cannot be, the panel is refused.
+    """
+
+    result = solve(1.0)
+    if not result.valid:
+        return result
+    capacity = 1.0 / max(float(result.ultimate_usage_factor), EPS)
+    if not reaches_yield(result, capacity):
+        return result
+    opposite = solve(-1.0)
+    if not opposite.valid or opposite.ultimate_usage_factor > result.ultimate_usage_factor:
+        return opposite
+    return result
+
+
 def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) -> S3Result:
-    """Solve the reduced U3 load path and return usage-factor diagnostics."""
+    """Solve the reduced U3 load path and return usage-factor diagnostics.
+
+    The plate imperfection gets the sign that gives the lower capacity.
+    """
 
     config = config or S3SolverConfig()
+
+    def reaches_yield(result: S3Result, capacity: float) -> bool:
+        if not _opposite_imperfection_differs(panel, build_u3_ritz_modes(panel, config)):
+            return False
+        if _short_side_slenderness(panel) > SLENDER_PLATE_RATIO:
+            return True
+        modes = build_u3_ritz_modes(panel, config, -1.0)
+        runtime = _build_ritz_runtime(panel, modes, config)
+        amplitudes = _state_at_load(panel, modes, capacity, config, runtime)
+        if amplitudes is None:
+            return True
+        ratio = u3_yield_utilization(panel, modes, amplitudes, capacity, config, runtime)["max"]
+        return ratio > OPPOSITE_SIGN_MARGIN * config.yield_utilization_limit
+
+    return _governing_imperfection_sign(
+        panel, config, lambda sign: _solve_u3_path(panel, config, sign), reaches_yield
+    )
+
+
+def _state_at_load(
+    panel: S3PanelInput | U3PanelInput,
+    modes: Sequence[RitzMode],
+    load_factor: float,
+    config: S3SolverConfig,
+    runtime: RitzRuntime,
+) -> list[float] | None:
+    """Return the stable state at one load, reached in three steps, or None."""
+
+    amplitudes = [0.0 for _ in modes]
+    for fraction in (0.0, 0.5, 0.8, 1.0):
+        amplitudes, converged, _ = _solve_stable_equilibrium(
+            panel, modes, fraction * load_factor, amplitudes, config, runtime
+        )
+        if not converged:
+            return None
+    return amplitudes
+
+
+def _solve_u3_path(
+    panel: U3PanelInput,
+    config: S3SolverConfig,
+    imperfection_sign: float,
+) -> S3Result:
+    """Follow the U3 load path for one sign of the plate imperfection."""
+
     validation_reasons = collect_u3_validation_reasons(panel, config)
     validation_error = validation_reasons[0] if validation_reasons else None
     if validation_error is not None:
@@ -7350,7 +7689,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
             ["zero-variable-load"],
         )
 
-    modes = build_u3_ritz_modes(panel, config)
+    modes = build_u3_ritz_modes(panel, config, imperfection_sign)
     runtime = _build_ritz_runtime(panel, modes, config)
     amplitudes = [0.0 for _ in modes]
     amplitudes, pressure_converged, pressure_iterations = solve_equilibrium_amplitudes(
@@ -7568,6 +7907,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
         key=lambda item: float(item[1]),
     )
     raw_ultimate_capacity_factor = yield_capacity_factor
+    confidence_downgrades = _slender_plate_downgrades(panel)
     # Never lifted to the elastic envelope (the reported ultimate capacity is
     # the first-yield capacity).
     reported_ultimate_capacity_factor = raw_ultimate_capacity_factor
@@ -7590,6 +7930,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
     diagnostics = {
         "panel_family": "U3",
         "collapse_state": collapse_state,
+        "plate_imperfection_sign": imperfection_sign,
         "capacity_factor": reported_ultimate_capacity_factor,
         "raw_capacity_factor": raw_ultimate_capacity_factor,
         "yield_capacity_factor": yield_capacity_factor,
@@ -7610,9 +7951,11 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
         "continuation_geometric_coupling": runtime.geometric_coupling,
         "continuation": continuation,
         "buckling_strength": buckling_strength,
+        "confidence_downgrades": confidence_downgrades,
     } if config.include_solver_diagnostics else {
         "panel_family": "U3",
         "collapse_state": collapse_state,
+        "plate_imperfection_sign": imperfection_sign,
         "capacity_factor": reported_ultimate_capacity_factor,
         "raw_capacity_factor": raw_ultimate_capacity_factor,
         "yield_capacity_factor": yield_capacity_factor,
@@ -7621,6 +7964,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
         "support_notes": _support_model_notes(panel),
         "continuation": continuation,
         "buckling_strength": buckling_strength,
+        "confidence_downgrades": confidence_downgrades,
     }
     return _attach_reliability(
         S3Result(

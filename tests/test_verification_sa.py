@@ -189,3 +189,47 @@ def test_b1_stress_peak_is_found_between_the_configured_grid_points(panel):
     solve = S.solve_s3_panel if isinstance(panel, S.S3PanelInput) else S.solve_u3_panel
     dense = replace(S.S3SolverConfig(), membrane_hot_spot_fractions=tuple(i / 240 for i in range(241)))
     assert solve(panel).ultimate_usage_factor == pytest.approx(solve(panel, dense).ultimate_usage_factor, rel=0.005)
+
+
+# B3 -- slender plates --------------------------------------------------------------------------------------------------
+# First-yield usage factors of an independent large-deflection solution (Marguerre plate, straight edges, imperfection
+# b/200 in the critical mode of the actual load, up to 20 x 6 sine terms, Gauss quadrature, dense stress grid).
+@pytest.mark.parametrize('panel, reference', [
+    (u3(4000, 800, 6.667, tau=150), 1.231),
+    (u3(4000, 800, 6.667, sx=115, tau=69), 1.126),
+    (u3(2400, 800, 6.667, sx=170, p=0.0197), 1.218),  # the imperfection against the pressure governs
+    (u3(800, 800, 6.667, sx=110, sy=110), 1.069),
+    (u3(2400, 800, 4, sx=140), 1.171),
+    (u3(4000, 800, 5.333, sy=340), 9.033),
+])
+def test_b3_slender_plate_first_yield_matches_the_reference_solution(panel, reference):
+    assert S.solve_u3_panel(panel).ultimate_usage_factor == pytest.approx(reference, rel=0.03)
+
+
+def test_b3_pressure_and_end_gradient_do_not_depend_on_the_numbering_of_the_ends():
+    '''Mirror image of the same plate. The favourable sign gave 0.991572 / 1.15; Astra H10: 1.005868 / 1.15.'''
+    first = S.solve_u3_panel(u3(1200, 600, 14, sx=235, sy=16, sy2=0, p=0.15)).ultimate_usage_factor
+    second = S.solve_u3_panel(u3(1200, 600, 14, sx=235, sy=0, sy2=16, p=0.15)).ultimate_usage_factor
+    assert first == pytest.approx(second, rel=1e-9)
+    assert first >= 0.998 * 1.005868 / 1.15
+
+
+def test_b3_stiffened_panel_does_not_depend_on_the_numbering_of_the_ends():
+    kw = dict(stf=('L-bulb', 240, 10, 40, 22), sx=130, p=0.12)
+    first = S.solve_s3_panel(s3(2400, 700, 10, sy=60, sy2=10, **kw)).ultimate_usage_factor
+    second = S.solve_s3_panel(s3(2400, 700, 10, sy=10, sy2=60, **kw)).ultimate_usage_factor
+    assert first == pytest.approx(second, rel=5e-3)
+
+
+def test_b3_elastic_combined_shear_is_converged():
+    '''Astra H09: 32 x 16 sine terms, independent Gauss integration, 1.008295 / 1.15.'''
+    result = S.solve_u3_panel(u3(1200, 600, 8, sx=65, tau=130))
+    assert result.elastic_buckling_usage_factor == pytest.approx(1.008295 / 1.15, rel=0.003)
+
+
+def test_b3_plates_without_a_converged_basis_are_marked_or_refused():
+    very_slender, beyond = u3(2400, 800, 5, sx=60), u3(2400, 800, 3.9, sx=60)
+    result = S.solve_u3_panel(very_slender)
+    assert result.valid and result.confidence == 'low'
+    assert S.solve_u3_panel(beyond).invalid_reason == 'slenderness'
+    assert S.solve_u3_panel(u3(3000, 600, 12, sx=60)).confidence == 'medium'
