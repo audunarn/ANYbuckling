@@ -4225,6 +4225,21 @@ def _build_ritz_runtime(
     )
 
 
+def _runtime_with_plate_imperfection(runtime: RitzRuntime, imperfection: Sequence[float]) -> RitzRuntime:
+    """Return the runtime of a panel without plate imperfection for one with it; the rest is shared."""
+
+    modes = _with_plate_imperfection(runtime.modes, imperfection)
+    initial = np.asarray([mode.imperfection for mode in modes], dtype=float)
+    membrane = runtime.membrane
+    return replace(
+        runtime,
+        modes=modes,
+        converged_state=[],
+        imperfection=initial,
+        membrane=None if membrane is None else _with_imperfection_offset(membrane, initial),
+    )
+
+
 def _local_amplitude_ratio(panel: S3PanelInput, modes: Sequence[RitzMode], amplitudes: Sequence[float]) -> float:
     local_amplitude = sum(abs(amplitude) for mode, amplitude in zip(modes, amplitudes) if mode.family == "local")
     local_span = max(min(panel.length, panel.width), EPS)
@@ -8091,12 +8106,13 @@ def _solve_s3_path(
     stiffener_section, effective_width = build_effective_stiffener_section(panel, config)
     if imperfection is None:
         bare = build_ritz_modes(panel, section, config, plate_imperfection=())
+        shared["runtime"] = _build_ritz_runtime(panel, bare, config)
         shared["candidates"] = _plate_imperfection_shapes(
             panel, bare, "local", config.plate_imperfection_breadth_fraction * panel.width
         )
         imperfection = shared["candidates"][0]
-    modes = build_ritz_modes(panel, section, config, plate_imperfection=imperfection)
-    runtime = _build_ritz_runtime(panel, modes, config)
+    runtime = _runtime_with_plate_imperfection(shared["runtime"], imperfection)
+    modes = runtime.modes
     amplitudes = [0.0 for _ in modes]
     amplitudes, pressure_converged, pressure_iterations = _solve_stable_equilibrium(
         panel,
@@ -8580,15 +8596,14 @@ def _solve_u3_path(
         )
 
     if imperfection is None:
+        bare = build_u3_ritz_modes(panel, config, ())
+        shared["runtime"] = _build_ritz_runtime(panel, bare, config)
         shared["candidates"] = _plate_imperfection_shapes(
-            panel,
-            build_u3_ritz_modes(panel, config, ()),
-            "plate",
-            config.plate_imperfection_breadth_fraction * min(panel.length, panel.width),
+            panel, bare, "plate", config.plate_imperfection_breadth_fraction * min(panel.length, panel.width)
         )
         imperfection = shared["candidates"][0]
-    modes = build_u3_ritz_modes(panel, config, imperfection)
-    runtime = _build_ritz_runtime(panel, modes, config)
+    runtime = _runtime_with_plate_imperfection(shared["runtime"], imperfection)
+    modes = runtime.modes
     amplitudes = [0.0 for _ in modes]
     amplitudes, pressure_converged, pressure_iterations = _solve_stable_equilibrium(
         panel,
