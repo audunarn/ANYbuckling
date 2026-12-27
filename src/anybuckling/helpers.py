@@ -110,23 +110,44 @@ def assert_choice(value, choices, label):
     assert value in choices, f"{label} must be one of: {list(choices)}"
 
 
+class _Keep:
+    """Default of an option that keeps its earlier value when omitted (None has its own meaning)."""
+
+    def __repr__(self):
+        return "<keep earlier value>"
+
+
+KEEP = _Keep()
+
+
+def keep_or_set(target, attribute, value, first_use):
+    """
+    Assign ``value`` to ``target.attribute``. If the value was omitted (KEEP), an earlier value is left
+    as it is and ``first_use`` is assigned only when there is none.
+    """
+    if value is not KEEP:
+        setattr(target, attribute, value)
+    elif getattr(target, attribute, None) is None:
+        setattr(target, attribute, first_use)
+
+
 def check_input(finite=None, positive=None, non_negative=None):
     """
     Raise ValueError naming the parameter for a non-finite number, a value <= 0 in ``positive`` or a
-    value < 0 in ``non_negative``. None is not checked; it keeps the meaning given by the setter.
+    value < 0 in ``non_negative``. None and KEEP are not checked; they keep the meaning given by the setter.
     """
     for values, is_valid, requirement in (
             (finite, lambda value: True, "finite"),
             (positive, lambda value: value > 0, "finite and > 0"),
             (non_negative, lambda value: value >= 0, "finite and >= 0")):
         for name, value in (values or {}).items():
-            if value is not None and not (math.isfinite(value) and is_valid(value)):
+            if value is not None and value is not KEEP and not (math.isfinite(value) and is_valid(value)):
                 raise ValueError(f"{name} must be {requirement}, got {value!r}")
 
 
 def check_material(mat_yield, emodule, material_factor, poisson):
     check_input(positive=dict(mat_yield=mat_yield, emodule=emodule, material_factor=material_factor))
-    if poisson is not None and not 0 <= poisson < 0.5:
+    if poisson is not None and poisson is not KEEP and not 0 <= poisson < 0.5:
         raise ValueError(f"poisson must be in [0, 0.5), got {poisson!r}")
 
 

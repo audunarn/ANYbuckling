@@ -14,6 +14,7 @@ import warnings
 from dataclasses import replace
 
 from . import helpers as api_helpers
+from .helpers import KEEP, keep_or_set
 from .conversions import helper_cylinder_stress_to_force_to_stress
 from .prescriptive.plates import AllStructure, CalcScantlings, Structure
 from .prescriptive.cylinders import CylinderAndCurvedPlate, Shell
@@ -74,9 +75,10 @@ class FlatStru():
     def Girder(self, val):
         self._Girder = val
 
-    def set_material(self, mat_yield = 355, emodule = 210000, material_factor = 1.15, poisson = 0.3):
+    def set_material(self, mat_yield = KEEP, emodule = KEEP, material_factor = KEEP, poisson = KEEP):
         '''
-        Set the material properties for all structure.
+        Set the material properties for all structure. An omitted property keeps its value from an earlier call;
+        on first use the defaults are fy = 355 MPa, E = 210000 MPa, material factor 1.15 and poisson 0.3.
 
         :param mat_yield: material yield, fy,  given in MPa
         :type mat_yield: float
@@ -90,22 +92,30 @@ class FlatStru():
         :rtype:
         '''
         api_helpers.check_material(mat_yield, emodule, material_factor, poisson)
-        self._FlatStructure.mat_yield = api_helpers.mpa_to_pa(mat_yield)
-        self._FlatStructure.E = api_helpers.mpa_to_pa(emodule)
-        self._FlatStructure.v = poisson
-        self._FlatStructure.mat_factor = material_factor
+        plate = self._FlatStructure.Plate
+        properties = []  # (attribute, value to assign to the structure and every part)
+        for attribute, value, first_use, to_si in (
+                ('mat_yield', mat_yield, 355, api_helpers.mpa_to_pa), ('E', emodule, 210000, api_helpers.mpa_to_pa),
+                ('v', poisson, 0.3, None), ('mat_factor', material_factor, 1.15, None)):
+            if value is KEEP:
+                earlier = getattr(plate, '_' + attribute, None)
+                if earlier is not None:
+                    properties.append((attribute, earlier))
+                    continue
+                value = first_use
+            properties.append((attribute, value if to_si is None else to_si(value)))
 
-        for sub_cls in [self.Plate, self.Stiffeners, self.Girder]:
-            if sub_cls is not None:
-                sub_cls.mat_yield = api_helpers.mpa_to_pa(mat_yield)
-                sub_cls.E = api_helpers.mpa_to_pa(emodule)
-                sub_cls.v = poisson
-                sub_cls.mat_factor = material_factor
+        for target in [self._FlatStructure, self.Plate, self.Stiffeners, self.Girder]:
+            if target is not None:
+                for attribute, value in properties:
+                    setattr(target, attribute, value)
 
-    def set_fixation_parameters(self, kpp: float = 1, kps: float = 1,
-                                km1: float = 12, km2: float = 24, km3: float = 12):
+    def set_fixation_parameters(self, kpp: float = KEEP, kps: float = KEEP,
+                                km1: float = KEEP, km2: float = KEEP, km3: float = KEEP):
         '''
         Used for calculation of special provisions for plating and stiffeners in steel structures.
+        An omitted parameter keeps its value from an earlier call; on first use the defaults are kpp = kps = 1,
+        km1 = 12, km2 = 24 and km3 = 12.
 
         :param kpp: fixation parameter for plate, 1.0 for clamped edges, 0.5 for simply supported edges
         :type kpp: float
@@ -123,11 +133,11 @@ class FlatStru():
         api_helpers.check_input(positive=dict(kpp=kpp, kps=kps, km1=km1, km2=km2, km3=km3))
         for sub_cls in [self.Plate, self.Stiffeners, self.Girder]:
             if sub_cls is not None:
-                sub_cls._plate_kpp = kpp
-                sub_cls._stf_kps = kps
-                sub_cls._km1 = km1
-                sub_cls._km2 = km2
-                sub_cls._km3 = km3
+                keep_or_set(sub_cls, '_plate_kpp', kpp, 1)
+                keep_or_set(sub_cls, '_stf_kps', kps, 1)
+                keep_or_set(sub_cls, '_km1', km1, 12)
+                keep_or_set(sub_cls, '_km2', km2, 24)
+                keep_or_set(sub_cls, '_km3', km3, 12)
 
     def _active_flat_objects(self):
         return [
@@ -494,53 +504,58 @@ class FlatStru():
         self._FlatStructure.Girder.sigma_y1 = self._FlatStructure.Plate.sigma_y1
         self._FlatStructure.Girder.sigma_y2 = self._FlatStructure.Plate.sigma_y2
 
-    def set_puls_parameters(self, sp_or_up: str = None, puls_boundary: str = "Int",
-                            stiffener_end: str = None, up_boundary: str = "SSSS"):
+    def set_puls_parameters(self, sp_or_up: str = KEEP, puls_boundary: str = KEEP,
+                            stiffener_end: str = None, up_boundary: str = KEEP):
         """
         Set the PULS-style panel metadata used by the SemiAnalytical buckling method.
 
-        stiffener_end: 'Continuous' or 'Sniped'. It applies to the SemiAnalytical method only; if omitted, the
-        value from an earlier call is kept (first use: 'Continuous').
+        An omitted parameter keeps its value from an earlier call. First use: sp_or_up from the calculation domain
+        (also restored by an explicit None), puls_boundary 'Int', stiffener_end 'Continuous', up_boundary 'SSSS'.
+        stiffener_end applies to the SemiAnalytical method only.
         """
-        if sp_or_up is None:
-            sp_or_up = self._default_puls_panel_type()
-        sp_or_up = str(sp_or_up).strip().upper()
-        api_helpers.assert_choice(sp_or_up, api_helpers.PULS_PANEL_TYPES, 'sp_or_up')
-        api_helpers.assert_choice(puls_boundary, api_helpers.PULS_BOUNDARY_TYPES, 'puls_boundary')
-
-        puls_boundary = api_helpers.normalize_puls_boundary(puls_boundary)
+        fields = {}
+        if sp_or_up is not KEEP:
+            sp_or_up = self._default_puls_panel_type() if sp_or_up is None else str(sp_or_up).strip().upper()
+            api_helpers.assert_choice(sp_or_up, api_helpers.PULS_PANEL_TYPES, 'sp_or_up')
+            fields['_puls_sp_or_up'] = sp_or_up
+        if puls_boundary is not KEEP:
+            api_helpers.assert_choice(puls_boundary, api_helpers.PULS_BOUNDARY_TYPES, 'puls_boundary')
+            fields['_puls_boundary'] = api_helpers.normalize_puls_boundary(puls_boundary)
         if stiffener_end is not None:
             stiffener_end = api_helpers.normalize_puls_stiffener_end(stiffener_end)
             api_helpers.assert_choice(stiffener_end, api_helpers.SUPPORT_TYPES, 'stiffener_end')
+            fields['_puls_stf_end'] = stiffener_end
+        if up_boundary is not KEEP:
+            up_boundary = str(up_boundary).strip().upper()
+            assert len(up_boundary) == 4 and set(up_boundary).issubset({"S", "C"}), \
+                "up_boundary must contain four S/C support letters, for example 'SSSS' or 'SCSC'"
+            fields['_puls_up_boundary'] = up_boundary
 
-        up_boundary = str(up_boundary).strip().upper()
-        assert len(up_boundary) == 4 and set(up_boundary).issubset({"S", "C"}), \
-            "up_boundary must contain four S/C support letters, for example 'SSSS' or 'SCSC'"
-
-        self._set_puls_field("_puls_sp_or_up", sp_or_up)
-        self._set_puls_field("_puls_boundary", puls_boundary)
-        if stiffener_end is not None:
-            self._set_puls_field("_puls_stf_end", stiffener_end)
-        self._set_puls_field("_puls_up_boundary", up_boundary)
+        for field_name, value in fields.items():
+            self._set_puls_field(field_name, value)
         self._set_puls_field("_puls_method", self._buckling_acceptance)
         self._ensure_puls_defaults()
 
     def set_buckling_parameters(self, calculation_method: str= None, buckling_acceptance: str = None,
-                                stiffened_plate_effective_aginst_sigy = True,
-                                min_lat_press_adj_span: float = None, buckling_length_factor_stf: float = None,
-                                buckling_length_factor_girder: float = None,
-                                stf_dist_between_lateral_supp: float = None,
-                                girder_dist_between_lateral_supp: float = None,
-                                panel_length_Lp: float = None, stiffener_support: str = None,
+                                stiffened_plate_effective_aginst_sigy = KEEP,
+                                min_lat_press_adj_span: float = KEEP, buckling_length_factor_stf: float = KEEP,
+                                buckling_length_factor_girder: float = KEEP,
+                                stf_dist_between_lateral_supp: float = KEEP,
+                                girder_dist_between_lateral_supp: float = KEEP,
+                                panel_length_Lp: float = KEEP, stiffener_support: str = None,
                                 girder_support: str = None,
-                                pressure_side: str = 'both sides',
-                                load_factor_stresses: float = 1.0,
-                                load_factor_pressure: float = 1.0,
-                                fabrication_method_stiffener: str = 'welded',
-                                fabrication_method_girder: str = 'welded'):
+                                pressure_side: str = KEEP,
+                                load_factor_stresses: float = KEEP,
+                                load_factor_pressure: float = KEEP,
+                                fabrication_method_stiffener: str = KEEP,
+                                fabrication_method_girder: str = KEEP):
         '''
         Various buckling realted parameters are set here. For details, see\n
         DNV-RP-C201 Buckling strength of plated structures.\n
+        An omitted parameter keeps its value from an earlier call. First use: stiffened plate effective against
+        sigma y, lengths and length factors automatic (None), both supports 'Continuous', pressure on 'both sides',
+        load factors 1.0 and 'welded' fabrication. An explicit None restores automatic lengths and factors, and
+        means 1.0 for a load factor.
 
         :param calculation_method: 'DNV-RP-C201 - prescriptive' or 'SemiAnalytical S3/U3'
         :type calculation_method: str
@@ -594,37 +609,42 @@ class FlatStru():
             api_helpers.assert_choice(stiffener_support, api_helpers.SUPPORT_TYPES, 'stiffener_support')
         if girder_support is not None:
             api_helpers.assert_choice(girder_support, api_helpers.SUPPORT_TYPES, 'girder_support')
-        api_helpers.assert_choice(pressure_side, api_helpers.FLAT_PRESSURE_SIDES, 'pressure_side')
-        api_helpers.assert_choice(
-            fabrication_method_stiffener,
-            api_helpers.FLAT_FABRICATION_METHODS,
-            'fabrication_method_stiffener',
-        )
-        api_helpers.assert_choice(
-            fabrication_method_girder,
-            api_helpers.FLAT_FABRICATION_METHODS,
-            'fabrication_method_girder',
-        )
+        for value, choices, label in (
+                (pressure_side, api_helpers.FLAT_PRESSURE_SIDES, 'pressure_side'),
+                (fabrication_method_stiffener, api_helpers.FLAT_FABRICATION_METHODS, 'fabrication_method_stiffener'),
+                (fabrication_method_girder, api_helpers.FLAT_FABRICATION_METHODS, 'fabrication_method_girder')):
+            if value is not KEEP:
+                api_helpers.assert_choice(value, choices, label)
         sigy_mapper = {True: 'Stf. pl. effective against sigma y', False:'All sigma y to girder'}
         self._buckling_method = calculation_method
         self._buckling_acceptance = buckling_acceptance
-        self._FlatStructure._stiffened_plate_effective_aginst_sigy = sigy_mapper[stiffened_plate_effective_aginst_sigy]
+        if stiffened_plate_effective_aginst_sigy is not KEEP:
+            stiffened_plate_effective_aginst_sigy = sigy_mapper[stiffened_plate_effective_aginst_sigy]
+        if load_factor_stresses is None:
+            load_factor_stresses = 1.0
+        if load_factor_pressure is None:
+            load_factor_pressure = 1.0
+        if fabrication_method_stiffener is not KEEP:
+            fabrication_method_stiffener = api_helpers.normalize_flat_fabrication_method(fabrication_method_stiffener)
+        if fabrication_method_girder is not KEEP:
+            fabrication_method_girder = api_helpers.normalize_flat_fabrication_method(fabrication_method_girder)
         self._FlatStructure.method = buckling_acceptance
-        self._FlatStructure._overpressure_side = pressure_side
-        self._FlatStructure._stress_load_factor = load_factor_stresses
-        self._FlatStructure._lat_load_factor = load_factor_pressure
-        self._FlatStructure._fab_method_stiffener = api_helpers.normalize_flat_fabrication_method(
-            fabrication_method_stiffener
-        )
-        self._FlatStructure._fab_method_girder = api_helpers.normalize_flat_fabrication_method(
-            fabrication_method_girder
-        )
-        self._FlatStructure._min_lat_press_adj_span = min_lat_press_adj_span
-        self._FlatStructure._buckling_length_factor_stf = buckling_length_factor_stf
-        self._FlatStructure._buckling_length_factor_girder = buckling_length_factor_girder
-        self._FlatStructure._girder_dist_between_lateral_supp = girder_dist_between_lateral_supp
-        self._FlatStructure._stf_dist_between_lateral_supp= stf_dist_between_lateral_supp
-        self._FlatStructure._panel_length_Lp = panel_length_Lp
+        # AllStructure starts with the first-use values, so an omitted option is simply not assigned.
+        for attribute, value in (
+                ('_stiffened_plate_effective_aginst_sigy', stiffened_plate_effective_aginst_sigy),
+                ('_overpressure_side', pressure_side),
+                ('_stress_load_factor', load_factor_stresses),
+                ('_lat_load_factor', load_factor_pressure),
+                ('_fab_method_stiffener', fabrication_method_stiffener),
+                ('_fab_method_girder', fabrication_method_girder),
+                ('_min_lat_press_adj_span', min_lat_press_adj_span),
+                ('_buckling_length_factor_stf', buckling_length_factor_stf),
+                ('_buckling_length_factor_girder', buckling_length_factor_girder),
+                ('_girder_dist_between_lateral_supp', girder_dist_between_lateral_supp),
+                ('_stf_dist_between_lateral_supp', stf_dist_between_lateral_supp),
+                ('_panel_length_Lp', panel_length_Lp)):
+            if value is not KEEP:
+                setattr(self._FlatStructure, attribute, value)
         if stiffener_support is not None:
             self._FlatStructure._stf_end_support = stiffener_support
             self._set_puls_field("_puls_stf_end", stiffener_support)
@@ -923,9 +943,10 @@ class CylStru():
         # Stress input: shsd is an additional hoop stress on top of p*r/te (4.2.4), as for set_stresses.
         self._CylinderMain._cone_additional_shsd = api_helpers.mpa_to_pa(shsd)
 
-    def set_material(self, mat_yield = 355, emodule = 210000, material_factor = 1.15, poisson = 0.3):
+    def set_material(self, mat_yield = KEEP, emodule = KEEP, material_factor = KEEP, poisson = KEEP):
         '''
-        Set the material properties for all structure.
+        Set the material properties for all structure. An omitted property keeps its value from an earlier call;
+        on first use the defaults are fy = 355 MPa, E = 210000 MPa, material factor 1.15 and poisson 0.3.
 
         :param mat_yield: material yield, fy,  given in MPa
         :type mat_yield: float
@@ -939,14 +960,19 @@ class CylStru():
         :rtype:
         '''
         api_helpers.check_material(mat_yield, emodule, material_factor, poisson)
-        self._CylinderMain.mat_yield = api_helpers.mpa_to_pa(mat_yield)
-        self._CylinderMain.E = api_helpers.mpa_to_pa(emodule)
-        self._CylinderMain.v = poisson
-        self._CylinderMain.mat_factor = material_factor
-    def set_imperfection(self, delta_0 = 0.005):
+        main = self._CylinderMain
+        for attribute, value, first_use in (('_mat_yield', mat_yield, 355), ('_E', emodule, 210000)):
+            if value is not KEEP:
+                setattr(main, attribute, api_helpers.mpa_to_pa(value))
+            elif getattr(main, attribute, None) is None:
+                setattr(main, attribute, api_helpers.mpa_to_pa(first_use))
+        keep_or_set(main, '_v', poisson, 0.3)
+        keep_or_set(main, '_mat_factor', material_factor, 1.15)
+
+    def set_imperfection(self, delta_0 = KEEP):
         '''
         Initial out of roundness of stiffener: delta_0 * r
-        Typical value is set as default.
+        An omitted value keeps the one from an earlier call (first use: the typical value 0.005).
 
         :param delta_0: Initial out of roundness of stiffener
         :type delta_0: float
@@ -954,11 +980,12 @@ class CylStru():
         :rtype:
         '''
         api_helpers.check_input(non_negative=dict(delta_0=delta_0))
-        self._CylinderMain.delta0 = delta_0
+        keep_or_set(self._CylinderMain, '_delta0', delta_0, 0.005)
 
-    def set_fabrication_method(self, stiffener: str =  'Fabricated', girder: str = 'Fabricated'):
+    def set_fabrication_method(self, stiffener: str = KEEP, girder: str = KEEP):
         '''
-        Fabrication method for stiffener and girder. Either 'Fabricated' or 'Cold formed'
+        Fabrication method for stiffener and girder. Either 'Fabricated' or 'Cold formed'. An omitted method
+        keeps its value from an earlier call (first use: 'Fabricated').
 
         :param stiffener: set fabrication method of stiffeners, either 'Fabricated' or 'Cold formed'
         :type stiffener: str
@@ -967,11 +994,14 @@ class CylStru():
         :return:
         :rtype:
         '''
-        api_helpers.assert_choice(stiffener, api_helpers.FABRICATION_METHODS, 'stiffener fabrication method')
-        api_helpers.assert_choice(girder, api_helpers.FABRICATION_METHODS, 'girder fabrication method')
-        self._CylinderMain.fab_method_ring_stf = stiffener
-        self._CylinderMain.fab_method_ring_girder = girder
-    def set_end_cap_pressure_included_in_stress(self, is_included: bool = False):
+        if stiffener is not KEEP:
+            api_helpers.assert_choice(stiffener, api_helpers.FABRICATION_METHODS, 'stiffener fabrication method')
+        if girder is not KEEP:
+            api_helpers.assert_choice(girder, api_helpers.FABRICATION_METHODS, 'girder fabrication method')
+        keep_or_set(self._CylinderMain, '_fab_method_ring_stf', stiffener, 'Fabricated')
+        keep_or_set(self._CylinderMain, '_fab_method_ring_girder', girder, 'Fabricated')
+
+    def set_end_cap_pressure_included_in_stress(self, is_included: bool = KEEP):
         '''
         State whether the axial stress input already includes the axial stress from pressure on end caps.
 
@@ -980,30 +1010,34 @@ class CylStru():
         for the pressure on the shell and the end caps. If it DOES include it (is_included=True), the lateral
         pressure coefficient psi = 4 is used so that the end-cap effect is not counted twice.
 
+        An omitted value keeps the one from an earlier call (first use: False).
+
         :param is_included: True if the axial stress input includes the end-cap pressure contribution
         :type is_included: bool
         :return:
         :rtype:
         '''
-        if is_included:
+        if is_included is not KEEP and is_included:
             warnings.warn('set_end_cap_pressure_included_in_stress(True) means the axial stress input already '
                           'includes the end-cap pressure (lateral pressure coefficient psi = 4). Earlier versions '
                           'documented True as "not included" but always used psi = 2; check that this is the '
                           'intended setting.', UserWarning, stacklevel=2)
-        self._CylinderMain.end_cap_pressure_included = is_included
-    def set_uls_or_als(self, kind = 'ULS'):
+        keep_or_set(self._CylinderMain, '_end_cap_pressure_included', is_included, False)
+    def set_uls_or_als(self, kind = KEEP):
         '''
         This is used to calculate th resulting material factor.
         ALS is Accidental Limit State
         ULS is Ultimate Limit State
+        An omitted value keeps the one from an earlier call (first use: 'ULS').
 
         :param kind: set load condition, either 'ULS' or 'ALS'
         :type kind: str
         :return:
         :rtype:
         '''
-        api_helpers.assert_choice(kind, api_helpers.LIMIT_STATE_TYPES, 'limit state')
-        self._CylinderMain.uls_or_als = kind
+        if kind is not KEEP:
+            api_helpers.assert_choice(kind, api_helpers.LIMIT_STATE_TYPES, 'limit state')
+        keep_or_set(self._CylinderMain, '_uls_or_als', kind, 'ULS')
     def set_exclude_ring_stiffener(self, is_excluded: bool = True):
         '''
         If for example orthogonally stiffened cylinder is selected and there are no ring stiffeners, set this to True.
@@ -1080,9 +1114,11 @@ class CylStru():
         else:
             self._CylinderMain.ShellObj.tot_cyl_length = api_helpers.mm_to_m(tot_length_of_shell)
 
-    def set_shell_buckling_parmeters(self, eff_buckling_length_factor: float = 1.0):
+    def set_shell_buckling_parmeters(self, eff_buckling_length_factor: float = KEEP):
         '''
         Sets the buckling length paramenter of the cylinder. Used for global column buckling calculations.
+
+        An omitted value keeps the one from an earlier call (first use: 1.0).
 
         :param eff_buckling_length_factor: effective length factor, column buckling
         :type eff_buckling_length_factor: float
@@ -1090,7 +1126,7 @@ class CylStru():
         :rtype:
         '''
         api_helpers.check_input(positive=dict(eff_buckling_length_factor=eff_buckling_length_factor))
-        self._CylinderMain.ShellObj.k_factor = eff_buckling_length_factor
+        keep_or_set(self._CylinderMain.ShellObj, '_k_factor', eff_buckling_length_factor, 1.0)
 
     def set_longitudinal_stiffener(self, hw: float = 260, tw: float = 12, bf: float = 49,
                                    tf: float = 28, stf_type: str = 'bulb', spacing: float = 680):
