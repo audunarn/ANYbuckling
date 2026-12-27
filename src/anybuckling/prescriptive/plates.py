@@ -2181,7 +2181,7 @@ class AllStructure():
         zt  = (self._Stiffener.hw + self._Stiffener.tf) - zp + t/2  # ch 7.5.1 page 19
         fr = fy
 
-        if Vsd_div_Vrd < 0.5:
+        if Vsd_div_Vrd <= 0.5:     # sec. 7.8: reduced only if V_Sd > 0.5 V_Rd
             Wes = 0.0001 if zt == 0 else Iy/zt
             Wep = 0.0001 if zp == 0 else Iy/zp
             Ae = As + se * t
@@ -2421,7 +2421,7 @@ class AllStructure():
         if optmizing and Vsd_div_Vrd > 1:
             return ['UF shear force', Vsd_div_Vrd]
 
-        CHK_account_for_interaction = Vsd < 0.5*Vrd
+        CHK_account_for_interaction = Vsd <= 0.5*Vrd
         if Vsd_div_Vrd >= 1:
             # Eq. (7.76) is not satisfied (see sec. 8.1): no residual axial/bending resistance is assigned.
             for key in ('UF Cont. plate side', 'UF Cont. girder side', 'UF Simplified plate side',
@@ -2513,7 +2513,7 @@ class AllStructure():
             #print('In reduced', 'zp',zp,'zt',zt,'WeG',WeG,'Wep',Wep, 'Iy', Iy)
             return {'tw':twG, 'Atot': AtotG, 'Ipo': Ipo, 'IzG': IzG, 'zp': zp, 'zt': zt, 'WeG': WeG, 'Wep': Wep}
 
-        if Vsd_div_Vrd < 0.5:
+        if Vsd_div_Vrd <= 0.5:     # sec. 7.8: reduced only if V_Sd > 0.5 V_Rd
             WeG = 0.0001 if zt_W == 0 else Iy_W/zt_W
             Wep = 0.0001 if zp_W == 0 else Iy_W/zp_W
             AeG = Ag+eff_width_other_calc*t

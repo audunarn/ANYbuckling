@@ -350,3 +350,41 @@ def test_mixed_sign_usage_is_not_below_the_tensile_end_alone():
     for member, keys in (('Stiffener', SIDES), ('Girder', GIRDER_SIDES)):
         for key in keys:
             assert mixed[member][key] >= one[member][key] * (1 - 1e-9)
+
+
+# Review round 2, item 2 - sec. 7.8: the section is reduced only if V_Sd > 0.5 V_Rd
+def _pressure_at_half_shear(load_area, web_area, shear_of):
+    '''Pressure giving V_Sd / V_Rd = 0.5 exactly in floating point, searched in the last digits.'''
+    p = 0.5 * web_area * FY / (GAMMA_M * math.sqrt(3)) / load_area
+    candidates = [p]
+    low = high = p
+    for _ in range(40):
+        low, high = math.nextafter(low, 0), math.nextafter(high, math.inf)
+        candidates += [low, high]
+    return next(q for q in candidates if shear_of(q) == 0.5)
+
+
+def test_stiffener_at_half_shear_resistance_is_not_reduced():
+    s, t, l, hw, tw, b, tf = 512, 36, 2048, 350, 16, 90, 12
+
+    def data(p):
+        structure = _panel(s=s, t=t, l=l, sx=-134, p=p, stf=(hw, tw, b, tf, 'T'), pressure_side='plate side',
+                           stiffener_support='Sniped', stf_dist_between_lateral_supp=300)._FlatStructure
+        return structure.stiffened_panel(unstf_pl_data=structure.unstiffened_plate_buckling())
+
+    p = _pressure_at_half_shear(s * l / 2, (hw + tf) * tw, lambda q: data(q)['UF Shear force'])
+    assert data(p)['UF simply supported plate side'] == pytest.approx(
+        data(p * (1 - 1e-9))['UF simply supported plate side'], rel=1e-6)
+
+
+def test_girder_at_half_shear_resistance_is_not_reduced():
+    l, lg, hw, tw, tf = 4000, 3000, 750, 25, 24
+
+    def data(p):
+        return _girder_data(domain=GIRDER, s=350, t=30, l=l, sy=-73, p=p, stf=(150, 12, 90, 12, 'T'), gir=(hw, tw, 200, tf, 'T'),
+                            lg=lg, pressure_side='plate side', girder_support='Sniped',
+                            girder_dist_between_lateral_supp=500)
+
+    p = _pressure_at_half_shear(l * lg / 2, (hw + tf) * tw, lambda q: data(q)['UF shear force'])
+    assert data(p)['UF Simplified plate side'] == pytest.approx(
+        data(p * (1 - 1e-9))['UF Simplified plate side'], rel=1e-6)
