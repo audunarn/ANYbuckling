@@ -221,7 +221,9 @@ def _von_mises_usage(sx, sy, tau=0.0):
 @pytest.mark.parametrize('sx, sy1, sy2, tau', [
     ((280, 280), 1, -310, 0),          # tensile y end with compressive x
     ((280, 280), -310, 1, 0),
-    ((200, -300), 100, 100, 0),        # tensile x edge with compressive y
+    ((200, -300), -120, -120, 0),      # tensile x edge with compressive y
+    ((-300, 200), -120, -120, 0),
+    ((200, -300), -150, -150, 0),
     ((100, 100), 320, 100, 40),        # compression everywhere, the peak is above the sec. 6.8 stress
 ])
 def test_plate_usage_covers_membrane_yield_at_every_edge(domain, sx, sy1, sy2, tau):
