@@ -762,3 +762,30 @@ def test_r8_shell_resize_updates_the_section_thickness_at_once():
     cyl.set_longitudinal_stiffener()
     cyl.set_shell_geometry(2000, 10, 3000, 18000)
     assert cyl._CylinderMain.LongStfObj.t == pytest.approx(10)
+
+
+# ---------------------------------------------------------------- review round 3
+
+def test_r7_ring_pitch_warning_stays_while_an_excluded_ring_is_checked():
+    cyl = _ringed('Ring Stiffened shell', 'set_ring_stiffener', {'spacing': 680})
+    with pytest.warns(UserWarning, match='distance_between_rings'):
+        expected = cyl.get_buckling_results()
+    cyl.set_exclude_ring_stiffener(True)
+    with pytest.warns(UserWarning, match='distance_between_rings'):
+        assert cyl.get_buckling_results() == expected
+
+
+def test_r7_omitted_longitudinal_stiffener_spacing_is_announced():
+    '''A 1600 mm wide panel passes with the default 680 mm; the user must be told which spacing was used.'''
+    def panel(**spacing):
+        cyl = _cyl('Longitudinal Stiffened panel')
+        cyl.set_panel_spacing(1600)
+        cyl.set_longitudinal_stiffener(200, 12, 90, 20, 'T', **spacing)
+        cyl.set_stresses(sasd=-220, psd=-0.05)
+        return cyl.get_buckling_results()
+    with pytest.warns(UserWarning, match='set_longitudinal_stiffener.*spacing.*680 mm'):
+        omitted = panel()
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UserWarning)
+        assert panel(spacing=680) == omitted
+        assert panel(spacing=1600) != omitted

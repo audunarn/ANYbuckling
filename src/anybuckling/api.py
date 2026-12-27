@@ -1199,7 +1199,7 @@ class CylStru():
         keep_or_set(self._CylinderMain.ShellObj, '_k_factor', eff_buckling_length_factor, 1.0)
 
     def set_longitudinal_stiffener(self, hw: float = 260, tw: float = 12, bf: float = 49,
-                                   tf: float = 28, stf_type: str = 'bulb', spacing: float = 680):
+                                   tf: float = 28, stf_type: str = 'bulb', spacing: float = KEEP):
         '''
         Sets the longitudinal stiffener dimensions. May be excluded.
 
@@ -1213,10 +1213,15 @@ class CylStru():
         :type tf: float
         :param stf_type: stiffener type, either T, FB, L or L-bulb
         :type stf_type: str
-        :param spacing: distance between stiffeners
+        :param spacing: distance between stiffeners, mm. It is not derived from set_panel_spacing (the panel width).
+            If omitted, 680 mm is used with a UserWarning.
         :type spacing: float
 
         '''
+        if spacing is KEEP:
+            spacing = 680
+            warnings.warn('set_longitudinal_stiffener was called without spacing; the default 680 mm is used.',
+                          UserWarning, stacklevel=2)
         api_helpers.check_stiffener(hw, tw, *api_helpers.flange_dimensions(stf_type, bf, tf), spacing)
         self._CylinderMain.LongStfObj.hw = hw
         self._CylinderMain.LongStfObj.tw = tw
@@ -1307,10 +1312,9 @@ class CylStru():
         used = main.ShellObj.dist_between_rings
         if used is None:
             return
-        for setter, excluded in (('set_ring_stiffener', main._ring_stiffener_excluded),
-                                 ('set_ring_girder', main._ring_frame_excluded)):
+        for setter in ('set_ring_stiffener', 'set_ring_girder'):    # an excluded ring is still in the results
             given = self._ring_pitch_given.get(setter)
-            if given is not None and not excluded and not math.isclose(given, used * 1000, rel_tol=1e-9):
+            if given is not None and not math.isclose(given, used * 1000, rel_tol=1e-9):
                 warnings.warn(f'{setter} spacing {given:g} mm differs from distance_between_rings '
                               f'{used * 1000:g} mm; {used * 1000:g} mm is used.', UserWarning, stacklevel=3)
 
