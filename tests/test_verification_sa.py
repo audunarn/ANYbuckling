@@ -274,3 +274,19 @@ def test_b5_an_almost_unloaded_end_does_not_invalidate_the_panel(sx1, sx2):
     assert both['valid prediction'] == 1
     assert both['ultimate UF raw'] == pytest.approx(governing['ultimate UF raw'], rel=1e-12)
     assert both['buckling UF raw'] == pytest.approx(governing['buckling UF raw'], rel=1e-12)
+
+
+# B7 -- flange outstand buckling -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize('stf, outstand', [(('Angle', 300, 12, 400, 10), 400), (('T-bar', 300, 12, 400, 10), 200)])
+def test_b7_flange_outstand_buckling_is_an_elastic_candidate(stf, outstand):
+    '''Long plate strip with one free edge, k = 0.425; flange outstand b_f/2 (T) or b_f (angle).'''
+    critical = 0.425 * math.pi ** 2 * E / (12 * (1 - NU ** 2)) * (10 / outstand) ** 2
+    result = S.solve_s3_panel(s3(3000, 700, 14, stf, sx=180))
+    assert result.elastic_buckling_usage_factor == pytest.approx(180 / critical, rel=1e-3)
+    # a buckled outstand leaves the stiffener without a flange: no reserve in the stiffener-induced limit state
+    assert result.ultimate_usage_factor >= 180 / critical * (1 - 1e-3)
+
+
+def test_b7_a_flange_in_tension_does_not_buckle():
+    result = S.solve_s3_panel(s3(3000, 700, 14, ('Angle', 300, 12, 400, 10), sx=-180))
+    assert result.ultimate_usage_factor == pytest.approx(180 / 355, rel=0.02)

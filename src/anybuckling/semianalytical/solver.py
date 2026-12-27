@@ -4828,6 +4828,27 @@ def _stiffener_torsional_buckling(
     }
 
 
+def _flange_outstand_critical_stress(panel: S3PanelInput) -> float | None:
+    """Return the elastic buckling stress of the free flange outstand.
+
+    Long plate strip hinged at the web with a free outer edge, k = 0.425:
+    ``0.425 pi^2 E / (12 (1 - nu^2)) (t_f / c)^2``, with the outstand
+    ``c = b_f / 2`` for T-bars and ``b_f`` for angles and bulbs.  The stress
+    falls below 355 MPa at c / t_f = 15, the PULS manual limit.
+    """
+
+    if panel.stiffener_type == "Flatbar" or panel.flange_width <= 0.0 or panel.flange_thickness <= 0.0:
+        return None
+    outstand = panel.flange_width * (0.5 if panel.stiffener_type == "T-bar" else 1.0)
+    return (
+        0.425
+        * math.pi**2
+        * panel.elastic_modulus
+        / (12.0 * (1.0 - panel.poisson_ratio**2))
+        * (panel.flange_thickness / outstand) ** 2
+    )
+
+
 def _global_stiffened_strip_capacity_adjustment(
     panel: S3PanelInput,
     section: S3SectionProperties,
@@ -5005,6 +5026,16 @@ def elastic_buckling_factors(
                 "label": "stiffener-torsional",
                 "family": "stiffener-torsional",
                 "failure_family": "torsional-stiffener",
+            }
+        )
+    flange_critical_stress = _flange_outstand_critical_stress(panel)
+    if flange_critical_stress is not None and panel.axial_stress > EPS:
+        factor_rows.append(
+            {
+                "factor": flange_critical_stress / panel.axial_stress,
+                "label": "stiffener-flange-outstand",
+                "family": "stiffener-flange",
+                "failure_family": "flange-local",
             }
         )
     factor_rows = [
@@ -6458,11 +6489,14 @@ def _stiffener_yield_ratios(
     # response enters the limit states through the membrane field.
     si_bending_stress = si_moment_stress + torsional_deformation["stress"]
     pi_bending_stress = pi_moment_stress
-    si_stress = _stiffener_branch_stress_ratio(
-        axial_stress,
-        si_bending_stress,
-        panel.yield_stress_stiffener,
-    )
+    # A flange in compression reaches its outstand buckling stress before yield
+    # when c / t_f is large.  The stiffener has then lost its flange, so no
+    # reserve is credited.
+    flange_critical_stress = _flange_outstand_critical_stress(panel)
+    si_limit = panel.yield_stress_stiffener
+    if flange_critical_stress is not None and axial_stress + si_bending_stress > 0.0:
+        si_limit = min(si_limit, flange_critical_stress)
+    si_stress = _stiffener_branch_stress_ratio(axial_stress, si_bending_stress, si_limit)
     pi_stress = _stiffener_branch_stress_ratio(
         axial_stress,
         pi_bending_stress,
@@ -6585,6 +6619,7 @@ def _notes() -> list[str]:
         "buckling usage is the reduced buckling-strength envelope over ultimate capacity and elastic local/global buckling limits; fixed-pressure material preload contribution is reported in ultimate diagnostics but excluded from buckling-strength control by default",
         "shear-normal Ritz coupling is truncated in elastic and continuation checks; classical local plate shear remains a fallback candidate",
         "web-local compression-shear uses a reduced stiffener-section web-edge compression envelope and a reduced local plate-web interaction; torsional stiffener remains a reduced gross-section estimate",
+        "stiffener flange outstand buckles at k = 0.425 without post-buckling reserve",
         "stiffener yield exposes SI/PI section branches, lateral-deformation and sniped bending, SI-only torsional stress, and effective attached plate width",
         "global longitudinal strip stiffness degrades from local elastic utilization on the nonlinear load path",
         "ultimate capacity is capped at the column-type global elastic buckling factor (no post-buckling reserve for global column buckling) and is never lifted to the elastic envelope",
