@@ -207,6 +207,8 @@ class CylinderAndCurvedPlate():
         this_str = this_str.replace(' (Force input)', '')
         geomeries_map_no_input_spec[this_str] = key
 
+    _panel_geometries = (2, 4, 6, 8)  # curved panels with signed local stresses, not a complete circumference
+
     def __init__(self, main_dict = None, shell: Shell = None, long_stf: Structure = None, ring_stf: Structure = None,
                  ring_frame: Structure = None):
         super(CylinderAndCurvedPlate, self).__init__()
@@ -456,10 +458,41 @@ class CylinderAndCurvedPlate():
     def _ring_frame_excluded(self, val):
         self.__ring_frame_excluded = val
 
+    def _assert_finite_input(self):
+        '''
+        Raises ValueError if a load, material or geometry value is nan or infinite. Comparisons with nan are False, so
+        such a value could otherwise pass a check that rejects UF > 1. Missing input (None) is handled by the checks.
+        '''
+        own = dict(vars(self))
+        if self._geometry in (1, 3, 5, 7):
+            # Not used for a complete cylinder; ANYstructure's optimiser leaves nan there.
+            own.pop('_panel_spacing', None)
+        owners = [('', own), ('shell ', vars(self._Shell))]
+        for name, obj in (('longitudinal stiffener ', self._LongStf), ('ring stiffener ', self._RingStf),
+                          ('ring frame ', self._RingFrame)):
+            if obj is not None:
+                owners.append((name, {'hw': obj._web_height, 'tw': obj._web_th, 'b': obj._flange_width,
+                                      'tf': obj._flange_th, 'spacing': obj._spacing}))
+        for owner, values in owners:
+            for name, value in values.items():
+                if isinstance(value, (float, np.floating)) and not math.isfinite(value):
+                    raise ValueError('Input is not a finite number: ' + owner + name.strip('_') + ' = ' + str(value))
+
     def get_utilization_factors(self, optimizing = False, empty_result_dict = False):
         '''
-        If optimizing running time must be reduced.
+        Utilisation factors of all checks. If optimizing running time must be reduced: returns
+        (accepted, governing check, results) and stops at the first check that is not satisfied.
+
+        Raises ValueError when an input or a calculated utilisation factor is not a number: such a design has no valid
+        result and must not be accepted.
         '''
+        utilization = self._calculate_utilization_factors(optimizing=optimizing, empty_result_dict=empty_result_dict)
+        for key, value in (utilization[2] if isinstance(utilization, tuple) else utilization).items():
+            if isinstance(value, (float, np.floating)) and math.isnan(value):
+                raise ValueError('The utilisation factor is not a number: ' + key)
+        return utilization
+
+    def _calculate_utilization_factors(self, optimizing = False, empty_result_dict = False):
         # Local buckling of stiffeners
 
         results = {'Unstiffened shell': None,
@@ -490,9 +523,7 @@ class CylinderAndCurvedPlate():
         # UF for unstiffened shell
         unstiffend_shell = self.unstiffened_shell(shell_data=data_shell_buckling)
 
-        s = self._panel_spacing*1000 if self._LongStf is None else self._LongStf.spacing
-
-        if any([self._geometry in [1, 5], s > self._Shell.dist_between_rings*1000]):
+        if self._is_circular_cylinder_route():
             uf_unstf_shell = unstiffend_shell['UF unstiffened circular cylinder']
             results['Unstiffened shell'] = uf_unstf_shell
         else:
@@ -531,12 +562,7 @@ class CylinderAndCurvedPlate():
                 results['Need to check column buckling'] = column_buckling_data['Need to check column buckling']
                 results['Stiffener check'] = column_buckling_data['stiffener check']
                 results['Stiffener check detailed'] = column_buckling_data['stiffener check detailed']
-                if self._geometry in [3,4,7,8] and long_stf_shell['fksd'] > 0:
-                    results['Longitudinal stiffened shell'] = long_stf_shell['sjsd_used']/long_stf_shell['fksd']\
-                        if self._geometry in [3,4,7,8] else 0
-                elif self._geometry in [3,4,7,8]:
-                    # fksd = 0 means infinite slenderness: report failure instead of silently dropping the check.
-                    results['Longitudinal stiffened shell'] = math.inf if long_stf_shell['sjsd_used'] > 0 else 0.0
+                results['Longitudinal stiffened shell'] = long_stf_shell['UF']
 
                 if optimizing:
                     if not results['Column stability check']:
@@ -636,8 +662,9 @@ class CylinderAndCurvedPlate():
 
     def shell_buckling(self):
         '''
-        Main sheet to calculate cylinder buckling.
+        Main sheet to calculate cylinder buckling. Every check uses this result, so the input is validated here.
         '''
+        self._assert_finite_input()
         stucture_objects = {'Unstiffened':self._Shell, 'Long Stiff.': self._LongStf, 'Ring Stiffeners': self._RingStf,
                             'Heavy ring Frame': self._RingFrame}
         stf_type = ['T', 'FB', 'T']
@@ -684,8 +711,9 @@ class CylinderAndCurvedPlate():
                     h_tot = obj.hw + obj.tf
                     zt = h_tot -zp
                 else:
-                    se = self._Shell.get_effective_width_shell_plate()
-                    zp = obj.get_cross_section_centroid_with_effective_plate(se=se, tf1=self._Shell.thk) * 1000 # ch7.5.1 page 19
+                    # Figure 1-2: r0 and zt refer to the centroid of the ring frame with effective shell flange leo
+                    # (2.2.13). The moment of inertia Iy above uses lef (3.5.3)/(3.5.4) instead (3.5.2.3).
+                    zp = obj.get_cross_section_centroid_with_effective_plate(se=leo/1000, tf1=self._Shell.thk) * 1000
                     h_tot = self._Shell.thk*1000 + obj.hw + obj.tf
                     zt = h_tot -zp
 
@@ -710,7 +738,7 @@ class CylinderAndCurvedPlate():
 
             if idx == 'Unstiffened':
                 shsd.append((self._psd/1e6)*r/t + self._shsd/1e6)
-                sxsd.append(self._sasd/1e6+self._smsd/1e6 if self._geometry in [2,6] else
+                sxsd.append(self._sasd/1e6+self._smsd/1e6 if self._geometry in self._panel_geometries else
                             min([self._sasd/1e6, self._sasd/1e6-self._smsd/1e6, self._sasd/1e6+self._smsd/1e6]))
                 tsd.append(self._tTsd/1e6 + self._tQsd/1e6)
             elif idx == 'Long Stiff.':
@@ -732,25 +760,19 @@ class CylinderAndCurvedPlate():
 
                 tsd.append(self._tTsd/1e6 + self._tQsd/1e6)
 
-            elif idx == 'Ring Stiffeners':
-                rf = parameters[0][4]
-                # (2.2.9) midway between rings plus the user's additional hoop stress (as for 'Unstiffened')
-                shsd_ring = ((self._psd / 1e6) * r / t) - parameters[0][0] * parameters[0][3] / (parameters[0][0] + 1) * \
-                            ((self._psd / 1e6) * r / t - 0.3 * sxsd[0])
-                shsd.append(np.nan if stucture_objects['Ring Stiffeners'] == None else shsd_ring + self._shsd/1e6)
-                shRsd.append(((self._psd/1e6)*r/t-0.3*sxsd[0])*(1/(1+parameters[0][0]))*(r/rf))
-                if self._geometry > 4:
-                    sxsd.append(sxsd[0])
-                    tsd.append(tsd[0])
-                else:
-                    sxsd.append(np.nan)
-                    tsd.append(np.nan)
-
             else:
-                rf = parameters[1][4]
-                shsd.append(((self._psd/1e6)*r/t)-parameters[1][0]*parameters[1][3]/(parameters[1][0]+1)*
-                            ((self._psd/1e6)*r/t-0.3*self._sasd/1e6))
-                shRsd.append(((self._psd/1e6)*r/t-0.3*self._sasd/1e6)*(1/(1+parameters[1][0]))*(r/rf))
+                # Ring stiffeners and heavy ring frames
+                alpha, _, _, zeta, rf = parameters[0 if idx == 'Ring Stiffeners' else 1][:5]
+                # (2.2.9) midway between rings plus the user's additional hoop stress (as for 'Unstiffened')
+                shsd_ring = ((self._psd / 1e6) * r / t) - alpha * zeta / (alpha + 1) * \
+                            ((self._psd / 1e6) * r / t - 0.3 * sxsd[0])
+                shsd.append(shsd_ring + self._shsd/1e6)
+                # (2.2.15) at both bending extremes of a full circumference, the larger magnitude is used. The clause
+                # has only pSd*r/t and sigma_x; the additional hoop stress of the shell is not part of it.
+                sx_ring = [sxsd[0]] if self._geometry in self._panel_geometries else \
+                    [sxsd[0], self._sasd/1e6 + abs(self._smsd/1e6)]
+                shRsd.append(max([((self._psd/1e6)*r/t-0.3*sx)*(1/(1+self._ring_stress_alpha(obj, alpha)))*(r/rf)
+                                  for sx in sx_ring], key=abs))
                 if self._geometry > 4:
                     sxsd.append(sxsd[0])
                     tsd.append(tsd[0])
@@ -765,6 +787,129 @@ class CylinderAndCurvedPlate():
 
         return {'sjsd': sjsd, 'parameters': parameters, 'cross section data': cross_sec_data,
                 'shRsd': shRsd, 'shsd': shsd, 'sxsd': sxsd}
+
+    def _is_circular_cylinder_route(self):
+        '''
+        True if the shell plate is checked as an unstiffened circular cylinder (3.4.2), False if it is checked as a
+        curved panel (3.3.2). Complete cylinders without longitudinal stiffeners are circular cylinders; a panel
+        with l/s < 1 may be considered as a circular cylinder of length l (3.3.2). The same choice applies to every
+        check that uses the shell buckling strength: effective width (3.6.7), column (3.8) and torsion (3.9.11).
+        '''
+        if self._geometry in [1, 5, 9]:
+            return True
+        if self._LongStf is not None:
+            s = self._LongStf.spacing
+        else:
+            assert self._panel_spacing is not None, 'Input missing: self._panel_spacing'
+            s = self._panel_spacing*1000
+        return s > self._Shell.dist_between_rings*1000
+
+    def _ring_stress_alpha(self, ring, alpha):
+        '''
+        alpha of (2.2.15)/(2.2.16): AR/(leo t) (2.2.12) for ring stiffened shells, AR/(l t) for longitudinally
+        stiffened shells (2.2.5, last sentence).
+        '''
+        if self._LongStf is None:
+            return alpha
+        return ring.get_cross_section_area(include_plate=False)*1000**2/\
+            (self._Shell.dist_between_rings*1000*self._Shell.thk*1000)
+
+    def _material_factor(self, lambda_s):
+        '''
+        Material factor (3.1.3) as function of the reduced shell slenderness.
+        '''
+        if lambda_s < 0.5:
+            gammaM = self._mat_factor
+        else:
+            if self._mat_factor == 1.1:
+                if lambda_s > 1:
+                    gammaM = 1.4
+                else:
+                    gammaM = 0.8+0.6*lambda_s
+            elif self._mat_factor == 1.15:
+                if lambda_s > 1:
+                    gammaM = 1.45
+                else:
+                    gammaM = 0.85+0.6*lambda_s
+            else:
+                if lambda_s > 1:
+                    gammaM = 1.45 * (self._mat_factor/1.15)
+                else:
+                    # (3.1.3) scaled as a whole: continuous with mat_factor at 0.5 and 1.45*mf/1.15 at 1.0
+                    gammaM = (0.85+0.6*lambda_s) * (self._mat_factor/1.15)
+        if self._uls_or_als == 'ALS':
+            gammaM = gammaM/self._mat_factor
+        return gammaM
+
+    @staticmethod
+    def _stress_ratio(stress, fE):
+        '''
+        One term of (3.2.2): a zero stress contributes nothing; a stress without a positive elastic buckling
+        strength gives infinite slenderness instead of being dropped.
+        '''
+        if stress == 0:
+            return 0.0
+        return stress/fE if fE > 0 else math.inf
+
+    @staticmethod
+    def _equivalent_stress(sxsd, shsd, tsd):
+        return math.sqrt(math.pow(sxsd,2) - sxsd*shsd + math.pow(shsd,2) + 3 * math.pow(tsd, 2))  # (3.2.3)
+
+    def _shell_strength(self, fy, sjsd, ratio_sum):
+        '''
+        Stability requirement (3.1.1)-(3.1.3), (3.2.1), (3.2.2) at one point of the shell.
+
+        ratio_sum is the bracket of (3.2.2). The utilisation is gammaM*sqrt((sjsd/fy)^2 + ratio_sum^2), so it has a
+        finite limit when sjsd goes to zero: axial compression cancelled by bending still uses buckling capacity, and an
+        unloaded point has zero utilisation. The limit is also used when sjsd/fy is negligible (1e-100) compared with
+        ratio_sum, where lambda_s^4 can exceed the floating-point range.
+        '''
+        if sjsd <= 1e-100*fy*ratio_sum:
+            lambda_s = 0.0 if ratio_sum == 0 else math.inf
+            fks = fy if ratio_sum == 0 else 0.0
+            gammaM = self._material_factor(lambda_s)
+            uf = gammaM*ratio_sum
+        else:
+            lambda_s = math.sqrt((fy/sjsd) * ratio_sum)
+            fks = fy/math.sqrt(1+math.pow(lambda_s,4 ))
+            gammaM = self._material_factor(lambda_s)
+            uf = sjsd/(fks/gammaM)
+        return {'sjsd': sjsd, 'ratio sum': ratio_sum, 'lambda_s': lambda_s, 'fks': fks, 'gammaM': gammaM,
+                'fksd': fks/gammaM, 'UF': uf}
+
+    @classmethod
+    def _maximum_axial_compression(cls, fy, fEa, fEm, fEh, fEt, smsd, sm0sd, shsd, tsd):
+        '''
+        Characteristic local buckling strength fak in the general case of 3.8.2: the largest axial compression that
+        satisfies (3.1.1)-(3.2.6) (gammaM = 1) with the actual bending, circumferential and shear stresses.
+
+        With the axial stress -f, sigma_j <= fks is sigma_j^2 + fy^2*(f/fEa + D0)^2 <= fy^2, a quadratic in f; fak is
+        its upper root. Without bending and shear it is (3.8.8)-(3.8.11). Returns 0 when the other stresses alone
+        exhaust the shell.
+        '''
+        if fEa <= 0:
+            return 0.0
+        D0 = cls._stress_ratio(sm0sd, fEm) + cls._stress_ratio(max(0, -shsd), fEh) + cls._stress_ratio(tsd, fEt)
+        if math.isinf(D0):
+            return 0.0
+        a = 1 + math.pow(fy/fEa, 2)
+        b = shsd - 2*smsd + 2*math.pow(fy, 2)*D0/fEa
+        c = math.pow(cls._equivalent_stress(smsd, shsd, tsd), 2) + math.pow(fy*D0, 2) - math.pow(fy, 2)
+        discriminant = math.pow(b, 2) - 4*a*c
+        if discriminant < 0:
+            return 0.0
+        return max(0.0, (-b + math.sqrt(discriminant))/(2*a))
+
+    def _shell_hoop_stress(self, sxsd, shell_data):
+        '''
+        Circumferential membrane stress [MPa] used by the shell check at the axial membrane stress sxsd: (2.2.8), or
+        (2.2.9) midway between ring stiffeners, plus the user's additional hoop stress.
+        '''
+        nominal = (self._psd/1e6)*(self._Shell.radius*1000)/(self._Shell.thk*1000)
+        if self._RingStf is None:
+            return nominal + self._shsd/1e6
+        alpha, zeta = shell_data['parameters'][0][0], shell_data['parameters'][0][3]
+        return nominal-alpha*zeta/(alpha+1)*(nominal-0.3*sxsd) + self._shsd/1e6
 
     def conical_stress_state(self, radius):
         assert self._Shell.cone_alpha is not None, 'Input missing: self._Shell.cone_alpha'
@@ -856,6 +1001,7 @@ class CylinderAndCurvedPlate():
             'tot_cyl_length': shell.tot_cyl_length,
         }
 
+        self._assert_finite_input()
         equivalent_radius = shell.cone_equivalent_radius()
         equivalent_length = shell.cone_equivalent_length()
         r_min = min(shell.cone_r1, shell.cone_r2)
@@ -868,10 +1014,13 @@ class CylinderAndCurvedPlate():
         # sigma_h,Sd = pSd*r/te (4.2.4) at each radius plus the user's additional hoop stress (stress input only).
         additional_shsd = self._cone_additional_hoop_stress()
 
+        # The stresses (4.2.1)-(4.2.7) use the design pressure, so they are found at every radius before the loop below
+        # replaces the pressure by the equivalent cylinder's membrane stresses.
+        stress_states = [self.conical_stress_state(radius) for radius in radii]
+
         envelope = None
         try:
-            for radius in radii:
-                stress_state = self.conical_stress_state(radius)
+            for radius, stress_state in zip(radii, stress_states):
                 self._geometry = 1
                 self._sasd = stress_state['sasd']
                 self._smsd = stress_state['smsd']
@@ -941,12 +1090,7 @@ class CylinderAndCurvedPlate():
 
         tsd = abs(self._tTsd/1e6+self._tQsd/1e6)
 
-        psd = self._psd/1e6
-
-        if self._RingStf is None:
-            shsd = shell_data['shsd'][0]
-        else:
-            shsd = shell_data['shsd'][1]
+        shell_data = self.shell_buckling() if shell_data is None else shell_data
 
         provide_data = dict()
 
@@ -967,24 +1111,29 @@ class CylinderAndCurvedPlate():
         #   Pnt. 3.3 Unstifffed curved panel
         geometry = self._geometry
 
-        if geometry in [2,6]:
-            sxsd = sasd+smsd
+        # Points to check. The bending stress of a complete cylinder acts with both signs around the circumference
+        # (2.2.3), so (3.1.1) is checked at the most compressed and at the most tensioned generator. A curved panel
+        # has its own signed bending stress.
+        def shell_point(sm):
+            sx = sasd + sm
+            sh = self._shell_hoop_stress(sx, shell_data)
+            return {'smsd': sm, 'sxsd': sx, 'shsd': sh, 'sjsd': self._equivalent_stress(sx, sh, tsd),
+                    'sa0sd': -sasd if sasd < 0 else 0, 'sm0sd': -sm if sm < 0 else 0,       # (3.2.4), (3.2.5)
+                    'sh0sd': -sh if sh < 0 else 0}                                          # (3.2.6)
+
+        if geometry in self._panel_geometries or smsd == 0:
+            points = [shell_point(smsd)]
         else:
-            sxsd = min(sasd, sasd+smsd, sasd-smsd)
-
-        if smsd < 0:
-            smsd = abs(smsd)
-            sm0sd = abs(smsd)
-
+            points = [shell_point(-abs(smsd)), shell_point(abs(smsd))]
+        # Point with the largest compression, used by the column check (3.8.2) of the complete cross-section.
+        compression_point = shell_point(-abs(smsd)) if geometry in [4, 8] else points[0]
+        shsd = compression_point['shsd']
+        # Bending stress used for fak in 3.8.2 (sm_column) and its compressive part (3.2.5).
+        if geometry in [2, 6]:
+            # Open item V23 of the 2026-12-27 verification: a column check of a single panel is not defined by 3.8.
+            sm_column, sm0_column = (abs(smsd), 0) if smsd < 0 else (0, 0)
         else:
-            if geometry in [2, 6]:
-                smsd = 0
-                sm0sd = 0
-            else:
-                smsd = smsd
-                sm0sd = smsd
-
-        sjsd = math.sqrt(math.pow(sxsd,2) - sxsd*shsd + math.pow(shsd,2) + 3 * math.pow(tsd, 2))  # (3.2.3)
+            sm_column, sm0_column = -abs(smsd), abs(smsd)
 
         Zs = (math.pow(s, 2) / (r * t)) * math.sqrt(1 - math.pow(v, 2))  # The curvature parameter Zs (3.3.3)
 
@@ -1006,91 +1155,23 @@ class CylinderAndCurvedPlate():
             vals.append(fE)
 
         fEax, fEshear, fEcirc = vals
-        sa0sd = -sxsd if sxsd < 0 else 0
-        sh0sd = -shsd if shsd < 0 else 0 # Maximium allowable stress from iteration.
 
-        if any([val == 0 for val in vals]):
-            lambda_s_pow = 0
-        else:
-            lambda_s_pow = (fy/sjsd) * (sa0sd/fEax + sh0sd/fEcirc + tsd/fEshear)
+        def panel_strength(pt):
+            # (3.2.2): axial and bending stress are clipped separately (3.2.4), (3.2.5); Table 3-1 has one coefficient
+            return self._shell_strength(fy, pt['sjsd'], self._stress_ratio(pt['sa0sd'] + pt['sm0sd'], fEax) +
+                                        self._stress_ratio(pt['sh0sd'], fEcirc) + self._stress_ratio(tsd, fEshear))
 
-        lambda_s = math.sqrt(lambda_s_pow)
-        fks = fy/math.sqrt(1+math.pow(lambda_s,4 ))
+        for pt in points + [compression_point]:
+            pt['curved panel'] = panel_strength(pt)
+        panel = max([pt['curved panel'] for pt in points], key=lambda res: res['UF'])
 
-        provide_data['fks - Unstifffed curved panel'] = fks
-        if lambda_s < 0.5:
-            gammaM = self._mat_factor
-        else:
-            if self._mat_factor == 1.1:
-                if lambda_s > 1:
-                    gammaM = 1.4
-                else:
-                    gammaM = 0.8+0.6*lambda_s
-            elif self._mat_factor == 1.15:
-                if lambda_s > 1:
-                    gammaM = 1.45
-                else:
-                    gammaM = 0.85+0.6*lambda_s
-            else:
-                if lambda_s > 1:
-                    gammaM = 1.45 * (self._mat_factor/1.15)
-                else:
-                    # (3.1.3) scaled as a whole: continuous with mat_factor at 0.5 and 1.45*mf/1.15 at 1.0
-                    gammaM = (0.85+0.6*lambda_s) * (self._mat_factor/1.15)
-        if self._uls_or_als == 'ALS':
-            gammaM = gammaM/self._mat_factor
-        provide_data['gammaM Unstifffed panel'] = gammaM
-        fksd = fks/gammaM
-        provide_data['fksd - Unstifffed curved panel'] = fksd
-        uf = sjsd/fksd
-
-        provide_data['UF unstiffened curved panel'] = uf
-        provide_data['gammaM curved panel'] = gammaM
-        sjsd_max = math.sqrt(math.pow(sasd+smsd,2)-(sasd+smsd)*shsd+math.pow(shsd,2)+3*math.pow(tsd,2))
-
-        uf_max =  self._mat_factor* sjsd_max/fy
-
-
-        def iter_table_1():
-            found, sasd_iter, count, this_val, logger  = False, 0.001 if uf > 1 else sasd, 0, 0, list()
-
-            while not found:
-                # Iteration
-                sigmsd_iter = smsd if geometry in [2,6] else min([-smsd, smsd])
-                siga0sd_iter = 0 if sasd_iter >= 0 else -sasd_iter  # (3.2.4)
-                sigm0sd_iter = 0 if sigmsd_iter >= 0 else -sigmsd_iter  # (3.2.5)
-                sigh0sd_iter = 0 if shsd>= 0 else -shsd  # (3.2.6)
-
-                sjsd_iter = math.sqrt(math.pow(sasd_iter+sigmsd_iter, 2) - (sasd_iter+sigmsd_iter)*shsd + math.pow(shsd, 2)+
-                                      3*math.pow(tsd, 2)) #(3.2.3)
-                lambdas_iter = math.sqrt((fy / sjsd_iter) * ((siga0sd_iter+sigm0sd_iter)/fEax+ sigh0sd_iter/fEcirc+tsd/fEshear)) # (3.2.2)
-
-                gammaM_iter = 1  # As taken in the DNVGL sheets
-                fks_iter = fy / math.sqrt(1 + math.pow(lambdas_iter,4))
-                fksd_iter = fks_iter / gammaM_iter
-                #print('sjsd', sjsd_iter, 'fksd', fksd_iter, 'fks', fks, 'gammaM', gammaM_iter, 'lambdas_iter', lambdas_iter)
-                this_val = sjsd_iter/fksd_iter
-                logger.append(siga0sd_iter)
-                if this_val > 1.0 or count == 1e6:
-                    found = True
-                count += 1
-                if this_val >0.98:
-                    sasd_iter -= 0.5
-                elif this_val > 0.95:
-                    sasd_iter -= 1
-                elif this_val > 0.9:
-                    sasd_iter -= 2
-                elif this_val > 0.7:
-                    sasd_iter -= 10
-                else:
-                    sasd_iter -= 20
-
-                #print(sasd_iter, this_val)
-
-            return 0 if len(logger) == 1 else max(max(logger[:-1]), 0)
-
-        provide_data['max axial stress - 3.3 Unstifffed curved panel'] = iter_table_1()
-
+        provide_data['fks - Unstifffed curved panel'] = panel['fks']
+        provide_data['gammaM Unstifffed panel'] = panel['gammaM']
+        provide_data['fksd - Unstifffed curved panel'] = panel['fksd']
+        provide_data['UF unstiffened curved panel'] = panel['UF']
+        provide_data['gammaM curved panel'] = panel['gammaM']
+        provide_data['max axial stress - 3.3 Unstifffed curved panel'] = \
+            self._maximum_axial_compression(fy, fEax, fEax, fEcirc, fEshear, sm_column, sm0_column, shsd, tsd)
 
         # Pnt. 3.4 Unstifffed circular cylinders
         Zl = (math.pow(l, 2)/(r*t)) * math.sqrt(1 - math.pow(v, 2)) #(3.4.3) (3.6.5)
@@ -1143,95 +1224,28 @@ class CylinderAndCurvedPlate():
                 else fEhyd
         provide_data['fEh used - Unstifffed circular cylinders'] = fEh_used
 
-        sjsd = math.sqrt(math.pow(sxsd,2) - sxsd*shsd + math.pow(shsd,2) + 3 * math.pow(tsd, 2))  # (3.2.3)
+        def cylinder_strength(pt):
+            return self._shell_strength(fy, pt['sjsd'], self._stress_ratio(pt['sa0sd'], fEax) +
+                                        self._stress_ratio(pt['sm0sd'], fEbend) +
+                                        self._stress_ratio(pt['sh0sd'], fEh_used) + self._stress_ratio(tsd, fEt_used))
 
-        sa0sd = -sasd if sasd < 0 else 0
-        sh0sd = -shsd if shsd < 0 else 0
+        for pt in points + [compression_point]:
+            pt['circular cylinder'] = cylinder_strength(pt)
+        cylinder = max([pt['circular cylinder'] for pt in points], key=lambda res: res['UF'])
 
+        provide_data['fks - Unstifffed circular cylinders'] = cylinder['fks']
+        provide_data['fksd - Unstifffed circular cylinders'] = cylinder['fksd']
+        provide_data['UF unstiffened circular cylinder'] = cylinder['UF']
+        provide_data['gammaM circular cylinder'] = cylinder['gammaM']
+        # Same elastic strengths as the shell check: end cap (Table 3-2) and long cylinders (3.4.4), (3.4.5).
+        provide_data['max axial stress - 3.4.2 Shell buckling'] = \
+            self._maximum_axial_compression(fy, fEax, fEbend, fEh_used, fEt_used, sm_column, sm0_column, shsd, tsd)
 
-        if any([fEax == 0, fEbend == 0, fEt_used == 0, fEh_used == 0, sjsd == 0]):
-            lambda_s_pow = 0
-        else:
-            lambda_s_pow = (fy/sjsd) * (sa0sd/fEax + sm0sd/fEbend + sh0sd/fEh_used + tsd/fEt_used)
-
-        lambda_s = math.sqrt(lambda_s_pow)
-        fks = fy/math.sqrt(1+math.pow(lambda_s,4 ))
-
-        provide_data['fks - Unstifffed circular cylinders'] = fks
-
-        if lambda_s < 0.5:
-            gammaM = self._mat_factor
-        else:
-            if self._mat_factor == 1.1:
-                if lambda_s > 1:
-                    gammaM = 1.4
-                else:
-                    gammaM = 0.8+0.6*lambda_s
-            elif self._mat_factor == 1.15:
-                if lambda_s > 1:
-                    gammaM = 1.45
-                else:
-                    gammaM = 0.85+0.6*lambda_s
-            else:
-                if lambda_s > 1:
-                    gammaM = 1.45 * (self._mat_factor/1.15)
-                else:
-                    # (3.1.3) scaled as a whole: continuous with mat_factor at 0.5 and 1.45*mf/1.15 at 1.0
-                    gammaM = (0.85+0.6*lambda_s) * (self._mat_factor/1.15)
-        if self._uls_or_als == 'ALS':
-            gammaM = gammaM/self._mat_factor
-
-        fksd = fks/gammaM
-        provide_data['fksd - Unstifffed circular cylinders'] = fksd
-        uf = sjsd/fksd
-
-        provide_data['UF unstiffened circular cylinder'] = uf
-        provide_data['gammaM circular cylinder'] = gammaM
-        #print('UF', uf, 'Unstifffed circular cylinders')
-        def iter_table_2():
-            found, sasd_iter, count, this_val, logger  = False, 0 if uf > 1 else sasd, 0, 0, list()
-            while not found:
-                # Iteration
-                sigmsd_iter = smsd if geometry in [2, 6] else min([-smsd, smsd])
-                siga0sd_iter = 0.00001 if sasd_iter >= 0 else -sasd_iter  # (3.2.4)
-                sigm0sd_iter = 0.00001 if sigmsd_iter >= 0 else -sigmsd_iter  # (3.2.5)
-                sigh0sd_iter = 0.00001 if shsd >= 0 else -shsd  # (3.2.6)
-                sjsd_iter = math.sqrt(
-                    math.pow(sasd_iter + sigmsd_iter, 2) - (sasd_iter + sigmsd_iter) * shsd + math.pow(shsd, 2) +
-                    3 * math.pow(tsd, 2))  # (3.2.3)
-                if sjsd_iter == 0:
-                    sjsd_iter = 0.00001
-                lambdas_iter = math.sqrt((fy/sjsd_iter) * (siga0sd_iter/fEax + sigm0sd_iter/fEbend +
-                                                           sigh0sd_iter/fElat + tsd/fEtors))
-                gammaM_iter = 1  # As taken in the DNVGL sheets
-                fks_iter = fy / math.sqrt(1 + math.pow(lambdas_iter, 4))
-                fksd_iter = fks_iter / gammaM_iter
-
-
-                this_val = sjsd_iter / fksd_iter
-                # print('sjsd', sjsd_iter, 'fksd', fksd_iter, 'fks', fks, 'gammaM', gammaM_iter, 'lambdas_iter',
-                #       lambdas_iter, 'Count', count, 'UF', this_val)
-
-                logger.append(siga0sd_iter)
-
-                if this_val > 1.0 or count == 1e6:
-                    found = True
-                count += 1
-
-                if this_val >0.98:
-                    sasd_iter -= 0.5
-                elif this_val > 0.95:
-                    sasd_iter -= 1
-                elif this_val > 0.9:
-                    sasd_iter -= 2
-                elif this_val > 0.7:
-                    sasd_iter -= 10
-                else:
-                    sasd_iter -= 20
-            return 0 if len(logger) == 1 else max(max(logger[:-1]),0)
-        from_table = iter_table_2()
-
-        provide_data['max axial stress - 3.4.2 Shell buckling'] = from_table
+        route = 'circular cylinder' if self._is_circular_cylinder_route() else 'curved panel'
+        for pt in points + [compression_point]:
+            pt['selected'] = pt[route]
+        provide_data['points'] = points
+        provide_data['compression point'] = compression_point
 
         provide_data['shsd'] = shsd
         return provide_data
@@ -1282,7 +1296,10 @@ class CylinderAndCurvedPlate():
 
         r0 = np.array([data_shell_buckling['parameters'][0][5], data_shell_buckling['parameters'][1][5]])
 
-        worst_ax_comp = min([sasd+smsd, sasd-smsd])
+        # sigma_x,Sd in (3.5.5): 3.5.2.4 is a requirement for axial compression and/or bending, where the ring supports
+        # the compressed side; compression is negative (2.2.1), hence |sigma_x,Sd|. The most compressed generator of a
+        # complete cylinder is used, not the tensile extreme. A curved panel has its own signed axial stress.
+        worst_ax_comp = sasd+smsd if self._geometry in self._panel_geometries else min([sasd+smsd, sasd-smsd])
 
         # Span used in (3.5.5), (3.5.7) and (3.5.8). Ring stiffeners: l. A heavy ring frame among ring stiffeners
         # uses l substituted by L_H (3.5.2, Figure 3-1 d). If L_H is not given, the true L_H lies between l and
@@ -1353,13 +1370,17 @@ class CylinderAndCurvedPlate():
                             fT[1] if self._is_fabricated(self._fab_method_ring_girder) else 0.9 * fT[1]])
         shRsd = [abs(val) for val in data_shell_buckling['shRsd']]
 
-        Ih = np.array([0 if E*r0[idx]*(fr_used[idx]/2-shRsd[idx]) == 0 else abs(psd)*r*math.pow(r0[idx],2)*l_Ih[idx]/(3*E)*
+        # 3.5.2.6 and 3.5.2.7 (Ih, fr/2 > |ring stress| and the pressure capacity) are requirements for external
+        # pressure. Zero or internal net pressure (positive, 2.1) leaves the area (3.5.1) and Ix + Ixh.
+        external_pressure = psd < 0
+
+        Ih = np.array([0 if not external_pressure or E*r0[idx]*(fr_used[idx]/2-shRsd[idx]) == 0 else abs(psd)*r*math.pow(r0[idx],2)*l_Ih[idx]/(3*E)*
                                                                         (1.5+3*E*zt[idx]*delta0/(math.pow(r0[idx],2)
                                                                          *(fr_used[idx]/2-shRsd[idx])))
               for idx in [0,1]])
 
         # Pnt. 3.5.2.2     Moment of inertia:
-        IR = [Ih[idx] + Ixhreq[idx] + Ixreq[idx] if all([psd <= 0, Ih[idx] > 0]) else Ixhreq[idx] + Ixreq[idx]
+        IR = [Ih[idx] + Ixhreq[idx] + Ixreq[idx] if Ih[idx] > 0 else Ixhreq[idx] + Ixreq[idx]
               for idx in [0,1]]
         Iy = [data_shell_buckling['cross section data'][idx+1][4] for idx in [0,1]]
 
@@ -1367,7 +1388,10 @@ class CylinderAndCurvedPlate():
         for idx in [0,1]:
 
             if Iy[idx] > 0:
-                uf_moment_of_inertia.append(9.999 if fr_used[idx] < 2*shRsd[idx] else IR[idx]/Iy[idx])
+                # 9.999 marks a violated fr/2 > |ring stress|. It stays finite: ANYstructure (fe_plate_fields,
+                # _find_cylinder_usage_factor) leaves nonfinite cylinder utilisations out of the governing value.
+                uf_moment_of_inertia.append(9.999 if external_pressure and fr_used[idx] <= 2*shRsd[idx]
+                                            else IR[idx]/Iy[idx])
             else:
                 uf_moment_of_inertia.append(0)
 
@@ -1397,20 +1421,28 @@ class CylinderAndCurvedPlate():
         lambda_2 = fr/fE
         lambda_ = np.sqrt(lambda_2)
 
-        fk = [0 if lambda_2[idx] == 0 else fr[idx]*(1+my[idx]+lambda_2[idx]-math.sqrt(math.pow(1+my[idx]+lambda_2[idx],2)-
-                                                                                 4*lambda_2[idx]))/(2*lambda_2[idx])
-              for idx in [0,1]]
+        def ring_strength(idx):
+            # (3.5.15). Without inertia left for the pressure (Ih = 0), or when the expression has no positive real
+            # solution, the ring has no capacity.
+            if lambda_2[idx] == 0 or ih2[idx] == 0:
+                return 0
+            term = 1+my[idx]+lambda_2[idx]
+            discriminant = math.pow(term,2)-4*lambda_2[idx]
+            if term <= 0 or discriminant < 0:
+                return 0
+            return fr[idx]*(term-math.sqrt(discriminant))/(2*lambda_2[idx])
+
+        fk = [ring_strength(idx) for idx in [0,1]]
         gammaM = self._mat_factor # LRFD
         fkd = [fk[idx]/gammaM for idx in [0,1]]
         psd = np.array([0.75*fk[idx]*t*rf[idx]*(1+betta[idx])/(gammaM*math.pow(r,2)*(1-0.3/2)) for idx in [0,1]])
 
-        uf_refined = abs((self._psd/1e6))/psd
+        uf_refined = [0.0 if not external_pressure else abs(self._psd/1e6)/val if val != 0 else math.inf
+                      for val in psd]
 
         return np.max([uf_cross_section, uf_moment_of_inertia, uf_refined], axis=0)
 
     def longitudinally_stiffened_shell(self, column_buckling_data = None, unstiffened_shell = None):
-
-        h = self._Shell.thk*1000 + self._LongStf.hw + self._LongStf.tf
 
         hw = self._LongStf.hw
         tw = self._LongStf.tw
@@ -1426,16 +1458,8 @@ class CylinderAndCurvedPlate():
         l = self._Shell.dist_between_rings * 1000
         fy = self._mat_yield/1e6
 
-        L = self._Shell.tot_cyl_length*1000
-        LH = L
         sasd = self._sasd/1e6
-        smsd = self._smsd/1e6
         tsd = abs(self._tTsd/1e6 + self._tQsd/1e6)
-        psd = self._psd/1e6
-        shsd = unstiffened_shell['shsd']
-
-        #print(h, hw, tw, b, tf, s, r, l, L, sasd, smsd, shsd)
-        lightly_stf = s/t > math.sqrt(r/t)
         provide_data = dict()
 
         '''
@@ -1451,154 +1475,59 @@ class CylinderAndCurvedPlate():
         Selected:	
         3	Longitudinal Stiffened shell  (Force input)
         '''
-        #   Pnt. 3.3 Unstifffed curved panel
-        geometry = self._geometry
         data = unstiffened_shell if unstiffened_shell is not None else self.unstiffened_shell()
+        torsion_data = (column_buckling_data if column_buckling_data is not None else
+                        self.column_buckling(unstf_shell_data=data))['longitudinal torsion']
 
-        if geometry == 1:
-            fks = data['fks - Unstifffed circular cylinders']
-        else:
-            fks = data['fks - Unstifffed curved panel']
+        A = hw*tw + b*tf  # checked
 
-        sxSd  =min([sasd+smsd, sasd-smsd])
-
-
-        sjsd  = math.sqrt(math.pow(sxSd,2) - sxSd*shsd + math.pow(shsd,2) + 3 * math.pow(tsd, 2))
-
-        Se = (fks*abs(sxSd) / (sjsd*fy))*s
-
-        # Moment of inertia
-        As = A = hw*tw + b*tf  # checked
-
-        num_stf = math.floor(2*math.pi*r/s)
-
-        e= (hw*tw*(hw/2) + b*tf*(hw+tf/2)) / (hw*tw+b*tf)
-        Istf = h*math.pow(tw,3)/12 + tf*math.pow(b, 3)/12
-
-        dist_stf = r - t / 2 - e
-        Istf_tot = 0
-        angle = 0
-        for stf_no in range(num_stf):
-            Istf_tot += Istf + As*math.pow(dist_stf*math.cos(angle),2)
-            angle += 2*math.pi/num_stf
-        # Ishell = (math.pi/4) * ( math.pow(r+t/2,4) - math.pow(r-t/2,4))
-        # Itot = Ishell + Istf_tot # Checked
-
-        Iy = self._LongStf.get_moment_of_intertia(efficent_se=Se/1000, tf1=self._Shell.thk)*1000**4
-
-        alpha = 12*(1-math.pow(v,2))*Iy/(s*math.pow(t,3))
-        Zl = (math.pow(l, 2)/(r*t)) * math.sqrt(1-math.pow(v,2))
-
-        #|1print('Zl', Zl, 'alpha', alpha, 'Isef', Iy, 'Se', Se, 'sjsd', sjsd, 'sxsd', sxSd, 'fks', fks, 'As', As)
-        # Table 3-3
-
-
-        def table_3_3(chk):
-            psi = {'Axial stress': 0 if Se == 0 else (1+alpha) / (1+A/(Se*t)),
-                   'Torsion and shear stress': 5.34+1.82*math.pow(l/s, 4/3) * math.pow(alpha, 1/3),  # Table 3-3
-                   'Lateral Pressure': 2*(1+math.sqrt(1+alpha))}                      # ψ
-            epsilon = {'Axial stress': 0.702*Zl,
-                   'Torsion and shear stress': 0.856*math.pow(Zl, 3/4),
-                   'Lateral Pressure': 1.04*math.sqrt(Zl)}                             # ξ
-            rho = {'Axial stress': 0.5,
-                   'Torsion and shear stress': 0.6,
-                   'Lateral Pressure': 0.6}
-            return psi[chk], epsilon[chk], rho[chk]
-
-        vals = list()
-        for chk in ['Axial stress', 'Torsion and shear stress','Lateral Pressure']:
-            psi, epsilon, rho = table_3_3(chk=chk)
-
-            # (3.6.4) C = psi*sqrt(1+(rho*xi/psi)^2), written as sqrt(psi^2+(rho*xi)^2): identical for psi > 0 and
-            # the correct limit C = rho*xi for psi -> 0 (se -> 0 when sigma_x -> 0, (3.6.7)), so fE stays > 0.
-            C = math.sqrt(math.pow(psi, 2) + math.pow(rho * epsilon, 2))
-            fE = C * ((math.pow(math.pi, 2) * E) / (12 * (1 - math.pow(v, 2)))) * math.pow(t / l,2)
-            vals.append(fE)
-            #print(chk, 'C', C, 'psi', psi,'epsilon', epsilon,'rho' ,rho, 'fE', fE)
-        fEax, fEtors, fElat = vals
-
-        #Torsional Buckling can be excluded as possible failure if:
-        if self._LongStf._stiffener_type == 'FB':
-            chk_fb = hw <= 0.4*tw*math.sqrt(E/fy)
-
-        data_col_buc = column_buckling_data
-
-        fy_used = fy if data_col_buc['lambda_T'] <= 0.6 else data_col_buc['fT']
-
-        sasd = sasd*(A+s*t)/(A+Se*t) if A+Se*t>0 else 0
-        smsd = smsd * (A + s * t) / (A + Se * t) if A + Se * t > 0 else 0
-
-        sa0sd = -sasd if sasd < 0 else 0
-        if self._geometry in [3, 7]:
-            # Full cylinder: the bending stress acts with both signs around the circumference (2.2.3), so its
-            # compressive part (3.2.5) is |sigma_m|, as for the unstiffened cylinder.
-            sm0sd = abs(smsd)
-        else:
-            sm0sd = -smsd if smsd < 0 else 0
-        sh0sd = -shsd if shsd < 0 else 0
-        #print('fy_used', fy_used,'sasd', sasd,'shsd', shsd, 'tsd', tsd)
-        sjsd_panels = math.sqrt(math.pow(sasd+smsd,2)-(sasd+smsd)*shsd + math.pow(shsd,2)+  3*math.pow(tsd,2))
-
-        worst_axial_comb = min(sasd-smsd,sasd+smsd)
-        sjsd_shells = math.sqrt(math.pow(worst_axial_comb,2)-worst_axial_comb*shsd +math.pow(shsd,2)+3*math.pow(tsd,2))
-        sxsd_used = worst_axial_comb
-        provide_data['sxsd_used'] = sxsd_used
-        sjsd_used = sjsd_panels if self._geometry in [4, 8] else sjsd_shells  # panels: sigma_j at the panel
-        provide_data['sjsd_used'] = sjsd_used
-
-        def stress_ratio(stress, fE):
-            # One term of (3.2.2): a zero stress contributes nothing; a stress without a positive elastic
-            # buckling strength gives infinite slenderness instead of being dropped.
-            if stress == 0:
-                return 0.0
-            return stress/fE if fE > 0 else math.inf
-
-        # (3.2.2): a full cylinder (3, 7) is checked at its most compressed generator, i.e. with the same sigma_j
-        # (worst axial combination) that is used for its utilisation, as for the unstiffened cylinder.
-        sjsd_lambda = sjsd_shells if self._geometry in [3, 7] else sjsd_panels
-        lambda_s2_panel = fy_used/sjsd_lambda*(stress_ratio(sa0sd+sm0sd, fEax) + stress_ratio(sh0sd, fElat) +
-                                               stress_ratio(tsd, fEtors)) if sjsd_lambda > 0 else 0
-
-        lambda_s2_shell = fy_used/sjsd_shells*(stress_ratio(max(0,-worst_axial_comb), fEax) +
-                                               stress_ratio(sh0sd, fElat) + stress_ratio(tsd, fEtors)) \
-            if sjsd_shells > 0 else 0
-
-        shell_type = 2 if self._geometry in [1,5] else 1
-        lambda_s = math.sqrt(lambda_s2_panel) if shell_type == 1 else math.sqrt(lambda_s2_shell)
-
-        fks = fy_used/math.sqrt(1+math.pow(lambda_s,4))
-
-        #print('tsd',tsd, 'sasd', sasd, 'sjsd panels', sjsd_panels, 'fy_used', fy_used, 'lambda_T',data_col_buc['lambda_T'] )
-        if lambda_s < 0.5:
-            gammaM = self._mat_factor
-        else:
-            if self._mat_factor == 1.1:
-                if lambda_s > 1:
-                    gammaM = 1.4
-                else:
-                    gammaM = 0.8+0.6*lambda_s
-            elif self._mat_factor == 1.15:
-                if lambda_s > 1:
-                    gammaM = 1.45
-                else:
-                    gammaM = 0.85+0.6*lambda_s
+        def stiffener_strength(point, torsion):
+            # sigma_x used for the effective width (3.6.7). Open item V04 of the 2026-12-27 verification: where bending
+            # tension offsets axial compression the width of the most compressed generator is used.
+            width_point = data['compression point'] if sasd < 0 < point['smsd'] else point
+            if width_point['sjsd'] == 0:
+                Se = s if width_point['selected']['ratio sum'] == 0 else 0
             else:
-                if lambda_s > 1:
-                    gammaM = 1.45 * (self._mat_factor/1.15)
-                else:
-                    # (3.1.3) scaled as a whole: continuous with mat_factor at 0.5 and 1.45*mf/1.15 at 1.0
-                    gammaM = (0.85+0.6*lambda_s) * (self._mat_factor/1.15)
+                Se = (width_point['selected']['fks']*abs(width_point['sxsd']) / (width_point['sjsd']*fy))*s
 
-        if self._uls_or_als == 'ALS':
-            gammaM = gammaM/self._mat_factor
+            Iy = self._LongStf.get_moment_of_intertia(efficent_se=Se/1000, tf1=self._Shell.thk)*1000**4
 
-        # Design buckling strength:
-        fksd = fks/gammaM
-        provide_data['fksd'] = fksd
-        # print(sjsd_panels, sjsd_shells, fksd)
-        # print('fksd', fksd, 'fks', fks, 'gammaM', gammaM, 'lambda_s', lambda_s, 'lambda_s^2 panel',
-        #       lambda_s2_panel, 'sjsd', sjsd_used, 'worst_axial_comb',worst_axial_comb, 'sm0sd',sm0sd)
-        #print('  ')
+            alpha = 12*(1-math.pow(v,2))*Iy/(s*math.pow(t,3))
+            Zl = (math.pow(l, 2)/(r*t)) * math.sqrt(1-math.pow(v,2))
+
+            # Table 3-3: psi, epsilon, rho
+            table_3_3 = {'Axial stress': (0 if Se == 0 else (1+alpha) / (1+A/(Se*t)), 0.702*Zl, 0.5),
+                         'Torsion and shear stress': (5.34+1.82*math.pow(l/s, 4/3) * math.pow(alpha, 1/3),
+                                                      0.856*math.pow(Zl, 3/4), 0.6),
+                         'Lateral Pressure': (2*(1+math.sqrt(1+alpha)), 1.04*math.sqrt(Zl), 0.6)}
+
+            vals = list()
+            for chk in ['Axial stress', 'Torsion and shear stress','Lateral Pressure']:
+                psi, epsilon, rho = table_3_3[chk]
+
+                # (3.6.4) C = psi*sqrt(1+(rho*xi/psi)^2), written as sqrt(psi^2+(rho*xi)^2): identical for psi > 0 and
+                # the correct limit C = rho*xi for psi -> 0 (se -> 0 when sigma_x -> 0, (3.6.7)), so fE stays > 0.
+                C = math.sqrt(math.pow(psi, 2) + math.pow(rho * epsilon, 2))
+                fE = C * ((math.pow(math.pi, 2) * E) / (12 * (1 - math.pow(v, 2)))) * math.pow(t / l,2)
+                vals.append(fE)
+            fEax, fEtors, fElat = vals
+
+            fy_used = fy if torsion['lambda_T'] <= 0.6 else torsion['fT']
+
+            # Stresses per effective shell width (3.6.3.1)
+            sa = sasd*(A+s*t)/(A+Se*t) if A+Se*t>0 else 0
+            sm = point['smsd'] * (A + s * t) / (A + Se * t) if A + Se * t > 0 else 0
+            shsd = point['shsd']
+            sjsd = self._equivalent_stress(sa+sm, shsd, tsd)
+            res = self._shell_strength(fy_used, sjsd,
+                                       self._stress_ratio((-sa if sa < 0 else 0)+(-sm if sm < 0 else 0), fEax) +
+                                       self._stress_ratio(-shsd if shsd < 0 else 0, fElat) +
+                                       self._stress_ratio(tsd, fEtors))
+            return {'sxsd_used': sa+sm, 'sjsd_used': sjsd, 'fksd': res['fksd'], 'UF': res['UF'], 'Se': Se}
+
+        # Panel stiffener buckling at every point of the shell check: both bending extremes of a complete cylinder.
+        provide_data.update(max([stiffener_strength(point, torsion) for point, torsion in
+                                 zip(data['points'], torsion_data)], key=lambda res: res['UF']))
         return provide_data
 
     @staticmethod
@@ -1681,8 +1610,8 @@ class CylinderAndCurvedPlate():
 
         Bare tube section Ac = 2 pi r t, Ic = pi r^3 t. fak from the closed form for unstiffened shells
         (3.8.8)-(3.8.11) with fEa and fEh of the shell buckling check (3.4) and sigma_h,Sd of that check.
-        gammaM is the material factor of the reported shell buckling check (circular cylinder, or curved
-        panel for geometry 2 with panel width s <= l). Bending acts about one axis: sigma_m1 = |sigma_m|,
+        gammaM is the material factor of the selected shell buckling check (circular cylinder, or curved
+        panel for geometry 2 with panel width s <= l) at the most compressed generator. Bending acts about one axis: sigma_m1 = |sigma_m|,
         sigma_m2 = 0.
 
         Returns None when the effective length factor or the total cylinder length is not given.
@@ -1719,9 +1648,7 @@ class CylinderAndCurvedPlate():
         lambda_ = math.sqrt(fak/fE) if fE > 0 else math.inf                            # (3.8.7)
         fkc = self._column_reduced_buckling_strength(fak, lambda_)                     # (3.8.5)/(3.8.6)
 
-        s = None if self._panel_spacing is None else self._panel_spacing*1000
-        circular_cylinder = self._geometry == 1 or (s is not None and s > l)
-        gammaM = data['gammaM circular cylinder'] if circular_cylinder else data['gammaM curved panel']
+        gammaM = data['compression point']['selected']['gammaM']
         fakd = fak/gammaM                                                               # (3.8.12)
         fkcd = fkc/gammaM                                                               # (3.8.4)
 
@@ -1751,11 +1678,6 @@ class CylinderAndCurvedPlate():
         provide_data = dict()
         G = 80769.2
 
-        if self._LongStf is None:
-            h = self._Shell.thk*1000
-        else:
-            h = self._Shell.thk*1000 + self._LongStf.hw + self._LongStf.tf
-
         hw = 0 if self._LongStf is None else self._LongStf.hw
         tw = 0 if self._LongStf is None else self._LongStf.tw
         b = 0 if self._LongStf is None else self._LongStf.b
@@ -1765,18 +1687,15 @@ class CylinderAndCurvedPlate():
         t = self._Shell.thk*1000
         s = max([self._Shell.dist_between_rings, 2*math.pi*self._Shell.radius])*1000 if self._LongStf == None else \
             self._LongStf.spacing
-        v = self._v
         r = self._Shell.radius*1000
         l = self._Shell.dist_between_rings * 1000
         fy = self._mat_yield/1e6
 
         L = self._Shell.tot_cyl_length*1000
-        LH = L
-        Lc = max([L, LH])
+        Lc = L
 
         sasd = self._sasd/1e6
         smsd = self._smsd/1e6
-        tsd = abs(self._tTsd/1e6 + self._tQsd/1e6)
         psd = self._psd/1e6
         shsd = psd * r / t
         #print(t,h, hw, tw, b, tf, s, r, l, L, sasd, smsd, tsd, shsd)
@@ -1784,95 +1703,56 @@ class CylinderAndCurvedPlate():
             shell_bukcling_data is None else shell_bukcling_data
         data = self.unstiffened_shell(shell_data=shell_buckling_data) if unstf_shell_data is None else unstf_shell_data
 
-        idx = 1
-        param_map = {'Ring Stiff.': 0,'Ring Girder': 1}
-        fT_dict = dict()
-        for key, obj in {'Longitudinal stiff.': self._LongStf, 'Ring Stiff.': self._RingStf,
-                         'Ring Girder': self._RingFrame}.items():
-            if obj is None:
-                idx += 1
-                continue
-            gammaM = data['gammaM circular cylinder'] if self._geometry > 2 else \
-                data['gammaM curved panel']
-            sjsd = shell_buckling_data['sjsd'][idx-1]
-
-            this_s = 0 if self._LongStf is None else self._LongStf.spacing
-            if any([self._geometry in [1, 5], this_s > (self._Shell.dist_between_rings * 1000)]):
-                fksd = data['fksd - Unstifffed circular cylinders']
-            else:
-                fksd = data['fksd - Unstifffed curved panel']
-
-            fks = fksd * gammaM
-            eta = sjsd/fks
-            hw = obj.hw
-            tw = obj.tw
-            b = obj.b
-            tf = obj.tf
-
-            if key == 'Longitudinal stiff.':
-                s_or_leo = obj.spacing
-                lT = l
-            else:
-                s_or_leo = shell_buckling_data['parameters'][param_map[key]][2]
-                lT = math.pi*math.sqrt(r*hw)
+        # Torsional buckling (3.9). eta (3.9.11) is sigma_j over fks of the selected shell buckling check, at every
+        # checked point of the shell. A ring passes all points and gets the largest eta.
+        def torsional_strength(stf, properties, s_or_leo, lT, eta):
+            hw, tw = stf.hw, stf.tw
 
             C = hw/s_or_leo*math.pow(t/tw,3)*math.sqrt(1-min([1,eta])) if s_or_leo*tw>0 else 0
 
             beta = (3*C+0.2)/(C+0.2)
 
-            #parameters.append([alpha, beta, leo, zeta])
-            hs, It, Iz, Ipo, Iy = shell_buckling_data['cross section data'][idx - 1]
-            if obj.get_stiffener_type() == 'FB':
-                Af = obj.tf * obj.b
-                Aw = obj.hw * obj.tw
-                fEt = beta * (Aw + math.pow(obj.tf / obj.tw, 2) * Af) / (Aw + 3 * Af) * G * math.pow(obj.tw / hw,
+            hs, It, Iz, Ipo, Iy = properties
+            if stf.get_stiffener_type() == 'FB':
+                Af = stf.tf * stf.b
+                Aw = stf.hw * stf.tw
+                fEt = beta * (Aw + math.pow(stf.tf / stf.tw, 2) * Af) / (Aw + 3 * Af) * G * math.pow(stf.tw / hw,
                                                                                                      2) + math.pow(
                     math.pi, 2) \
                       * E * Iz / ((Aw / 3 + Af) * math.pow(lT, 2))
 
             else:
-                hs, It, Iz, Ipo, Iy = shell_buckling_data['cross section data'][idx-1]
                 fEt = beta * G * It / Ipo + math.pow(math.pi, 2) * E * math.pow(hs, 2) * Iz / (Ipo * math.pow(lT, 2))
-                #print(key, 'hs', hs, 'It', It, 'Iz', Iz, 'Ipo', Ipo, 'Iy', Iy)
 
             lambdaT = math.sqrt(fy/fEt)
 
             mu = 0.35*(lambdaT-0.6)
             fT = (1+mu+math.pow(lambdaT,2)-math.sqrt(math.pow(1+mu+math.pow(lambdaT,2),2)-4*math.pow(lambdaT,2)))\
                  /(2*math.pow(lambdaT,2))*fy if lambdaT > 0.6 else fy
+            return {'lambda_T': lambdaT, 'fT': fT}
 
-            # General
-
-            if key == 'Longitudinal stiff.':
-                #print('Column buckling', 'fET', fEt, 'mu', mu, 'lambdaT', lambdaT, 'hs', hs, 'It', It, 'Iz', Iz ,'Ipo', Ipo)
-                provide_data['lambda_T'] = lambdaT
-                provide_data['fT'] = fT
-            fT_dict[key] = fT
-            idx += 1
-            # if key == 'Ring Stiff.':
-            #     print(hs, It, Iz, Ipo, Iy)
-            #     print('hello')
+        etas = [pt['sjsd']/pt['selected']['fks'] if pt['selected']['fks'] > 0 else pt['selected']['ratio sum']
+                for pt in data['points']]  # ratio sum: limit of sigma_j/fks for sigma_j -> 0
+        properties = shell_buckling_data['cross section data']
+        fT_dict = dict()
+        if self._LongStf is not None:
+            torsion_data = [torsional_strength(self._LongStf, properties[0], self._LongStf.spacing, l, eta)
+                            for eta in etas]
+            provide_data['longitudinal torsion'] = torsion_data
+            provide_data['lambda_T'] = torsion_data[0]['lambda_T']
+            provide_data['fT'] = torsion_data[0]['fT']
+            fT_dict['Longitudinal stiff.'] = torsion_data[0]['fT']
+        for idx, (key, obj) in enumerate({'Ring Stiff.': self._RingStf, 'Ring Girder': self._RingFrame}.items()):
+            if obj is not None:
+                fT_dict[key] = torsional_strength(obj, properties[idx+1], shell_buckling_data['parameters'][idx][2],
+                                                  math.pi*math.sqrt(r*obj.hw), max(etas))['fT']
         provide_data['fT_dict'] = fT_dict
 
-        # Moment of inertia
-        As = A = hw*tw + b*tf  # checked
-
+        # Complete cylinder section (3.8.1): shell and longitudinal stiffeners. Rings are not axial members.
         num_stf = math.floor(2*math.pi*r/s)
 
-        Atot = As*num_stf + 2*math.pi*r*t
-
-        e= (hw*tw*(hw/2) + b*tf*(hw+tf/2)) / (hw*tw+b*tf)
-        Istf = h*math.pow(tw,3)/12 + tf*math.pow(b, 3)/12
-
-        dist_stf = r - t / 2 - e
-        Istf_tot = 0
-        angle = 0
-        for stf_no in range(num_stf):
-            Istf_tot += Istf + As*math.pow(dist_stf*math.cos(angle),2)
-            angle += 2*math.pi/num_stf
-
-        Ishell = (math.pi/4) * ( math.pow(r+t/2,4) - math.pow(r-t/2,4))
-        Itot = Ishell + Istf_tot # Checked
+        Atot = (hw*tw + b*tf)*num_stf + 2*math.pi*r*t
+        Itot = self.get_Itot(hw=hw, tw=tw, b=b, tf=tf, r=r, s=s, t=t)
 
         k_factor = self._Shell.k_factor
         col_test =math.pow(k_factor*Lc/math.sqrt(Itot/Atot),2) >= 2.5*E/fy
@@ -1885,7 +1765,6 @@ class CylinderAndCurvedPlate():
         #Sec. 3.8.2   Column buckling strength:
 
         fEa = data['fEax - Unstifffed circular cylinders']
-        #fEa = any([geometry in [1,5], s > l])
         fEh = data['fEh - Unstifffed circular cylinders  - Psi=4']
 
         #   Special case:  calculation of fak for unstiffened shell:
@@ -1896,7 +1775,8 @@ class CylinderAndCurvedPlate():
 
         if use_fac == 1:
             fak = self._unstiffened_shell_fak(fy, fEa, fEh, shsd)  # (3.8.8)-(3.8.11), valid also for shsd = 0
-        elif any([geometry in [1,5], s > l]):
+        elif self._is_circular_cylinder_route() or geometry == 6:
+            # Geometry 6: open item V23 of the 2026-12-27 verification (a single panel has no column check in 3.8).
             fak = data['max axial stress - 3.4.2 Shell buckling']
         else:
             fak = data['max axial stress - 3.3 Unstifffed curved panel']
@@ -1908,27 +1788,22 @@ class CylinderAndCurvedPlate():
 
 
         fkc = self._column_reduced_buckling_strength(fak, Lambda_)
-        gammaM = data['gammaM curved panel'] #self._mat_factor  # Check
+        gammaM = data['compression point']['selected']['gammaM']  # of the selected shell buckling check
 
         fakd = fak/gammaM
         fkcd = fkc/gammaM
 
         sa0sd = -sasd if sasd<0 else 0
 
-        # if fakd*fkcd > 0:
-        #     stab_uf = sa0sd/fkcd + (abs(smsd) / (1-sa0sd/fE))/fakd
-        #     stab_chk = stab_uf <= 1
-        # else:
-        #     stab_uf = 10
-        #     stab_chk = True
-        # print('use_fac', use_fac, 'geometry', geometry,  'Lambda_', Lambda_, 'math.sqrt(', fak, '/', fE)
-        # print(sa0sd, '/', fkcd, '+', '(abs(', smsd, ') / (1 - ', sa0sd, ' / ', fE, ')) / ', fakd)
-        if fakd*fkcd == 0:
-            stab_uf = 0
-            stab_chk = False
+        if sa0sd == 0 and smsd == 0:
+            stab_uf = 0.0  # no column load, as in unstiffened_column_buckling
+        elif sa0sd >= fE or fakd <= 0 or fkcd <= 0:
+            # At or above the Euler stress the bending magnification in (3.8.2) has no stable solution. fak = 0: the
+            # other stresses alone exhaust the shell and nothing is left for the column load.
+            stab_uf = math.inf
         else:
             stab_uf = sa0sd / fkcd + (abs(smsd) / (1 - sa0sd / fE)) / fakd
-            stab_chk = stab_uf <= 1
+        stab_chk = stab_uf <= 1
 
         #print("Stability requirement satisfied") if stab_chk else print("Not acceptable")
         # Sec. 3.9   Torsional buckling:  moved to the top
@@ -2012,18 +1887,18 @@ class CylinderAndCurvedPlate():
         # print(hw_div_tw , '<', req_hw_div_tw)
         # print(ef_div_tw , '<', ef_div_tw_req)
 
-        chk1 = stf_req_h>np.array([np.nan if self._LongStf is None else self._LongStf.hw,
+        chk1 = stf_req_h>=np.array([np.nan if self._LongStf is None else self._LongStf.hw,
                                   np.nan if self._RingStf is None else self._RingStf.hw,
                                   np.nan if self._RingFrame is None else self._RingFrame.hw])
         chk1 = [np.nan if np.isnan(val) else chk1[idx] for idx, val in enumerate(stf_req_h)]
 
-        chk2 = stf_req_b > bf
+        chk2 = stf_req_b >= bf
         chk2 = [np.nan if np.isnan(val) else chk2[idx] for idx, val in enumerate(stf_req_b)]
 
-        chk3= hw_div_tw < req_hw_div_tw
+        chk3= hw_div_tw <= req_hw_div_tw
         chk3 = [np.nan if np.isnan(val) else chk3[idx] for idx, val in enumerate(req_hw_div_tw)]
 
-        chk4 = ef_div_tw < ef_div_tw_req
+        chk4 = ef_div_tw <= ef_div_tw_req
         chk4 = [np.nan if np.isnan(val) else chk4[idx] for idx, val in enumerate(ef_div_tw_req)]
 
         provide_data['stiffener check'] = {'longitudinal':all([chk1[0], chk2[0]]),
@@ -2032,22 +1907,22 @@ class CylinderAndCurvedPlate():
                                            'ring frame': None if self._RingFrame is None else
                                            True}
                                            #all([chk1[2],chk2[2],chk3[1],chk4[1]])} SKIP check for girders
-        provide_data['stiffener check detailed'] = {'longitudinal':'Web height < ' + str(round(stf_req_h[0],1)) if not chk1[0]
-        else '' + ' ' + 'flange width < ' +str(round(stf_req_b[0],1)) if not chk2[0] else ' ',
+        provide_data['stiffener check detailed'] = {'longitudinal':'Web height <= ' + str(round(stf_req_h[0],1)) if not chk1[0]
+        else '' + ' ' + 'flange width <= ' +str(round(stf_req_b[0],1)) if not chk2[0] else ' ',
                                                    'ring stiffener': None if self._RingStf is None
-                                                   else 'Web height < ' + str(round(stf_req_h[1],1)) if not chk1[1]
-                                                   else '' + ' ' + 'flange width < ' +str(round(stf_req_b[1],1)) if not chk2[1]
-                                                   else ' '  + ' ' + 'hw/tw >= ' + str(round(req_hw_div_tw[0],1))
+                                                   else 'Web height <= ' + str(round(stf_req_h[1],1)) if not chk1[1]
+                                                   else '' + ' ' + 'flange width <= ' +str(round(stf_req_b[1],1)) if not chk2[1]
+                                                   else ' '  + ' ' + 'hw/tw <= ' + str(round(req_hw_div_tw[0],1))
                                                    if not chk3[0]
-                                                   else ''+ ' ' + 'ef/tw >= ' + str(round(ef_div_tw_req[0],1))
+                                                   else ''+ ' ' + 'ef/tw <= ' + str(round(ef_div_tw_req[0],1))
                                                    if not chk4[0]
                                                    else '',
                                                    'ring frame': None if self._RingFrame is None
-                                                   else  'Web height < ' + str(round(stf_req_h[2],1)) if not chk1[2]
-                                                   else '' + ' ' + 'flange width < ' +str(round(stf_req_b[2],1)) if not chk2[2]
-                                                   else ' '  + ' ' + 'hw/tw >= ' + str(round(req_hw_div_tw[1],1))
+                                                   else  'Web height <= ' + str(round(stf_req_h[2],1)) if not chk1[2]
+                                                   else '' + ' ' + 'flange width <= ' +str(round(stf_req_b[2],1)) if not chk2[2]
+                                                   else ' '  + ' ' + 'hw/tw <= ' + str(round(req_hw_div_tw[1],1))
                                                    if not chk3[1]
-                                                   else ''+ ' ' + 'ef/tw >= ' + str(round(ef_div_tw_req[1],1))
+                                                   else ''+ ' ' + 'ef/tw <= ' + str(round(ef_div_tw_req[1],1))
                                                    if not chk4[1]
                                                    else ''}
 
