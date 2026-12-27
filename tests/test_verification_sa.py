@@ -375,3 +375,57 @@ def test_a2_plate_membrane_action_does_not_relieve_the_beam_column():
     '''Pressure stretches the plate field; that must not bring the stiffener below its beam-column solution.'''
     panel = s3(4500, 840, 21, ('T-bar', 174, 9.3, 195, 16.6), fy=235, sx=79, p=0.038, end='Sniped')
     assert S.solve_s3_panel(panel).ultimate_usage_factor >= beam_column_usage_factor(panel) * (1 - 2e-3)
+
+
+# Review round 1 of 2026-12-27 ----------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('panel, reference', [
+    # First yield of an independent energy minimisation (review of 588c78b); smallest tangent eigenvalue positive.
+    (s3(4120, 738, 13, ('Angle', 238, 11, 238, 26), fy=325, sx=16.8, sy=84.8, tau=38.8), 1.026836),
+    (s3(4911.919547136329, 632.6175532400342, 5.270820570211069,
+        ('T-bar', 214.75840551508372, 9.62027875447307, 375.8730046972029, 21.244786421153485), fy=390,
+        sx=218.8561719468798, sy=103.86666529140159, tau=20.02036437141193), 3.49494),
+    (s3(4118.3616764732315, 737.9833270617548, 12.965910476567755,
+        ('Angle', 237.8705266374554, 10.946652293553255, 237.8705266374554, 25.98457173980806),
+        sx=41.95812130249663, sy=211.8531972426081, tau=97.09424901935166), 2.52625),
+])
+@pytest.mark.parametrize('step', [0.005, 0.05, 0.5])
+def test_r1_unstable_equilibria_are_not_accepted(panel, reference, step):
+    result = S.solve_s3_panel(panel, S.S3SolverConfig(initial_load_step=step))
+    assert result.ultimate_usage_factor == pytest.approx(reference, rel=1e-3)
+
+
+def random_panels(count, seed):
+    import random
+    r = random.Random(seed)
+    for i in range(count):
+        fy = r.choice([235.0, 355.0])
+        spacing = r.uniform(500, 900)
+        t = spacing / r.uniform(25, 90)
+        sx, sy, tau = [r.choice([0, 1, 1]) * r.uniform(-0.6, 0.6) * fy for _ in range(3)]
+        if max(abs(sx), abs(sy), abs(tau)) < 0.1 * fy:
+            sx = 0.4 * fy
+        if i % 3 == 0:
+            yield u3(spacing * r.uniform(1, 5), spacing, t, fy=fy, sx=sx, sy=sy, tau=tau)
+        else:
+            tw = r.uniform(8, 16)
+            stf = (r.choice(['T-bar', 'Angle']), tw * r.uniform(15, 40), tw, r.uniform(140, 220), r.uniform(12, 30))
+            yield s3(r.uniform(1800, 5500), spacing, t, stf, fy=fy, sx=sx, sy=sy, tau=tau,
+                     end='Sniped' if i % 3 == 1 else 'Cont')
+
+
+def scale_loads(panel, factor):
+    return replace(panel, **{name: factor * getattr(panel, name) for name in vars(panel)
+                             if name.startswith(('axial_stress', 'transverse_stress', 'shear_stress'))})
+
+
+def solve(panel, **config):
+    solver = S.solve_u3_panel if isinstance(panel, S.U3PanelInput) else S.solve_s3_panel
+    return solver(panel, S.S3SolverConfig(**config))
+
+
+def test_r1_result_does_not_depend_on_the_load_step_or_the_load_level():
+    '''The capacity is a property of the panel and the load ratio.'''
+    for panel in random_panels(300, 1):
+        factors = [solve(panel).ultimate_usage_factor, solve(panel, initial_load_step=0.5).ultimate_usage_factor,
+                   solve(scale_loads(panel, 3.0), initial_load_step=0.005).ultimate_usage_factor / 3.0]
+        assert max(factors) <= min(factors) * (1 + 1e-3), (panel, factors)

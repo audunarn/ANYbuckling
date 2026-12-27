@@ -65,7 +65,7 @@ def test_solve_u3_panel():
     # First-yield ultimate capacity with the m = 1..11 basis (ceil(2 a/b) + 1,
     # review S1); m <= 16 gives 1.1483.  The fixed m <= 3 basis gave the
     # unconservative 0.9166210069632023 and m <= 6 gave 1.067753466419739.
-    assert result.ultimate_usage_factor == pytest.approx(1.1481007865298116, rel=1e-6)
+    assert result.ultimate_usage_factor == pytest.approx(1.1471231735458316, rel=1e-6)
 
 
 def test_original_parity_with_fixed_mode_basis():
@@ -80,7 +80,7 @@ def test_original_parity_with_fixed_mode_basis():
     assert s3.buckling_usage_factor == pytest.approx(1.445366740628527, rel=1e-6)
     assert s3.ultimate_usage_factor == pytest.approx(1.0461611185509347, rel=1e-6)
     assert u3.buckling_usage_factor == pytest.approx(1.5899034146913802, rel=1e-6)
-    assert u3.ultimate_usage_factor == pytest.approx(0.9168990385035996, rel=1e-6)
+    assert u3.ultimate_usage_factor == pytest.approx(0.9165845098644956, rel=1e-6)
 
 
 def test_invalid_input_reported_not_raised():

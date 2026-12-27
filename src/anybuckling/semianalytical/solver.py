@@ -5524,16 +5524,13 @@ def solve_equilibrium_amplitudes(
 
 
 GLOBAL_STABILITY_FAMILIES = ("global", "global-cylindrical")
-GLOBAL_STABILITY_SHARE = 0.5
 # Load-step limits (numerical, not calibrated): at least five steps up to the
 # local elastic factor and ten per e-fold of load beyond it, and the first
-# failure located within 0.2 % of the load (0.02 % when the step is too
-# coarse for a linear interpolation).
+# failure located within 0.02 % of the load.
 LOAD_STEP_ELASTIC_FRACTION = 0.2
 LOAD_STEP_GROWTH_FRACTION = 0.1
 DEEP_POSTBUCKLING_RATIO = 4.0
-FAILURE_LOAD_TOLERANCE = 2.0e-3
-FAILURE_LOAD_REFINEMENT = 2.0e-4
+FAILURE_LOAD_TOLERANCE = 2.0e-4
 
 
 def _path_reference(
@@ -5597,8 +5594,7 @@ def _refine_failure_load(
     ``lower`` is a passing and ``upper`` a failing load.  The linear
     interpolation between them is accepted when the ratio evaluated there puts
     the root within ``FAILURE_LOAD_TOLERANCE`` (secant from the passing load);
-    otherwise the bracket is narrowed to ``FAILURE_LOAD_REFINEMENT``.  An
-    infinite ratio (loss of global stability, or a column moment beyond its
+    otherwise the bracket is narrowed.  An infinite ratio (loss of global stability, or a column moment beyond its
     elastic load) has no slope and is bisected.  A jump across the limit
     returns the last passing load.
     """
@@ -5619,7 +5615,6 @@ def _refine_failure_load(
             slope = (ratio - lower_ratio) / (trial - lower)
             if abs(ratio - limit) <= slope * tolerance * trial:
                 return trial
-        tolerance = FAILURE_LOAD_REFINEMENT
         width = upper - lower
         if ratio >= limit:
             upper, upper_ratio = inner, ratio
@@ -5643,17 +5638,14 @@ def _solve_stable_equilibrium(
     config: S3SolverConfig,
     runtime: RitzRuntime,
 ) -> tuple[list[float], bool, int]:
-    """Solve the equilibrium and leave locally unstable solutions.
+    """Solve the equilibrium; only a minimum of the potential energy is a valid state.
 
-    Newton also converges to saddle points of the potential energy.  When the
-    tangent stiffness of the plate modes is not positive definite, the energy
-    is minimised over the plate modes from the previous stable state, with the
-    global amplitudes held; the same is tried when Newton does not converge.
-    Global instability is a collapse and is left to
-    :func:`_continuation_stability_loss`.  The two are kept apart because the
-    S3 local and global strip families contain the same shapes: a local
-    amplitude with the opposite global amplitude has no net deflection, hence
-    no membrane stiffening, so the energy over both families can be unbounded.
+    Newton also converges to saddle points.  When the full tangent stiffness is
+    not positive definite, or Newton does not converge, the energy is minimised
+    from the previous stable state over all amplitudes.  A converged saddle is
+    returned only when no minimum is found: the energy then falls without
+    limit, which the callers treat as loss of stability
+    (:func:`_continuation_stability_loss`).
     """
 
     amplitudes, converged, iterations = solve_equilibrium_amplitudes(
@@ -5661,26 +5653,29 @@ def _solve_stable_equilibrium(
     )
     if not modes or runtime.membrane is None:
         return amplitudes, converged, iterations
-    plate = np.asarray([mode.family not in GLOBAL_STABILITY_FAMILIES for mode in modes])
-    if converged:
-        scaled = _scaled_tangent(_continuation_tangent(runtime, amplitudes, load_factor), runtime)
-        if _is_positive_definite(scaled[np.ix_(plate, plate)]):
-            return amplitudes, converged, iterations
-    minimum = _minimize_potential_energy(runtime, load_factor, previous_amplitudes, plate)
-    if minimum is None:
-        return list(previous_amplitudes), False, iterations
-    return solve_equilibrium_amplitudes(panel, modes, load_factor, minimum, config, runtime)
+    if converged and _is_stable_state(runtime, amplitudes, load_factor):
+        return amplitudes, converged, iterations
+    minimum = _minimize_potential_energy(runtime, load_factor, previous_amplitudes)
+    if minimum is not None:
+        stable = solve_equilibrium_amplitudes(panel, modes, load_factor, minimum, config, runtime)
+        if stable[1] and _is_stable_state(runtime, stable[0], load_factor):
+            return stable
+    return amplitudes, converged, iterations
+
+
+def _is_stable_state(runtime: RitzRuntime, amplitudes: Sequence[float], load_factor: float) -> bool:
+    """Return whether the full tangent stiffness is positive definite."""
+
+    tangent = _continuation_tangent(runtime, amplitudes, load_factor)
+    return _is_positive_definite(_scaled_tangent(tangent, runtime))
 
 
 def _minimize_potential_energy(
     runtime: RitzRuntime,
     load_factor: float,
     start: Sequence[float],
-    free: np.ndarray,
 ) -> np.ndarray | None:
     """Descend from ``start`` to a stable equilibrium, or return None.
-
-    ``free`` marks the amplitudes that move; the others keep their value.
 
     Newton steps with the absolute eigenvalues of the scaled tangent and a
     backtracking line search.  At a saddle the state moves along the negative
@@ -5691,7 +5686,6 @@ def _minimize_potential_energy(
     stiffness = runtime.linear - load_factor * runtime.geometric
     force = runtime.pressure + load_factor * (runtime.geometric @ runtime.imperfection)
     scale = 1.0 / np.sqrt(np.maximum(np.abs(np.diagonal(runtime.linear)), EPS))
-    scale = np.where(free, scale, 0.0)
 
     def energy(q: np.ndarray) -> float:
         amplitudes = _membrane_amplitudes(membrane, q + runtime.imperfection)
@@ -5707,7 +5701,6 @@ def _minimize_potential_energy(
         _, response, membrane_tangent = _membrane_state_python(membrane, q + runtime.imperfection)
         gradient = (stiffness @ q + response - force) * scale
         hessian = (stiffness + membrane_tangent) * scale[:, None] * scale[None, :]
-        hessian[~free, ~free] = 1.0
         eigenvalues, vectors = np.linalg.eigh(hessian)
         magnitude = max(float(np.max(np.abs(force * scale))), float(np.max(np.abs(response * scale))), EPS)
         if float(np.max(np.abs(gradient))) <= 1.0e-6 * magnitude:
@@ -5789,10 +5782,9 @@ def _continuation_stability_loss(
     """Return a global loss-of-stability record for an accepted step, or None.
 
     A converged state whose tangent stiffness is not positive definite lies on
-    an unstable branch.  Only an unstable direction dominated by the global
-    stiffener/plate families counts: column-type global buckling has no
-    post-buckling reserve, whereas a local plate mode change (mode jumping)
-    is not a collapse.  The instability load is interpolated from the lowest
+    an unstable branch.  :func:`_solve_stable_equilibrium` returns such a state
+    only when no stable one is found, so a change of the plate buckling mode
+    does not count.  The instability load is interpolated from the lowest
     scaled tangent eigenvalue of the last stable step.
     """
 
@@ -5800,8 +5792,6 @@ def _continuation_stability_loss(
     if _is_positive_definite(scaled):
         return None
     current = _lowest_tangent_mode(modes, scaled)
-    if current["global_share"] < GLOBAL_STABILITY_SHARE:
-        return None
     previous = _lowest_tangent_mode(
         previous_modes,
         _scaled_tangent(
