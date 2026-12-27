@@ -5405,9 +5405,10 @@ def _refine_failure_load(
     ``lower`` is a passing and ``upper`` a failing load.  The linear
     interpolation between them is accepted when the ratio evaluated there puts
     the root within ``FAILURE_LOAD_TOLERANCE`` (secant from the passing load);
-    otherwise the bracket is narrowed to ``FAILURE_LOAD_REFINEMENT``.  An infinite ratio (loss of global stability, or a column moment
-    beyond its elastic load) has no slope and is bisected.  A jump across the
-    limit returns the last passing load.
+    otherwise the bracket is narrowed to ``FAILURE_LOAD_REFINEMENT``.  An
+    infinite ratio (loss of global stability, or a column moment beyond its
+    elastic load) has no slope and is bisected.  A jump across the limit
+    returns the last passing load.
     """
 
     tolerance = FAILURE_LOAD_TOLERANCE
@@ -5455,7 +5456,7 @@ def _solve_stable_equilibrium(
     Newton also converges to saddle points of the potential energy.  When the
     tangent stiffness of the plate modes is not positive definite, the energy
     is minimised over the plate modes from the previous stable state, with the
-    global amplitudes held.  Global instability is a collapse and is left to
+    global amplitudes held; the same is tried when Newton does not converge.  Global instability is a collapse and is left to
     :func:`_continuation_stability_loss`.  The two are kept apart because the
     S3 local and global strip families contain the same shapes: a local
     amplitude with the opposite global amplitude has no net deflection, hence
@@ -5465,12 +5466,13 @@ def _solve_stable_equilibrium(
     amplitudes, converged, iterations = solve_equilibrium_amplitudes(
         panel, modes, load_factor, previous_amplitudes, config, runtime
     )
-    if not converged or not modes or runtime.membrane is None:
+    if not modes or runtime.membrane is None:
         return amplitudes, converged, iterations
     plate = np.asarray([mode.family not in GLOBAL_STABILITY_FAMILIES for mode in modes])
-    scaled = _scaled_tangent(_continuation_tangent(runtime, amplitudes, load_factor), runtime)
-    if _is_positive_definite(scaled[np.ix_(plate, plate)]):
-        return amplitudes, converged, iterations
+    if converged:
+        scaled = _scaled_tangent(_continuation_tangent(runtime, amplitudes, load_factor), runtime)
+        if _is_positive_definite(scaled[np.ix_(plate, plate)]):
+            return amplitudes, converged, iterations
     minimum = _minimize_potential_energy(runtime, load_factor, previous_amplitudes, plate)
     if minimum is None:
         return list(previous_amplitudes), False, iterations
