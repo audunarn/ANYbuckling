@@ -1,3 +1,5 @@
+import math
+
 FLAT_STRUCTURE_DOMAINS = (
     "Flat plate, unstiffened",
     "Flat plate, stiffened",
@@ -108,6 +110,59 @@ def assert_choice(value, choices, label):
     assert value in choices, f"{label} must be one of: {list(choices)}"
 
 
+class _Keep:
+    """Default of an option that keeps its earlier value when omitted (None has its own meaning)."""
+
+    def __repr__(self):
+        return "<keep earlier value>"
+
+
+KEEP = _Keep()
+
+
+def keep_or_set(target, attribute, value, first_use):
+    """
+    Assign ``value`` to ``target.attribute``. If the value was omitted (KEEP), an earlier value is left
+    as it is and ``first_use`` is assigned only when there is none.
+    """
+    if value is not KEEP:
+        setattr(target, attribute, value)
+    elif getattr(target, attribute, None) is None:
+        setattr(target, attribute, first_use)
+
+
+def check_input(finite=None, positive=None, non_negative=None):
+    """
+    Raise ValueError naming the parameter for a non-finite number, a value <= 0 in ``positive`` or a
+    value < 0 in ``non_negative``. None and KEEP are not checked; they keep the meaning given by the setter.
+    """
+    for values, is_valid, requirement in (
+            (finite, lambda value: True, "finite"),
+            (positive, lambda value: value > 0, "finite and > 0"),
+            (non_negative, lambda value: value >= 0, "finite and >= 0")):
+        for name, value in (values or {}).items():
+            if value is not None and value is not KEEP and not (math.isfinite(value) and is_valid(value)):
+                raise ValueError(f"{name} must be {requirement}, got {value!r}")
+
+
+def check_loads(**loads):
+    """A load set is defined completely by each call: every value must be a finite number."""
+    for name, value in loads.items():
+        if value is None:
+            raise ValueError(f"{name} must be a finite number, got None")
+    check_input(finite=loads)
+
+
+def check_material(mat_yield, emodule, material_factor, poisson):
+    check_input(positive=dict(mat_yield=mat_yield, emodule=emodule, material_factor=material_factor))
+    if poisson is not None and poisson is not KEEP and not 0 <= poisson < 0.5:
+        raise ValueError(f"poisson must be in [0, 0.5), got {poisson!r}")
+
+
+def check_stiffener(hw, tw, bf, tf, spacing):
+    check_input(positive=dict(spacing=spacing), non_negative=dict(hw=hw, tw=tw, bf=bf, tf=tf))
+
+
 def cylinder_input_mode(calculation_domain):
     calculation_domain = normalize_domain_string(calculation_domain)
     if calculation_domain in CYLINDER_GEOMETRY_IDS or calculation_domain in CYLINDER_GEOMETRY_ALIASES:
@@ -153,8 +208,18 @@ def mm_to_m(value):
     return value / 1000
 
 
+FLAT_BAR_TYPES = ("FB", "F", "Flatbar")
+
+
 def normalize_bulb_stiffener_type(stiffener_type):
+    if stiffener_type in FLAT_BAR_TYPES:
+        return "FB"
     return "L-bulb" if stiffener_type in ["hp", "HP", "HP-bulb", "bulb"] else stiffener_type
+
+
+def flange_dimensions(stiffener_type, bf, tf):
+    """A flat bar has no flange: the flange inputs, including the setter defaults, are ignored."""
+    return (0, 0) if stiffener_type in FLAT_BAR_TYPES else (bf, tf)
 
 
 def normalize_flat_fabrication_method(method):
