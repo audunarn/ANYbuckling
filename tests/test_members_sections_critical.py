@@ -5,7 +5,7 @@ import pytest
 
 from anybuckling.members import MemberInputError, MemberSection
 from anybuckling.members import critical
-from member_reference import eigen_factor, torsion_constant_fd
+from member_reference import box_torsion_constant_fd, eigen_factor, torsion_constant_fd
 
 E, G = 210e9, 81e9
 MM = 1e-3
@@ -34,8 +34,9 @@ def test_rolled_section_against_published_values(s, A, Iy, Iz, It, Iw, Wy, Wply,
     assert s.A * 1e4 == pytest.approx(A, rel=1e-3)
     assert s.Iy * 1e8 == pytest.approx(Iy, rel=1e-3)
     assert s.Iz * 1e8 == pytest.approx(Iz, rel=1e-3)
-    # Published torsion constants differ by up to 1.5 % from the finite-difference solution, which is the real check below
-    assert s.It * 1e8 == pytest.approx(It, rel=1.5e-2)
+    # Published torsion constants come from an expression that is a few per cent high for large root radii. The
+    # finite-difference solution below is the real check
+    assert .97 * It < s.It * 1e8 < 1.01 * It
     assert s.Iw * 1e9 == pytest.approx(Iw, rel=2e-3)
     assert (s.Wel_y * 1e6, s.Wpl_y * 1e6) == pytest.approx((Wy, Wply), rel=1e-3)
     assert (s.Wel_z * 1e6, s.Wpl_z * 1e6) == pytest.approx((Wz, Wplz), rel=1e-3)
@@ -45,13 +46,37 @@ def test_rolled_section_against_published_values(s, A, Iy, Iz, It, Iw, Wy, Wply,
                                              (300, 300, 20, 40, 27), (200, 100, 4, 16, 12)])
 def test_rolled_torsion_constant_against_finite_differences(h, b, tw, tf, r):
     reference = torsion_constant_fd(h, b, tw, tf, r, .5) * 1e-12
-    assert rolled(h, b, tw, tf, r).It == pytest.approx(reference, rel=.015)
+    assert rolled(h, b, tw, tf, r).It == pytest.approx(reference, rel=.005)
 
 
 def test_welded_i_torsion_constant_is_not_above_finite_differences():
     s = MemberSection.welded_i(.3, .2, .010, .020)
     reference = torsion_constant_fd(300, 200, 10, 20, 0, .5) * 1e-12
-    assert .95 * reference < s.It <= 1.02 * reference
+    assert .95 * reference < s.It <= reference
+
+
+@pytest.mark.parametrize('b, h', [(8, 10), (12, 14)])
+def test_rolled_torsion_constant_over_its_whole_range(b, h):
+    '''Points between those of the table, and its corners, in units of the flange thickness.'''
+    for tw in (.25, .4375, .6875, .875, 1.125, 1.375, 1.5):
+        for r in (0, .125, .625, 1.125, 1.75, 2.25, 2.75, 3):
+            if (b - tw) / 2 - r < 1:
+                continue
+            reference = torsion_constant_fd(h, b, tw, 1, r, 1 / 32)         # tw/2 is a whole number of cells
+            It = rolled(h * 10, b * 10, tw * 10, 10, r * 10).It * 1e8
+            assert It == pytest.approx(reference, rel=.01), (tw, r)
+
+
+def test_closed_torsion_constant_is_on_the_safe_side():
+    for t in (.01, .02, .04):
+        reference = box_torsion_constant_fd(.3, .2, t, t, .002)
+        assert .85 * reference < MemberSection.welded_box(.3, .2, t, t).It < reference
+
+
+@pytest.mark.parametrize('dims', [(.3, .15, .002, .0107, .015), (.3, .15, .0071, .0107, .033), (.3, .08, .0071, .0107, .03)])
+def test_rolled_proportions_outside_the_verified_range_are_refused(dims):
+    with pytest.raises(MemberInputError):
+        MemberSection.rolled_i(*dims)
 
 
 def test_tube_and_box_against_hand_values():

@@ -8,7 +8,7 @@ import pytest
 
 from anybuckling.members import MemberInputError, MemberSection, NationalValues, check_ec3
 from anybuckling.members import ec3
-from member_reference import ALPHA, ec3_chi, eigen_factor
+from member_reference import ALPHA, ec3_chi, eigen_factor, torsion_constant_fd
 
 E, G = 210000.0, 210000 / 2.6
 FY = 355e6
@@ -51,6 +51,12 @@ def test_curve_selection_table_6_2(section, s460, expected):
     assert ec3.buckling_curves(section, s460, thick_box_welds=True) == expected
 
 
+def test_curves_change_exactly_at_the_limits_of_table_6_2():
+    assert ec3.buckling_curves(MemberSection.rolled_i(.5, .3, .03, .04, .01), False, True) == ('a', 'b')
+    assert ec3.buckling_curves(MemberSection.rolled_i(.5, .3, .03, .04000000002, .01), False, True) == ('b', 'c')
+    assert ec3.buckling_curves(MemberSection.rolled_i(.36, .3, .01, .02, .01), False, True) == ('b', 'c')
+
+
 def test_box_with_thin_welds():
     assert ec3.buckling_curves(BOX, False, thick_box_welds=False) == ('b', 'b')
 
@@ -60,7 +66,8 @@ def test_box_with_thin_welds():
 @pytest.mark.parametrize('section, loads, expected', [
     (HEB200, dict(N=-1e5), 1), (IPE300, dict(My=(1e4, 0)), 1),
     (IPE300, dict(N=-1e5), 4),                              # web c/t = 35.0 above 42 eps = 34.2
-    (IPE500, dict(N=-1e5), 4), (IPE500, dict(N=-1e5, My=(6e5, 0)), 1),
+    (IPE500, dict(N=-1e5), 4), (IPE500, dict(N=-1e5, My=(6e5, 6e5)), 1),
+    (IPE500, dict(N=-1e5, My=(6e5, 0)), 4),                 # pure compression at the end without moment
     (WELDED, dict(My=(1e4, 0)), 3),                         # flange c/t = 8.57 between 10 eps = 8.14 and 14 eps
     (TUBE, dict(N=-1e5), 1), (MemberSection.tube(.4, .01, 'hot finished'), dict(N=-1e5), 2),
     (MemberSection.tube(.5, .01, 'hot finished'), dict(N=-1e5), 3), (MemberSection.tube(.6, .0099, 'hot finished'), dict(N=-1e5), 4),
@@ -70,6 +77,38 @@ def test_section_class(section, loads, expected):
     r = run(section, L=2.0, **loads)
     assert r.steps['section class'] == expected
     assert (r.status == 'refused') == (expected == 4)
+
+
+def test_class_holds_along_the_whole_member():
+    '''The web is class 4 in compression alone, and that is the state wherever the moment is zero.'''
+    for loads in (dict(My=(6e4, 0)), dict(My=(0, -6e4)), dict(My=(6e4, -3e4)), dict(My=(6e4, 5e4), qz=-9e4, load_height=0.0)):
+        assert run(IPE300, N=-1e5, **loads).status == 'refused'
+    # by hand at 50 kNm: compressed part 0.829, limits 32.9 and 37.9 for class 1 and 2, web c/t = 35.0
+    assert run(IPE300, N=-1e5, My=(6e4, 5e4)).steps['section class'] == 2
+    assert run(IPE300, N=0, My=(6e4, 0)).steps['section class'] == 1
+
+
+@pytest.mark.parametrize('section', [IPE300, BOX, MemberSection.welded_i(.38, .2, .008, .05), MemberSection.welded_i(.9, .3, .016, .03)])
+def test_web_class_uses_the_exact_plastic_stress_block(section):
+    '''Neutral axis e from the middle: N = 2 e t fy and M = (Wpl - t e^2) fy. Class 1 must end where Table 5.2 says.'''
+    s, eps = section, math.sqrt(235 / 355)
+    webs = 1 if s.is_i else 2
+    c = s.h - 2 * s.tf - 2 * s.r
+    for over, under, below in ((396, 36, 1), (456, 41.5, 2)):
+        ratio = c / s.tw / eps
+        alpha = (over / ratio + 1) / 13 if over / ratio > 5.5 else under / ratio
+        if alpha >= 1:
+            continue
+        for shift, wanted in ((-1e-6, lambda k: k <= below), (1e-6, lambda k: k > below)):
+            e = (alpha + shift - .5) * c
+            N, M = 2 * e * webs * s.tw * FY, (s.Wpl_y - webs * s.tw * e ** 2) * FY
+            assert e > 0
+            assert wanted(ec3._section_class(s, FY, .3 * N, .3 * M, 0.0))
+
+
+def test_reviewed_case_of_class_3_taken_as_class_2():
+    r = run(MemberSection.welded_i(.38, .2, .008, .05), L=1.5, N=-559872, My=(1068235, 1068235), torsionally_restrained=True)
+    assert r.steps['section class'] == 3 and r.uf > 1.08
 
 
 def test_web_class_moves_from_compression_to_bending_without_a_gap():
@@ -168,6 +207,32 @@ def test_method_for_rolled_and_equivalent_welded_sections(section, curve, ends, 
     assert r.steps['chi LT'] == pytest.approx(expected, rel=2e-3)
 
 
+def test_wide_box_with_thick_flanges_buckles_laterally():
+    '''Wider than deep, but still stronger about y. Slenderness from the eigenvalue, general method, curve d.'''
+    box = MemberSection.welded_box(.30, .36, .006, .030)
+    assert box.b > box.h and box.Iy > box.Iz
+    r = run(box, L=25.0, My=(1041697.8, 1041697.8))
+    lam = math.sqrt(box.Wpl_y * 1e9 * 355 / m_cr(box, 25, lambda x: 1.0))
+    assert r.uf == pytest.approx(1041697.8e3 / (ec3_chi(lam, 'd') * box.Wpl_y * 1e9 * 355), rel=1e-3)
+    assert not r.passed
+
+
+@pytest.mark.parametrize('section', [MemberSection.welded_box(.1, .6, .012, .025), MemberSection.welded_i(.2, .5, .02, .03)])
+def test_bending_about_z_when_that_is_the_strong_axis_is_refused(section):
+    r = run(section, L=20.0, Mz=(1e5, 1e5))
+    assert r.status == 'refused' and any('strong axis' in reason for reason in r.refusals)
+    assert run(section, L=20.0, Mz=(1e5, 1e5), torsionally_restrained=True).status == 'calculated'
+
+
+@pytest.mark.parametrize('section', [MemberSection.rolled_i(.2, .12, .004, .008, .020), MemberSection.rolled_i(.19, .2, .0065, .010, .018)])
+def test_lateral_buckling_with_a_large_root_radius(section):
+    s = section
+    It = torsion_constant_fd(s.h, s.b, s.tw, s.tf, s.r, .00025)
+    r = run(s, L=6.0, My=(2e4, 2e4))
+    lam = math.sqrt(s.Wpl_y * 1e9 * 355 / eigen_factor(E, G, s.Iy * 1e12, s.Iz * 1e12, It * 1e12, s.Iw * 1e18, 6e3, moment=lambda x: 1.0))
+    assert r.steps['slenderness LT'] == pytest.approx(lam, rel=2e-3)
+
+
 def test_general_curves_table_6_4():
     assert [ec3.ltb_curve(s, 'general') for s in (IPE300, IPE500, WELDED, MemberSection.welded_i(.6, .25, .012, .02), BOX)] == list('abcdd')
 
@@ -225,7 +290,7 @@ def factors(section, plastic, susceptible, ly, lz, ny, nz, cy, cz, clt):
 
 
 @pytest.mark.parametrize('restrained', [False, True])
-@pytest.mark.parametrize('section, W', [(HEB200, 'pl'), (WELDED, 'el'), (BOX, 'pl'), (TUBE, 'pl')], ids=['HEB', 'welded', 'box', 'tube'])
+@pytest.mark.parametrize('section, W', [(HEB200, 'pl'), (WELDED, 'el'), (BOX, 'pl')], ids=['HEB', 'welded', 'box'])
 @pytest.mark.parametrize('L', [1.0, 3.0, 8.0])
 def test_interaction_for_every_table_row(section, W, L, restrained):
     s = section
@@ -233,9 +298,8 @@ def test_interaction_for_every_table_row(section, W, L, restrained):
     r = run(s, L=L, N=-N, My=My, Mz=Mz, torsionally_restrained=restrained)
     assert (r.steps['section class'] == 3) == (W == 'el')
     ly, lz = (math.sqrt(s.A * FY * L ** 2 / (math.pi ** 2 * E * 1e6 * i)) for i in (s.Iy, s.Iz))
-    curves = {id(HEB200): 'bc', id(WELDED): 'bc', id(BOX): 'cc', id(TUBE): 'aa'}[id(s)]
+    curves = {id(HEB200): 'bc', id(WELDED): 'bc', id(BOX): 'cc'}[id(s)]
     ny, nz = N / (ec3_chi(ly, curves[0]) * s.A * FY), N / (ec3_chi(lz, curves[1]) * s.A * FY)
-    assert bool(r.notes) == (s is TUBE)         # Annex B has no row for round tubes
     k = factors(s, W == 'pl', s.is_i and not restrained, ly, lz, ny, nz, .8, .4, .8)
     assert (r.steps['kyy'], r.steps['kyz'], r.steps['kzy'], r.steps['kzz']) == pytest.approx(k, rel=1e-6)
     my = My[0] / (r.steps['chi LT'] * getattr(s, f'W{W}_y') * FY)
@@ -245,6 +309,37 @@ def test_interaction_for_every_table_row(section, W, L, restrained):
         ncr = (G * 1e6 * s.It + math.pi ** 2 * E * 1e6 * s.Iw / L ** 2) * s.A / (s.Iy + s.Iz)
         nz = max(nz, N / (ec3_chi(math.sqrt(s.A * FY / ncr), 'c') * s.A * FY))
     assert r.checks['beam-column (6.62)'] == pytest.approx(nz + k[2] * my + k[3] * mz, rel=1e-6)
+
+
+@pytest.mark.parametrize('L', [1.0, 4.0, 10.0])
+@pytest.mark.parametrize('tube, W, curve', [(TUBE, 'pl', 'a'), (MemberSection.tube(.5, .01, 'cold formed'), 'el', 'c')])
+def test_tube_in_one_plane(tube, W, curve, L):
+    '''A row for round tubes is missing in Table B.1; the row for rectangular hollow sections is used.'''
+    lam = math.sqrt(tube.A * FY * L ** 2 / (math.pi ** 2 * E * 1e6 * tube.Iy))
+    n = 2e5 / (ec3_chi(lam, curve) * tube.A * FY)
+    k = .8 * (1 + (min(lam - .2, .8) if W == 'pl' else .6 * min(lam, 1)) * n)
+    expected = n + k * 3e4 / (getattr(tube, f'W{W}_y') * FY)
+    for loads in (dict(My=(3e4, 1.5e4)), dict(Mz=(-1.5e4, -3e4))):
+        r = run(tube, L=L, N=-2e5, **loads)
+        assert r.checks['beam-column (6.61)'] == pytest.approx(expected, rel=1e-6) and r.notes
+
+
+def test_tube_does_not_depend_on_the_direction_of_the_axes():
+    for angle in (0, 10, 37, 45, 80, 90, 143):
+        c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        a, b = (6e4, -4e4), (1e4, 2e4)          # moments about two perpendicular axes, then turned
+        r = run(TUBE, N=-4e5, My=tuple(c * x + s * y for x, y in zip(a, b)), Mz=tuple(-s * x + c * y for x, y in zip(a, b)))
+        assert r.checks['beam-column (6.61)'] == pytest.approx(run(TUBE, N=-4e5, My=a, Mz=b).checks['beam-column (6.61)'], rel=1e-4)
+
+
+def test_tube_is_not_below_any_single_direction():
+    N, My, Mz, qz = -4e5, (-64000, 89000), (-12000, -23000), -42000
+    r = run(TUBE, N=N, My=My, Mz=Mz, qz=qz)
+    for angle in range(0, 180, 3):
+        c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        one = run(TUBE, N=N, My=tuple(c * a + s * b for a, b in zip(My, Mz)), qz=c * qz)
+        assert r.uf >= one.uf * (1 - 1e-9)
+    assert r.uf > 1.017
 
 
 @pytest.mark.parametrize('ends, mid, expected', [
@@ -328,6 +423,7 @@ def test_tension_gives_no_credit():
     (MemberSection.welded_i(.9, .3, .01, .02), dict(My=(1e5, 0)), 'shear buckling'),
     (MemberSection.tube(.1, .0029, 'hot finished'), dict(N=-1e4), '3 mm'),
     (MemberSection.rolled_i(.9, .4, .09, .12, .03), dict(N=-1e5), 'Table 6.2'),
+    (IPE300, dict(L=6.0, qz=-2e4, load_height=.31), 'load_height'),
 ])
 def test_outside_the_scope_is_refused_without_a_number(section, change, word):
     r = run(section, **change)
@@ -339,7 +435,7 @@ def test_outside_the_scope_is_refused_without_a_number(section, change, word):
     dict(fy=355), dict(fy=0.0), dict(fy=float('nan')), dict(fy=None), dict(L=0.0), dict(L=-4.0), dict(L=float('inf')),
     dict(buckling_length_y=None), dict(buckling_length_z=0.0), dict(N=float('nan')), dict(N='1'), dict(N=True),
     dict(My=1e5), dict(My=(1e5,)), dict(My=(1e5, None)), dict(Mz=(float('inf'), 0)), dict(My='12'),
-    dict(qz=-1e3), dict(qz=-1e3, load_height=.3), dict(ltb_method='best'), dict(torsionally_restrained='no'),
+    dict(qz=-1e3), dict(L=4000.0), dict(L=1e82), dict(N=-1e200), dict(My=(1e200, 0)), dict(qz=1e200, load_height=0.0), dict(ltb_method='best'), dict(torsionally_restrained='no'),
     dict(national=None), dict(s460=True), dict(s460=1), dict(thick_box_welds=0),
 ])
 def test_invalid_input_raises(change):

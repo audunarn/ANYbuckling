@@ -36,19 +36,25 @@ about both axes and a uniform load along z; T-sections with axial force only.
 
 Refused with a reason and without a usage factor: class 4 sections; T-sections in bending; yield strength above
 460 MPa; plates below 3 mm; buckling lengths outside 0.5 to 1.0 times the length (sway, supports between the ends);
-shear above half the plastic resistance; webs that need a shear buckling check; rolled sections outside Table 6.2.
+shear above half the plastic resistance; webs that need a shear buckling check; rolled sections outside Table 6.2;
+bending about z when z is the strong axis; a load height outside the section.
 
 The input cannot describe concentrated loads, tapered members, holes or joints. They are not covered.
 
 ## Choices where the standard leaves room
 
-* The class follows the ratio of the axial force to the largest moment. Flanges count as uniformly compressed. So do
-  the webs of a box that is also bent about z.
+* The class must hold along the whole member. With axial compression, a web is worst where My is smallest. An I-section
+  whose web is class 4 in pure compression is therefore refused if My is zero anywhere along the member.
+* The web class follows from the exact plastic stress block for the ratio of axial force to moment. Flanges count as
+  uniformly compressed. So do the webs of a box that is also bent about z.
 * The largest My and Mz are combined in the section check, also when they occur at different places.
 * The critical moment is calculated by an energy method for the actual moment diagram and load height, not with
   tabulated factors.
 * For an I-section, the first term of (6.62) uses the more severe of buckling about z and torsional buckling.
-* Annex B has no row for round tubes. The factors for rectangular hollow sections are used, and the result says so.
+* Annex B has no row for round tubes. The factors for rectangular hollow sections are used, and the result says so. A tube
+  has no axes of its own, so moments about y and z are checked in the direction where they are worst.
+* The torsion constant of rolled sections uses own finite-difference results for the junction of web and flange. It is
+  up to a few per cent below published tables, whose usual expression is too high for large root radii.
 * Tension gives no credit in the lateral-torsional check.
 
 ## Verification
@@ -57,10 +63,10 @@ The input cannot describe concentrated loads, tapered members, holes or joints. 
   critical loads against a finite-element eigenvalue.
 * `tests/test_members_ec3.py`: every curve, class limit, interaction factor and refusal, with separate arithmetic.
 * `docs/review/checks/verify_members_ec3.py`: a second-order plastic column model with residual stresses and a bow of
-  L/1000. 324 cases, of which 36 are refused as class 4. For members that fail by buckling, the usage
+  L/1000. 324 cases, of which 60 are refused as class 4. For members that fail by buckling, the usage
   factor at the failure load of the model lies between 0.98 and 1.58, so the standard is mostly on the safe side.
-* Equations (6.36) to (6.40) give no reduction of the plastic moment for a small axial force. The exact plastic moment
-  is up to 6 % lower (rectangular box, N/Npl = 0.24). This is a property of the standard, and the code follows it.
+* Equations (6.36) to (6.40) give no reduction of the plastic moment for a small axial force. At a fixed axial force
+  they allow up to 8 % more than the exact plastic moment (rectangular box, N/Npl = 0.25). This is a property of the standard, and the code follows it.
 
 Not verified: the lateral-torsional buckling **resistance** against a non-linear shell model. Only its critical
 moments are verified independently.

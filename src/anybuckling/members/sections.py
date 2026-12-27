@@ -7,10 +7,32 @@ All dimensions are in m. A dimension above 5 m is refused, because it is most li
 import math
 from dataclasses import dataclass
 
+import numpy as np
+
 from ._input import MemberInputError, choice, number, positive
 
 MAX_DIMENSION = 5.0
 HOT_FINISHED, COLD_FORMED = 'hot finished', 'cold formed'
+
+# Extra torsion constant of one flange-web junction of a rolled section, divided by tf^4, by tw/tf (rows) and r/tf
+# (columns). Own finite-difference solutions of the torsion problem; the published expression for this term is up to
+# 40 % too high for large root radii.
+_TW = (0.25, 0.375, 0.5, 0.625, 0.75, 1, 1.25, 1.5)
+_R = (0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0)
+_JUNCTION = np.array((
+    (0.0224, 0.0625, 0.1525, 0.2981, 0.5286, 0.8706, 1.2906, 2.5903, 4.5752, 7.2961),
+    (0.0420, 0.0945, 0.2051, 0.3770, 0.6425, 1.0293, 1.4988, 2.9306, 5.0906, 8.0225),
+    (0.0718, 0.1373, 0.2695, 0.4694, 0.7718, 1.2060, 1.7279, 3.2991, 5.6436, 8.7969),
+    (0.1129, 0.1917, 0.3463, 0.5755, 0.9167, 1.4005, 1.9772, 3.6941, 6.2316, 9.6160),
+    (0.1657, 0.2583, 0.4361, 0.6956, 1.0769, 1.6121, 2.2458, 4.1139, 6.8521, 10.4764),
+    (0.3067, 0.4276, 0.6531, 0.9758, 1.4404, 2.0829, 2.8357, 5.0202, 8.1795, 12.3074),
+    (0.4894, 0.6393, 0.9135, 1.3014, 1.8525, 2.6064, 3.4835, 5.9992, 9.6014, 14.2595),
+    (0.6999, 0.8788, 1.2022, 1.6563, 2.2956, 3.1636, 4.1686, 7.0262, 11.0883, 16.2986))) ** 0.25
+
+
+def _junction(tw, r):
+    '''Interpolated on the fourth root, which is nearly linear in both ratios.'''
+    return float(np.interp(tw, _TW, [np.interp(r, _R, row) for row in _JUNCTION])) ** 4
 
 
 def _dimension(value, name):
@@ -45,9 +67,15 @@ class MemberSection:
 
     @classmethod
     def rolled_i(cls, h, b, tw, tf, r):
-        '''Rolled I- or H-section with parallel flanges: depth, width, web, flange, root radius.'''
+        '''
+        Rolled I- or H-section with parallel flanges: depth, width, web, flange, root radius. The torsion constant is
+        verified for tw/tf from 0.25 to 1.5, r/tf up to 3, and flanges that project at least tf beyond the root radius.
+        '''
         r = number(r, 'r [m]', 0.0, MAX_DIMENSION)
-        return cls._i_section('rolled I', h, b, tw, tf, r)
+        section = cls._i_section('rolled I', h, b, tw, tf, r)
+        if section.tw < 0.25 * section.tf or r > 3 * section.tf or (section.b - section.tw) / 2 - r < section.tf * (1 - 1e-12):
+            raise MemberInputError('The proportions are outside the verified range of the torsion constant')
+        return section
 
     @classmethod
     def welded_i(cls, h, b, tw, tf):
@@ -69,13 +97,11 @@ class MemberSection:
         hs = h - tf
         Iy = b * tf ** 3 / 6 + b * tf * hs ** 2 / 2 + tw * hw ** 3 / 12 + 4 * (own + area * zf ** 2)
         Iz = tf * b ** 3 / 6 + hw * tw ** 3 / 12 + 4 * (own + area * yf ** 2)
-        if r > 0:
-            # El Darwish and Johnston (1965): junction term from the inscribed circle, and end loss of the flanges
-            alpha = (-0.042 + 0.2204 * tw / tf + 0.1355 * r / tf - 0.0865 * r * tw / tf ** 2 - 0.0725 * (tw / tf) ** 2)
-            circle = ((tf + r) ** 2 + (r + 0.25 * tw) * tw) / (2 * r + tf)
-            It = 2 / 3 * b * tf ** 3 + hw * tw ** 3 / 3 + 2 * alpha * circle ** 4 - 0.420 * tf ** 4
-        else:
-            It = 2 / 3 * b * tf ** 3 + hw * tw ** 3 / 3 - 0.420 * tf ** 4
+        # Three rectangles with the loss at the flange ends. The junctions are left out for welded sections, which makes
+        # It slightly low
+        It = 2 / 3 * b * tf ** 3 + hw * tw ** 3 / 3 - 0.420 * tf ** 4
+        if kind == 'rolled I':
+            It += 2 * _junction(tw / tf, r / tf) * tf ** 4
         return cls(kind, h, b, tw, tf, r, A=2 * b * tf + hw * tw + 4 * area, Iy=Iy, Iz=Iz, It=It,
                    Iw=tf * b ** 3 * hs ** 2 / 24, Wel_y=2 * Iy / h, Wel_z=2 * Iz / b,
                    Wpl_y=b * tf * hs + tw * hw ** 2 / 4 + 4 * area * zf,

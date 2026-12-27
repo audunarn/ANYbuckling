@@ -75,6 +75,25 @@ def torsion_constant_fd(h, b, tw, tf, r, d):
     return 2 * _torsion_fd(h, b, tw, tf, r, d / 2) - _torsion_fd(h, b, tw, tf, r, d)
 
 
+def box_torsion_constant_fd(h, b, tw, tf, d):
+    '''Cell-centred grid on a quarter of the section. The hole is a region in which the stress function is constant.'''
+    ny, nz = round(b / 2 / d), round(h / 2 / d)
+    Y, Z = np.meshgrid((np.arange(ny) + .5) * d, (np.arange(nz) + .5) * d, indexing='ij')
+    k = np.where((Y < b / 2 - tw) & (Z < h / 2 - tf), 1e7, 1.0)
+    index, diagonal = np.arange(ny * nz).reshape(ny, nz), np.zeros((ny, nz))
+    diagonal[-1] += 2 * k[-1]
+    diagonal[:, -1] += 2 * k[:, -1]
+    diagonal, rows, columns, values = diagonal.ravel(), [], [], []
+    for a, c, ka, kc in ((index[:-1], index[1:], k[:-1], k[1:]), (index[:, :-1], index[:, 1:], k[:, :-1], k[:, 1:])):
+        a, c, w = a.ravel(), c.ravel(), (2 * ka * kc / (ka + kc)).ravel()
+        rows, columns, values = rows + [a, c], columns + [c, a], values + [-w, -w]
+        np.add.at(diagonal, a, w)
+        np.add.at(diagonal, c, w)
+    every = index.ravel()
+    matrix = sp.csc_matrix((np.concatenate(values + [diagonal]), (np.concatenate(rows + [every]), np.concatenate(columns + [every]))))
+    return 8 * d ** 2 * spl.spsolve(matrix, np.full(ny * nz, 2 * d * d)).sum()
+
+
 ALPHA = {'a0': .13, 'a': .21, 'b': .34, 'c': .49, 'd': .76}
 
 

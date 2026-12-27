@@ -11,9 +11,10 @@ check_ec3, and the usage factor is printed: 1.00 is full agreement, above 1.00 m
 side.
 
 Equations (6.36) to (6.40) give no reduction of the plastic moment for a small axial force, where the exact plastic
-moment is a few per cent lower. The first table shows this for the section alone. Members that fail by reaching the
+moment is a few per cent lower. The first table shows this for the section alone, in two ways: the usage factor at the
+exact plastic state (force and moment scaled together), and the moment allowed at a fixed force. Members that fail by reaching the
 exact plastic moment are therefore compared with it, and listed separately. The script stops with an error if any other
-usage factor is below 0.97, or if the rule for the section is more than 8 % above the exact plastic moment.
+usage factor is below 0.97, or if the first measure for the section is below 0.92.
 
 Only bending in one plane is modelled. Lateral-torsional buckling resistance is not covered here; its critical moments
 are compared with a finite-element eigenvalue in tests/test_members_sections_critical.py.
@@ -157,28 +158,37 @@ def case(args):
 
 
 def section_rule(name, axis):
-    """Lowest usage factor of the cross-section check at the exact plastic moment, over all axial forces."""
+    """Lowest usage factor at the exact plastic state, and largest excess of moment at a fixed force, over all forces."""
     section, dims = SECTIONS[name]
     y, z, area, _ = fibres(name, dims)
-    found = []
-    for n in np.linspace(0, .98, 50):
+    found, excess = [], []
+    W = section.Wpl_y if axis == 'y' else section.Wpl_z
+    for n in np.linspace(0, .98, 99):
         N = n * section.A * FY
         M = plastic_moment(z if axis == 'y' else y, area, N)
         r = check_ec3(section, fy=FY, length=4.0, buckling_length_y=4.0, buckling_length_z=4.0, buckling_length_t=4.0,
                       N=N, **{f'M{axis}': (M, M)})          # in tension, so that the section class does not matter
         found.append((r.checks['cross-section'], n))
-    return min(found)
+        low, high = 0.0, 1.2 * W * FY                       # moment at which the check gives 1.0
+        for _ in range(30):
+            m = (low + high) / 2
+            r = check_ec3(section, fy=FY, length=4.0, buckling_length_y=4.0, buckling_length_z=4.0, buckling_length_t=4.0,
+                          N=N, torsionally_restrained=True, **{f'M{axis}': (m, m)})
+            low, high = (m, high) if r.checks['cross-section'] <= 1 else (low, m)
+        if M > 0.05 * W * FY:
+            excess.append((low / M - 1, n))
+    return min(found) + max(excess)
 
 
 def main():
     cases = [(name, axis, slenderness, share, psi) for name in SECTIONS for axis in ('y' if name == 'tube' else 'yz')
              for slenderness in (.4, .8, 1.2, 1.8) for share in (.15, .5, .85) for psi in (1.0, 0.0, -1.0)]
     start, failed = time.perf_counter(), []
-    print('Usage factor of the cross-section check at the exact plastic moment, lowest over the axial force:')
+    print('Cross-section rule against the exact plastic state, worst over the axial force:')
     for name in SECTIONS:
         for axis in 'y' if name == 'tube' else 'yz':
-            low, n = section_rule(name, axis)
-            print(f'{name:9s} {axis}  {low:.3f} at N/Npl = {n:.2f}')
+            low, n, excess, at = section_rule(name, axis)
+            print(f'{name:9s} {axis}  usage factor {low:.3f} at N/Npl = {n:.2f};  moment at fixed N {excess:+.1%} at N/Npl = {at:.2f}')
             if low < 0.92:
                 failed.append(f'{name} {axis} section rule {low:.3f}')
     with ProcessPoolExecutor(3) as pool:

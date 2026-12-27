@@ -23,7 +23,8 @@ E = 210e9                       # 3.2.6
 G = E / (2 * (1 + 0.3))
 IMPERFECTION = {'a0': 0.13, 'a': 0.21, 'b': 0.34, 'c': 0.49, 'd': 0.76}     # Tables 6.1 and 6.3
 GENERAL, ROLLED = 'general', 'rolled'
-_CLOSE = 1e-9
+_CLOSE = 1e-12                  # rounding of a ratio only
+_LARGEST = 1e12                 # N, Nm or N/m: far above any member, and safe to square
 
 
 @dataclass(frozen=True)
@@ -168,7 +169,7 @@ def _internal_class(ratio, eps, alpha, psi):
 
 def _section_class(section, fy, compression, My, Mz):
     '''
-    Class for the axial compression with the largest moments (5.5.2). For the web the load is increased in proportion
+    Class for one set of axial compression and moments (5.5.2). For the web the load is increased in proportion
     until the section is fully plastic (class 1 and 2) or yields (class 3), so the class follows the ratio of N to My.
     Flanges are taken as uniformly compressed, and so are the webs of a box that is also bent about z.
     '''
@@ -189,10 +190,10 @@ def _section_class(section, fy, compression, My, Mz):
         if compression == 0 and s.is_i:
             return flange                                   # bending about z leaves the web without stress
         return max(flange, _internal_class(c / s.tw, eps, 1.0, 1.0))
-    n, m = compression / (s.A * fy), My / (s.Wpl_y * fy)
-    share = min(0.5, (s.A - 2 * s.b * s.tf) / s.A)
-    plastic = compression / max(m, n + (1 - 0.5 * share) * m)
-    alpha = min(1.0, 0.5 * (1 + plastic / (webs * c * s.tw * fy)))
+    # Plastic neutral axis at the distance e from the middle: N = 2 e t fy and My = (Wpl - t e^2) fy, with t for all webs
+    t, arm = webs * s.tw, My / compression if compression else math.inf
+    e = s.Wpl_y / t / (arm + math.sqrt(arm * arm + s.Wpl_y / t))
+    alpha = min(1.0, 0.5 + e / c)
     axial, bending = compression / s.A, My / s.Iy * c / 2
     return max(flange, _internal_class(c / s.tw, eps, alpha, (axial - bending) / (axial + bending)))
 
@@ -233,6 +234,35 @@ def _cross_section_factor(section, plastic, f, N, My, Mz):
     return high
 
 
+def _tube_moment(My, Mz, qz, length):
+    '''
+    Equivalent moment of a round tube: Cm times the largest moment, in the direction in which it is largest. A tube has
+    no axes of its own, so each direction is a case of bending in one plane.
+    '''
+    def one(c, s):
+        a, b = c * My[0] + s * Mz[0], c * My[1] + s * Mz[1]
+        middle = (a + b) / 2 + c * qz * length ** 2 / 8
+        return equivalent_moment_factor(a, b, middle) * _largest(a, b, c * qz, length)[1]
+    if My == (0, 0) and qz == 0:
+        return one(0.0, 1.0)
+    if Mz == (0, 0):
+        return one(1.0, 0.0)
+    step = math.radians(0.5)
+    # A moment in a direction between two steps is at most this much larger than at the nearest step
+    return max(one(math.cos(i * step), math.sin(i * step)) for i in range(360)) / math.cos(step / 2)
+
+
+def _largest(start, end, q, length):
+    '''Smallest and largest absolute moment of a linear diagram with a uniform load.'''
+    values = [start, end]
+    if q != 0:
+        x = 0.5 + (end - start) / (q * length ** 2)
+        if 0 < x < 1:
+            values.append(start * (1 - x) + end * x + q * length ** 2 * x * (1 - x) / 2)
+    low = 0.0 if min(values) <= 0 <= max(values) else min(map(abs, values))
+    return low, max(map(abs, values))
+
+
 def _shear_refusals(section, fy, f, Vy, Vz):
     '''6.2.6 and 6.2.8: only members where shear neither reduces the moment resistance nor buckles the plates.'''
     s, reasons, eps = section, [], math.sqrt(235e6 / fy)
@@ -259,7 +289,7 @@ def _shear_refusals(section, fy, f, Vy, Vz):
 def _pair(value, name):
     if not isinstance(value, (tuple, list)) or len(value) != 2:
         raise MemberInputError(f'{name} must be the pair (moment at the start, moment at the end)')
-    return tuple(number(v, f'{name} [Nm]') for v in value)
+    return tuple(number(v, f'{name} [Nm]', -_LARGEST, _LARGEST) for v in value)
 
 
 def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buckling_length_t, N=0.0, My=(0.0, 0.0),
@@ -286,10 +316,10 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         raise MemberInputError('section must be a MemberSection')
     if not isinstance(national, NationalValues):
         raise MemberInputError('national must be NationalValues')
-    s, fy, L = section, number(fy, 'fy [Pa]', 100e6, 2000e6), positive(length, 'length [m]')
+    s, fy, L = section, number(fy, 'fy [Pa]', 100e6, 2000e6), positive(length, 'length [m]', 1000.0)
     lengths = {'y': positive(buckling_length_y, 'buckling_length_y [m]'), 'z': positive(buckling_length_z, 'buckling_length_z [m]'),
                't': positive(buckling_length_t, 'buckling_length_t [m]')}
-    N, qz, (My1, My2), (Mz1, Mz2) = number(N, 'N [N]'), number(qz, 'qz [N/m]'), _pair(My, 'My'), _pair(Mz, 'Mz')
+    N, qz, (My1, My2), (Mz1, Mz2) = number(N, 'N [N]', -_LARGEST, _LARGEST), number(qz, 'qz [N/m]', -_LARGEST, _LARGEST), _pair(My, 'My'), _pair(Mz, 'Mz')
     held = flag(torsionally_restrained, 'torsionally_restrained')
     flag(s460, 's460')
     flag(thick_box_welds, 'thick_box_welds')
@@ -297,19 +327,14 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     if s460 and not 400e6 <= fy <= 460e6:
         raise MemberInputError('s460 is only for steel S460, with a yield strength of 400 to 460 MPa')
     if load_height is not None:
-        number(load_height, 'load_height [m]', -s.h, s.h)
-    bends_sideways = not held and (s.is_i or (s.kind == 'welded box' and s.h > s.b * (1 + _CLOSE)))
+        load_height = number(load_height, 'load_height [m]')
+    bends_sideways = not held and (s.is_i or (s.kind == 'welded box' and s.Iy > s.Iz * (1 + _CLOSE)))
     if qz != 0 and load_height is None and bends_sideways:
         raise MemberInputError('load_height is required with qz, because it changes the critical moment')
 
     # Largest moments and shear forces
     middle = (My1 + My2) / 2 + qz * L ** 2 / 8
-    moments = [abs(My1), abs(My2)]
-    if qz != 0:
-        x = 0.5 + (My2 - My1) / (qz * L ** 2)
-        if 0 < x < 1:
-            moments.append(abs(My1 * (1 - x) + My2 * x + qz * L ** 2 * x * (1 - x) / 2))
-    My_max, Mz_max = max(moments), max(abs(Mz1), abs(Mz2))
+    (My_min, My_max), Mz_max = _largest(My1, My2, qz, L), max(abs(Mz1), abs(Mz2))
     Vz, Vy = abs(My2 - My1) / L + abs(qz) * L / 2, abs(Mz2 - Mz1) / L
     compression = max(0.0, -N)
 
@@ -325,9 +350,15 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         refusals.append('A T-section is covered for axial force only')
     if s.kind == 'rolled I' and s.h / s.b > 1.2 * (1 + _CLOSE) and s.tf > 0.100 * (1 + _CLOSE):
         refusals.append('Table 6.2 gives no buckling curve for a rolled section with h/b > 1.2 and flanges above 100 mm')
-    section_class = _section_class(s, fy, compression, My_max, Mz_max)
+    if not held and s.kind in ('rolled I', 'welded I', 'welded box') and Mz_max > 0 and s.Iz > s.Iy * (1 + _CLOSE):
+        refusals.append('z is the strong axis of this section: lateral-torsional buckling is covered for My only')
+    if qz != 0 and bends_sideways and abs(load_height) > s.h:
+        refusals.append('load_height is outside the section: a load on a separate part above or below is not covered')
+    # The class must hold along the whole member. The web is worst where My is smallest, other parts where it is largest
+    section_class = max(_section_class(s, fy, compression, moment, Mz_max) for moment in (My_min, My_max))
     if section_class == 4:
-        refusals.append('The section is class 4 for these loads: local buckling reduces the resistance (5.5.2)')
+        refusals.append('The section is class 4 somewhere along the member, for a web usually where My is smallest: '
+                        'local buckling reduces the resistance (5.5.2)')
     if s.kind != 'T':
         refusals += _shear_refusals(s, fy, fy / national.gamma_M0, Vy, Vz)
     if ltb_method == ROLLED and not s.is_i:
@@ -381,12 +412,18 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
 
     # 6.3.3: bending and axial compression
     notes = ()
-    if compression and (My_max > 0 or Mz_max > 0):
+    if compression and (My_max > 0 or Mz_max > 0) and s.kind == 'tube':
+        notes = ('Annex B has no row for round tubes: the factors for rectangular hollow sections are used, for bending in '
+                 'the worst direction',)
+        worst = max(usage['y'], usage['z'])
+        kyy = _interaction_factors(s, plastic, False, (max(slenderness.values()),) * 2, (worst, worst), (1.0, 1.0, 1.0))[0]
+        moment = _tube_moment((My1, My2), (Mz1, Mz2), qz, L)
+        steps.update({'Cm M': moment, 'kyy/Cmy': kyy})
+        checks['beam-column (6.61)'] = worst + kyy * moment / (Wy * f1)
+    elif compression and (My_max > 0 or Mz_max > 0):
         cy, cz = equivalent_moment_factor(My1, My2, middle), equivalent_moment_factor(Mz1, Mz2, (Mz1 + Mz2) / 2)
         kyy, kyz, kzy, kzz = _interaction_factors(s, plastic, s.is_i and not held, (slenderness['y'], slenderness['z']),
                                                   (usage['y'], usage['z']), (cy, cz, cy))
-        if s.kind == 'tube':
-            notes = ('Annex B has no row for round tubes: the factors for rectangular hollow sections are used',)
         steps.update({'Cmy': cy, 'Cmz': cz, 'kyy': kyy, 'kyz': kyz, 'kzy': kzy, 'kzz': kzz})
         my, mz = My_max / (chi_lt * Wy * f1), Mz_max / (Wz * f1)
         checks['beam-column (6.61)'] = usage['y'] + kyy * my + kyz * mz
