@@ -178,3 +178,124 @@ def test_a6_flat_bar_cylinder_stiffeners(setter, attribute):
     getattr(cyl, setter)(hw=200, tw=12, stf_type='FB')
     stiffener = getattr(cyl._CylinderMain, attribute)
     assert (stiffener.b, stiffener.tf) == (0, 0)
+
+
+# ---------------------------------------------------------------- A10 force loads
+
+def _cyl(domain='Unstiffened shell', r=2000.0, t=20.0, l=3000.0, total=18000.0):
+    c = CylStru(domain)
+    c.set_material(355, 210000, 1.15, 0.3)
+    c.set_imperfection()
+    c.set_fabrication_method()
+    c.set_uls_or_als()
+    c.set_end_cap_pressure_included_in_stress()
+    c.set_length_between_girder(l)
+    c.set_panel_spacing(700)
+    c.set_shell_geometry(r, t, l, total)
+    c.set_shell_buckling_parmeters()
+    return c
+
+
+LOADS = dict(Nsd=-30000.0, Msd=4000.0, Tsd=500.0, Qsd=300.0, psd=-0.05)
+
+
+def test_a10_forces_follow_a_later_shell_change():
+    cyl = _cyl(t=20)
+    cyl.set_forces(**LOADS)
+    cyl.set_shell_geometry(2000, 10, 3000, 18000)
+    reference = _cyl(t=10)
+    reference.set_forces(**LOADS)
+    assert cyl.get_buckling_results() == reference.get_buckling_results()
+    # DNV-RP-C202 (2.2.2): sa = N/(2 pi r t)
+    assert cyl._CylinderMain.sasd == pytest.approx(LOADS['Nsd'] * 1000 / (2 * math.pi * 2.0 * 0.010))
+
+
+def test_a10_forces_follow_a_later_stiffener_change():
+    def build(hw):
+        c = _cyl('Longitudinal Stiffened shell')
+        c.set_longitudinal_stiffener(hw=hw, tw=12, bf=90, tf=20, stf_type='T', spacing=700)
+        c.set_forces(**LOADS)
+        return c
+
+    cyl = build(200)
+    cyl.set_longitudinal_stiffener(hw=350, tw=12, bf=90, tf=20, stf_type='T', spacing=700)
+    assert cyl.get_buckling_results() == build(350).get_buckling_results()
+    area = 0.350 * 0.012 + 0.090 * 0.020
+    assert cyl._CylinderMain.sasd == pytest.approx(
+        LOADS['Nsd'] * 1000 / (2 * math.pi * 2.0 * (0.020 + area / 0.700)))
+
+
+def test_a10_forces_before_geometry_and_stiffener():
+    cyl = CylStru('Longitudinal Stiffened shell')
+    cyl.set_forces(**LOADS)
+    cyl.set_material(355, 210000, 1.15, 0.3)
+    cyl.set_imperfection()
+    cyl.set_fabrication_method()
+    cyl.set_uls_or_als()
+    cyl.set_end_cap_pressure_included_in_stress()
+    cyl.set_length_between_girder(3000)
+    cyl.set_shell_geometry(2000, 20, 3000, 18000)
+    cyl.set_longitudinal_stiffener(hw=200, tw=12, bf=90, tf=20, stf_type='T', spacing=700)
+    cyl.set_shell_buckling_parmeters()
+    reference = _cyl('Longitudinal Stiffened shell')
+    reference.set_longitudinal_stiffener(hw=200, tw=12, bf=90, tf=20, stf_type='T', spacing=700)
+    reference.set_forces(**LOADS)
+    assert cyl.get_buckling_results() == reference.get_buckling_results()
+
+
+def test_a10_last_load_definition_wins():
+    cyl = _cyl()
+    cyl.set_forces(**LOADS)
+    cyl.set_stresses(sasd=-50)
+    cyl.set_shell_geometry(2000, 10, 3000, 18000)
+    reference = _cyl(t=10)
+    reference.set_stresses(sasd=-50)
+    assert cyl.get_buckling_results() == reference.get_buckling_results()
+    assert cyl._CylinderMain.sasd == pytest.approx(-50e6)
+
+
+def _cone(t=20.0):
+    c = CylStru('Unstiffened conical shell')
+    c.set_material(355, 210000, 1.15, 0.3)
+    c.set_imperfection()
+    c.set_fabrication_method()
+    c.set_uls_or_als()
+    c.set_end_cap_pressure_included_in_stress()
+    c.set_length_between_girder(4500)
+    c.set_conical_shell_geometry(1500, 3000, 4500, t)
+    c.set_shell_geometry(2000, t, 4500, 18000)
+    c.set_shell_buckling_parmeters()
+    return c
+
+
+@pytest.mark.parametrize('load', [
+    lambda c: c.set_forces(**LOADS),
+    lambda c: c.set_conical_forces(-30000.0, 4000.0, 1000.0, 500.0, 300.0, 100.0, -0.05),
+    lambda c: c.set_stresses(sasd=-60, smsd=20, tTsd=5, tQsd=5, psd=-0.05),
+    lambda c: c.set_conical_stresses(sasd=-60, smsd=20, tTsd=5, tQsd=5, psd=-0.05, shsd=-4),
+])
+def test_a10_cone_loads_follow_a_later_thickness_change(load):
+    cyl = _cone(20)
+    load(cyl)
+    cyl.set_conical_shell_geometry(1500, 3000, 4500, 10)
+    cyl.set_shell_geometry(2000, 10, 4500, 18000)
+    reference = _cone(10)
+    load(reference)
+    assert cyl.get_buckling_results() == reference.get_buckling_results()
+
+
+def test_a10_cone_forces_before_geometry():
+    cyl = CylStru('Unstiffened conical shell')
+    cyl.set_forces(**LOADS)
+    cyl.set_material(355, 210000, 1.15, 0.3)
+    cyl.set_imperfection()
+    cyl.set_fabrication_method()
+    cyl.set_uls_or_als()
+    cyl.set_end_cap_pressure_included_in_stress()
+    cyl.set_length_between_girder(4500)
+    cyl.set_conical_shell_geometry(1500, 3000, 4500, 20)
+    cyl.set_shell_geometry(2000, 20, 4500, 18000)
+    cyl.set_shell_buckling_parmeters()
+    reference = _cone(20)
+    reference.set_forces(**LOADS)
+    assert cyl.get_buckling_results() == reference.get_buckling_results()
