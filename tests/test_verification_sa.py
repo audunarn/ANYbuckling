@@ -626,3 +626,10 @@ def test_r9_flange_outstand_of_a_sniped_stiffener_uses_the_end_section_stress(sx
         assert families['flange-local']['critical_factor'] == pytest.approx(critical / stress, rel=1e-6)
     else:
         assert stress < 0 and 'flange-local' not in families  # the eccentricity stretches the flange
+
+
+def test_r10_solver_config_takes_keywords_only():
+    '''New options must not shift the meaning of positional values.'''
+    with pytest.raises(TypeError):
+        S.S3SolverConfig((1, 2, 3))
+    assert S.S3SolverConfig(longitudinal_modes=(1, 2)).longitudinal_modes == (1, 2)

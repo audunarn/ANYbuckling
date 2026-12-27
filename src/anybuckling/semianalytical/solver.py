@@ -232,9 +232,12 @@ class U3PanelInput:
         return 0.5 * (self.transverse_stress_1 + self.transverse_stress_2)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class S3SolverConfig:
-    """Numerical and covered-domain controls for the reduced S3 solver."""
+    """Numerical and covered-domain controls for the reduced S3 solver.
+
+    The fields are keyword-only, so that a new one never shifts the others.
+    """
 
     longitudinal_modes: tuple[int, ...] = (1, 2, 3)
     transverse_modes: tuple[int, ...] = (1, 2)
