@@ -1,0 +1,96 @@
+'''
+Regression tests for the input-handling findings of the 2026-12-27 verification
+(A3, A4, A6, A10, B8, B4, B6). Expected values come from physical equivalence
+(the same model entered in another way), hand formulas or DNV clauses.
+'''
+import math
+import warnings
+
+import pytest
+
+from anybuckling import CylStru, FlatStru
+
+SA = 'SemiAnalytical S3/U3'
+RP = 'DNV-RP-C201 - prescriptive'
+INF = float('inf')
+NAN = float('nan')
+
+
+def _flat(domain='Flat plate, stiffened', s=600.0, t=10.0, span=3000.0, x=135.0, p=0.0, fy=355.0, gm=1.15,
+          stiffener=True, stf_spacing='same', method=SA, support=None, puls_end=None, stf=(250, 10, 100, 15, 'T')):
+    o = FlatStru(domain)
+    o.set_material(mat_yield=fy, emodule=210000, material_factor=gm, poisson=0.3)
+    o.set_plate_geometry(spacing=s, thickness=t, span=span)
+    o.set_stresses(pressure=p, sigma_x1=x, sigma_x2=x)
+    if stiffener and domain != 'Flat plate, unstiffened':
+        hw, tw, bf, tf, kind = stf
+        keywords = {} if stf_spacing is None else {'spacing': s if stf_spacing == 'same' else stf_spacing}
+        o.set_stiffener(hw=hw, tw=tw, bf=bf, tf=tf, stf_type=kind, **keywords)
+    keywords = {} if support is None else {'stiffener_support': support}
+    o.set_buckling_parameters(calculation_method=method, buckling_acceptance='ultimate', **keywords)
+    if puls_end is not None:
+        o.set_puls_parameters(stiffener_end=puls_end)
+    return o
+
+
+def _results(panel):
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return panel.get_buckling_results()
+
+
+def _uf(panel):
+    r = _results(panel)
+    return r['buckling UF'], r['ultimate UF']
+
+
+# ---------------------------------------------------------------- A3 sniped support
+
+def test_a3_stiffener_support_reaches_the_semi_analytical_method():
+    via_buckling = _uf(_flat(support='Sniped'))
+    via_puls = _uf(_flat(puls_end='Sniped'))
+    assert via_buckling == via_puls
+    assert via_buckling != _uf(_flat())
+
+
+def test_a3_support_is_kept_by_later_calls():
+    expected = _uf(_flat(support='Sniped'))
+    panel = _flat(support='Sniped')
+    panel.set_buckling_parameters()
+    panel.set_puls_parameters()
+    assert _uf(panel) == expected
+
+    panel = _flat(puls_end='Sniped')
+    panel.set_buckling_parameters(calculation_method=SA)
+    panel.set_puls_parameters(puls_boundary='Int')
+    assert _uf(panel) == expected
+
+
+def test_a3_last_explicit_value_wins_and_prescriptive_keeps_sniped():
+    panel = _flat(support='Sniped')
+    panel.set_buckling_parameters(stiffener_support='Continuous')
+    assert _uf(panel) == _uf(_flat())
+
+    sniped = _results(_flat(method=RP, support='Sniped'))['Stiffener']
+    panel = _flat(method=RP, support='Sniped')
+    panel.set_buckling_parameters()
+    assert _results(panel)['Stiffener'] == sniped
+
+
+def test_a3_set_puls_parameters_leaves_the_prescriptive_field():
+    panel = _flat(method=RP, puls_end='Sniped')
+    assert _results(panel)['Stiffener'] == _results(_flat(method=RP))['Stiffener']
+
+
+def test_a3_girder_support_is_kept():
+    def build():
+        o = _flat('Flat plate, stiffened with girder', method=RP)
+        o.set_girder(span=10000)
+        return o
+
+    panel = build()
+    panel.set_buckling_parameters(girder_support='Sniped')
+    sniped = _results(panel)['Girder']
+    assert sniped != _results(build())['Girder']
+    panel.set_buckling_parameters()
+    assert _results(panel)['Girder'] == sniped

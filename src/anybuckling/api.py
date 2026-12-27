@@ -407,9 +407,12 @@ class FlatStru():
         self._FlatStructure.Girder.sigma_y2 = self._FlatStructure.Plate.sigma_y2
 
     def set_puls_parameters(self, sp_or_up: str = None, puls_boundary: str = "Int",
-                            stiffener_end: str = "Continuous", up_boundary: str = "SSSS"):
+                            stiffener_end: str = None, up_boundary: str = "SSSS"):
         """
         Set the PULS-style panel metadata used by the SemiAnalytical buckling method.
+
+        stiffener_end: 'Continuous' or 'Sniped'. It applies to the SemiAnalytical method only; if omitted, the
+        value from an earlier call is kept (first use: 'Continuous').
         """
         if sp_or_up is None:
             sp_or_up = self._default_puls_panel_type()
@@ -418,8 +421,9 @@ class FlatStru():
         api_helpers.assert_choice(puls_boundary, api_helpers.PULS_BOUNDARY_TYPES, 'puls_boundary')
 
         puls_boundary = api_helpers.normalize_puls_boundary(puls_boundary)
-        stiffener_end = api_helpers.normalize_puls_stiffener_end(stiffener_end)
-        api_helpers.assert_choice(stiffener_end, api_helpers.SUPPORT_TYPES, 'stiffener_end')
+        if stiffener_end is not None:
+            stiffener_end = api_helpers.normalize_puls_stiffener_end(stiffener_end)
+            api_helpers.assert_choice(stiffener_end, api_helpers.SUPPORT_TYPES, 'stiffener_end')
 
         up_boundary = str(up_boundary).strip().upper()
         assert len(up_boundary) == 4 and set(up_boundary).issubset({"S", "C"}), \
@@ -427,9 +431,11 @@ class FlatStru():
 
         self._set_puls_field("_puls_sp_or_up", sp_or_up)
         self._set_puls_field("_puls_boundary", puls_boundary)
-        self._set_puls_field("_puls_stf_end", stiffener_end)
+        if stiffener_end is not None:
+            self._set_puls_field("_puls_stf_end", stiffener_end)
         self._set_puls_field("_puls_up_boundary", up_boundary)
         self._set_puls_field("_puls_method", self._buckling_acceptance)
+        self._ensure_puls_defaults()
 
     def set_buckling_parameters(self, calculation_method: str= None, buckling_acceptance: str = None,
                                 stiffened_plate_effective_aginst_sigy = True,
@@ -437,8 +443,8 @@ class FlatStru():
                                 buckling_length_factor_girder: float = None,
                                 stf_dist_between_lateral_supp: float = None,
                                 girder_dist_between_lateral_supp: float = None,
-                                panel_length_Lp: float = None, stiffener_support: str = 'Continuous',
-                                girder_support: str = 'Continuous',
+                                panel_length_Lp: float = None, stiffener_support: str = None,
+                                girder_support: str = None,
                                 pressure_side: str = 'both sides',
                                 load_factor_stresses: float = 1.0,
                                 load_factor_pressure: float = 1.0,
@@ -466,9 +472,10 @@ class FlatStru():
         :type girder_dist_between_lateral_supp: float
         :param panel_length_Lp: Panel length (max.no stiff spans*l): Lp
         :type panel_length_Lp: float
-        :param stiffener_support: continuous or sniped at ends
+        :param stiffener_support: 'Continuous' or 'Sniped' at ends, for both calculation methods. If omitted, the
+                                  value from an earlier call is kept (first use: 'Continuous').
         :type stiffener_support: str
-        :param girder_support: continuous or sniped at ends
+        :param girder_support: continuous or sniped at ends, kept from an earlier call if omitted
         :type girder_support: str
         :param pressure_side: side receiving overpressure, 'plate side', 'stiffener side' or 'both sides'
         :type pressure_side: str
@@ -487,8 +494,10 @@ class FlatStru():
         buckling_acceptance = self._buckling_acceptance if buckling_acceptance is None else buckling_acceptance
         api_helpers.assert_choice(calculation_method, api_helpers.BUCKLING_CALCULATION_METHODS, 'calculation_method')
         api_helpers.assert_choice(buckling_acceptance, api_helpers.BUCKLING_ACCEPTANCE_TYPES, 'buckling_acceptance')
-        api_helpers.assert_choice(stiffener_support, api_helpers.SUPPORT_TYPES, 'stiffener_support')
-        api_helpers.assert_choice(girder_support, api_helpers.SUPPORT_TYPES, 'girder_support')
+        if stiffener_support is not None:
+            api_helpers.assert_choice(stiffener_support, api_helpers.SUPPORT_TYPES, 'stiffener_support')
+        if girder_support is not None:
+            api_helpers.assert_choice(girder_support, api_helpers.SUPPORT_TYPES, 'girder_support')
         api_helpers.assert_choice(pressure_side, api_helpers.FLAT_PRESSURE_SIDES, 'pressure_side')
         api_helpers.assert_choice(
             fabrication_method_stiffener,
@@ -520,8 +529,11 @@ class FlatStru():
         self._FlatStructure._girder_dist_between_lateral_supp = girder_dist_between_lateral_supp
         self._FlatStructure._stf_dist_between_lateral_supp= stf_dist_between_lateral_supp
         self._FlatStructure._panel_length_Lp = panel_length_Lp
-        self._FlatStructure._stf_end_support = stiffener_support
-        self._FlatStructure._girder_end_support = girder_support
+        if stiffener_support is not None:
+            self._FlatStructure._stf_end_support = stiffener_support
+            self._set_puls_field("_puls_stf_end", stiffener_support)
+        if girder_support is not None:
+            self._FlatStructure._girder_end_support = girder_support
         self._set_puls_field("_puls_method", buckling_acceptance)
         self._ensure_puls_defaults()
 
