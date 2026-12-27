@@ -289,7 +289,7 @@ class S3SolverConfig:
     max_load_factor: float = 100.0
     # Load-factor step; the continuation also limits every step relative to the
     # local elastic factor and the current load, see ``_next_load_step``.
-    initial_load_step: float = 0.05
+    initial_load_step: float = 0.5
     load_step_growth: float = 2.0
     max_load_step: float | None = None
     newton_max_iterations: int = 40
@@ -6762,8 +6762,9 @@ def _sniped_stiffener_yield_ratios(
     with np.errstate(divide="ignore", invalid="ignore"):
         vertex = np.where(curvature < 0.0, 0.5 * (x0 + x1) - 0.5 * slope_low / curvature, x1)
     vertex = np.clip(np.nan_to_num(vertex, nan=0.5), x0, x2)
+    # One column per check: each has its own vertices.
+    fine_moment, fine_usage = ratios(vertex.T)
     for check in range(len(usage)):
-        fine_moment, fine_usage = ratios(vertex[check][:, None])
         name, key = (
             ("plate_induced", "plate_moment")
             if check >= len(usage) - 2
@@ -6771,7 +6772,7 @@ def _sniped_stiffener_yield_ratios(
         )
         for values, places, at in (
             (usage[check], stations, moment),
-            (fine_usage[check], None, fine_moment),
+            (fine_usage[check, :, check, None], None, fine_moment[:, check, None]),
         ):
             row, column = np.unravel_index(int(np.argmax(values)), values.shape)
             if values[row, column] > result[name]:
