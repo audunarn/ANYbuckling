@@ -856,10 +856,11 @@ class CylinderAndCurvedPlate():
         Stability requirement (3.1.1)-(3.1.3), (3.2.1), (3.2.2) at one point of the shell.
 
         ratio_sum is the bracket of (3.2.2). The utilisation is gammaM*sqrt((sjsd/fy)^2 + ratio_sum^2), so it has a
-        finite limit when sjsd is zero: axial compression cancelled by bending still uses buckling capacity, and an
-        unloaded point has zero utilisation.
+        finite limit when sjsd goes to zero: axial compression cancelled by bending still uses buckling capacity, and an
+        unloaded point has zero utilisation. The limit is also used when sjsd/fy is negligible (1e-100) compared with
+        ratio_sum, where lambda_s^4 can exceed the floating-point range.
         '''
-        if sjsd == 0 or math.isinf(ratio_sum):
+        if sjsd <= 1e-100*fy*ratio_sum:
             lambda_s = 0.0 if ratio_sum == 0 else math.inf
             fks = fy if ratio_sum == 0 else 0.0
             gammaM = self._material_factor(lambda_s)

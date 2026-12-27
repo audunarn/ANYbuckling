@@ -720,6 +720,32 @@ def test_r1_undefined_utilisation_is_refused(monkeypatch, optimizing):
 
 
 # ---------------------------------------------------------------------------------------------------------
+# Review round 1: axial compression cancelled by bending with an almost zero hoop stress; cone without loads
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('domain', FULL + PANEL)
+def test_r1_vanishing_equivalent_stress_has_the_finite_limit(domain):
+    results = []
+    for h in (0, 1e-320, 1e-300, 1e-170, 1e-160, 1e-150, 1e-120, 1e-80, 1e-60, 1e-40):
+        for sign in (1, -1):
+            c = build(domain)
+            c.set_stresses(sasd=-100, smsd=100, shsd=sign * h)
+            results.append([v for v in c.get_buckling_results().values() if isinstance(v, float)])
+    for res in results[1:]:
+        assert res == pytest.approx(results[0], rel=1e-9)
+    if domain == PANEL[0]:
+        fea = panel_fe(2000, 20, 3000, 500)[0]
+        assert results[0][0] == pytest.approx(1.45 * 100 / fea, rel=1e-9)       # (3.1.1), (3.2.2) for sigma_j -> 0
+        assert results[0][0] == pytest.approx(0.110630, abs=1e-6)               # independent reference value
+
+
+def test_r1_cone_without_loads_has_zero_utilisation():
+    c = build(CONE)
+    c.set_forces()
+    assert c.get_buckling_results()['Unstiffened conical shell'] == 0
+    assert accepted(c)
+
+
+# ---------------------------------------------------------------------------------------------------------
 # V20: unit of the pressure in the force conversion
 # ---------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize('unit', ['m', None])
