@@ -7,6 +7,7 @@ Contains the panel data model (Structure), scantling checks
 (CalcScantlings) and the stiffened flat-plate buckling calculation
 (AllStructure).
 '''
+import itertools
 import math
 import numpy as np
 from scipy.optimize import minimize
@@ -1682,37 +1683,38 @@ class AllStructure():
         if not optimizing:
             local_buckling = self.local_buckling()
 
-        if self._Stiffener is not None:
-            stf_pla = self.stiffened_panel(unstf_pl_data=unstf_pl, optimizing=optimizing)
-            if all([optimizing, type(stf_pla) == list]):
-                return_dummy['Stiffener'][stf_pla[0]] = stf_pla[1]
-                return return_dummy
+        # One evaluation of the member checks for each combination of sigma_x and sigma_y sides (only one when
+        # no end stresses change sign). All quantities derived from a stress stay within its evaluation; the
+        # largest usage factor of each result is reported.
+        stiffener_ufs, girder_ufs = [], []
+        for side_x, side_y in itertools.product(unstf_pl['member sigma_x'], unstf_pl['member sigma_y']):
+            data = dict(unstf_pl, **side_x, **side_y)
+            if self._Stiffener is not None:
+                stf_pla = self.stiffened_panel(unstf_pl_data=data, optimizing=optimizing)
+                if all([optimizing, type(stf_pla) == list]):
+                    return_dummy['Stiffener'][stf_pla[0]] = stf_pla[1]
+                    return return_dummy
+                continuous = self._stf_end_support == 'Continuous'
+                stiffener_ufs.append((
+                    stf_pla['UF Plate side' if continuous else 'UF simply supported plate side'],
+                    stf_pla['UF Stiffener side' if continuous else 'UF simply supported stf side'],
+                    stf_pla['UF Plate resistance'], stf_pla['UF Shear force']))
 
-            stf_buckling_pl_side = stf_pla['UF Plate side'] if self._stf_end_support == 'Continuous' else \
-                stf_pla['UF simply supported plate side']
-            stf_buckling_stf_side = stf_pla['UF Stiffener side'] if self._stf_end_support == 'Continuous' else \
-                stf_pla['UF simply supported stf side']
-            stf_plate_resistance = stf_pla['UF Plate resistance']
-            stf_shear_capacity = stf_pla['UF Shear force']
-        else:
-            stf_buckling_pl_side, stf_buckling_pl_side, stf_buckling_stf_side, stf_plate_resistance, \
-            stf_shear_capacity = 0,0,0,0,0
+            if self._Girder is not None:
+                girder = self.girder(unstf_pl_data=data, stf_pl_data=stf_pla, optmizing=optimizing)
+                if all([optimizing, type(girder) == list]):
+                    return_dummy['Girder'][girder[0]] = girder[1]
+                    return return_dummy
+                continuous = self._girder_end_support == 'Continuous'
+                girder_ufs.append((girder['UF Cont. plate side' if continuous else 'UF Simplified plate side'],
+                                   girder['UF Cont. girder side' if continuous else 'UF Simplified girder side'],
+                                   girder['UF shear force']))
 
-        if self._Girder is not None:
-            girder = self.girder(unstf_pl_data=unstf_pl, stf_pl_data=stf_pla, optmizing=optimizing)
-            if all([optimizing, type(girder) == list]):
-                return_dummy['Girder'][girder[0]] = girder[1]
-                return return_dummy
+        stf_buckling_pl_side, stf_buckling_stf_side, stf_plate_resistance, stf_shear_capacity = \
+            [max(ufs) for ufs in zip(*stiffener_ufs)] if stiffener_ufs else (0, 0, 0, 0)
+        girder_buckling_pl_side, girder_buckling_girder_side, girder_shear_capacity = \
+            [max(ufs) for ufs in zip(*girder_ufs)] if girder_ufs else (0, 0, 0)
 
-            girder_buckling_pl_side = girder['UF Cont. plate side'] if self._girder_end_support == 'Continuous' else \
-                girder['UF Simplified plate side']
-            girder_buckling_girder_side = girder['UF Cont. girder side'] if self._girder_end_support == 'Continuous' \
-                else \
-                girder['UF Simplified girder side']
-            girder_shear_capacity = girder['UF shear force']
-        else:
-            girder_buckling_pl_side, girder_buckling_girder_side, girder_shear_capacity = 0,0,0
-        
         return {'Plate': {'Plate buckling': up_buckling},
                 'Stiffener': {'Overpressure plate side': stf_buckling_pl_side,
                                                     'Overpressure stiffener side': stf_buckling_stf_side, 
@@ -1788,6 +1790,19 @@ class AllStructure():
             sysd = 0.75*Use_Smax_y if abs(0.75*Use_Smax_y) > abs(sig_trans_l1) else sig_trans_l1
         trans_stress_used = sysd
         unstf_pl_data['sysd'] = sysd
+
+        # End stresses of opposite sign: sxsd, sy1sd and sysd above are the compression side, which gives the
+        # buckling. The stiffener and girder also carry the tensile end (N_Sd, N_y,Sd < 0), so the member checks
+        # are evaluated for that side too: the extreme for sigma_x, and for sigma_y the sec. 6.8 stress taken
+        # from the tensile end. Both are the limits of the same-sign branches when the other end goes to zero.
+        unstf_pl_data['member sigma_x'] = [{'sxsd': sxsd}]
+        if sig_x1 * sig_x2 < 0:
+            unstf_pl_data['member sigma_x'].append({'sxsd': min(sig_x1, sig_x2)})
+        unstf_pl_data['member sigma_y'] = [{'sy1sd': sy1sd, 'sysd': sysd}]
+        if sig_y1 * sig_y2 < 0:
+            tension = min(sig_y1, sig_y2)
+            at_l1 = tension if l == 0 else tension + (max(sig_y1, sig_y2) - tension)*l1/l
+            unstf_pl_data['member sigma_y'].append({'sy1sd': tension, 'sysd': min(0.75*tension, at_l1)})
         #Pnt. 5  Lateral loaded plates
 
         sjsd =math.sqrt(math.pow(Max_vonMises_x,2) + math.pow(sysd,2)-Max_vonMises_x*sysd+3*math.pow(tsd,2))
@@ -2041,7 +2056,8 @@ class AllStructure():
         Weff = 0.0001 if zt == 0 else Iy/zt
         Co= 0 if kc*E*t*s == 0 else Weff*fy*mc/(kc*E*math.pow(t,2)*s)
         # p0 = 0 when sigma_y is not compressive anywhere along the panel (eq. 7.9 with sigma_y1,Sd <= 0, eq. 7.10)
-        Po = 0 if max(sig_y1, sig_y2) <= 0 else (0.6+0.4*shear_ratio_trans)*Co*sy1sd \
+        # sy1sd <= 0 also for the tensile side of a sigma_y of mixed sign
+        Po = 0 if sy1sd <= 0 else (0.6+0.4*shear_ratio_trans)*Co*sy1sd \
             if shear_ratio_trans >-1.5 else 0
         stf_pl_data['C0'] = Co
         stf_pl_data['p0'] = Po

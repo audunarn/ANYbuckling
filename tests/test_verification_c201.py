@@ -291,3 +291,62 @@ def test_short_girder_is_continuous_at_zero_axial_force(support):
     results = [_panel(sy=sy, **case).get_buckling_results()['Girder'] for sy in (-1e-4, 0.0)]
     for side in ('Overpressure plate side', 'Overpressure girder side'):
         assert results[0][side] == pytest.approx(results[1][side], rel=1e-5, abs=1e-6)
+
+
+# Review round 2, item 1 - end stresses of opposite sign: the member checks must see the tensile end too.
+# sec. 6.8 applied to the tensile end: the stress at l1 = min(l/4, s/2) from it, not below 0.75 of it.
+TENSION_END = dict(domain=GIRDER, s=700, t=13, l=1600, lg=900, p=0.08, stf=(250, 16, 125, 20, 'T'),
+                   gir=(600, 30, 190, 30, 'T'), pressure_side='plate side', girder_dist_between_lateral_supp=250)
+GIRDER_SIDES = ('Overpressure plate side', 'Overpressure girder side')
+
+
+def _girder_ufs(sy1, sy2, **case):
+    result = _panel(sy=sy1, sy2=sy2, **case).get_buckling_results()['Girder']
+    return [result[side] for side in GIRDER_SIDES]
+
+
+@pytest.mark.parametrize('support', ['Continuous', 'Sniped'])
+@pytest.mark.parametrize('small', [-1e-5, 1e-5])
+def test_girder_keeps_the_tensile_end_when_the_other_end_changes_sign(support, small):
+    case = dict(TENSION_END, girder_support=support)
+    reference = _girder_ufs(-290, 0.0, **case)
+    assert _girder_ufs(-290, small, **case) == pytest.approx(reference, rel=1e-5)
+    assert _girder_ufs(small, -290, **case) == pytest.approx(reference, rel=1e-5)
+
+
+def test_sniped_girder_with_reversing_transverse_stress_matches_hand_formula():
+    s, t, l, lg, p = 700, 13, 1600, 900, 0.08
+    l1 = min(l / 4, s / 2)
+    sigma = min(0.75 * -290.0, -290.0 + (1e-5 + 290.0) * l1 / l)
+    n = sigma * (600 * 30 + 190 * 30 + l * t)                                           # eq. (8.1)
+    _, _, w_plate, w_flange = _reduced_section(0.4 * lg, t, 600, 30, 190, 30)           # W only, 8.4.2
+    area, zp, _, _ = _reduced_section(l, t, 600, 30, 190, 30)                  # le = l in tension, (8.21)
+    expected = _sniped_tension_usage(n, p * l, lg, (area, zp, w_plate, w_flange))
+    assert expected > 1.2
+    uf = _girder_ufs(-290, 1e-5, girder_support='Sniped', **TENSION_END)[0]
+    assert uf == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize('support', ['Continuous', 'Sniped'])
+@pytest.mark.parametrize('small', [-1e-5, 1e-5])
+@pytest.mark.parametrize('side', ['plate side', 'stiffener side'])
+def test_stiffener_keeps_the_tensile_edge_when_the_other_edge_changes_sign(support, small, side):
+    def ufs(sx1, sx2):
+        panel = _panel(p=0.02, pressure_side=side, stiffener_support=support, **T400)
+        panel.set_stresses(pressure=0.02, sigma_x1=sx1, sigma_x2=sx2, sigma_y1=0, sigma_y2=0, tau_xy=0)
+        result = panel.get_buckling_results()['Stiffener']
+        return [result[key] for key in SIDES]
+
+    reference = ufs(-300, 0.0)
+    assert max(reference) > 1                       # |N| alone exceeds N_Rd of the effective section
+    assert ufs(-300, small) == pytest.approx(reference, rel=1e-5)
+    assert ufs(small, -300) == pytest.approx(reference, rel=1e-5)
+
+
+def test_mixed_sign_usage_is_not_below_the_tensile_end_alone():
+    mixed = _panel(sy=120, sy2=-290, **TENSION_END).get_buckling_results()
+    # sec. 6.8 at the tensile end: -290 + 410 * 350/1600 = -200.3, so 0.75 * 290 = 217.5 governs
+    one = _panel(sy=0.75 * -290, **TENSION_END).get_buckling_results()
+    for member, keys in (('Stiffener', SIDES), ('Girder', GIRDER_SIDES)):
+        for key in keys:
+            assert mixed[member][key] >= one[member][key] * (1 - 1e-9)
