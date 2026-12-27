@@ -219,6 +219,40 @@ def test_v01_cone_pressure_acts_at_every_station(N, p):
 
 
 # ---------------------------------------------------------------------------------------------------------
+# V16: a ring without capacity left for the pressure
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('domain, geo, ring, loads', [
+    (FULL[2], dict(r=4020.92, t=21.0766, l=4263.70, L=55428.2, s=428.2), (182.107, 21.2156),
+     dict(sasd=-127.744, smsd=40.1224, tTsd=37.9823, tQsd=37.1823, psd=-0.0175664)),
+    (FULL[2], dict(r=4858.41, t=23.7338, l=2423.94, L=31511.3, s=744.5, k=2.0, fy=420, endcap=False),
+     (113.195, 21.7370), dict(sasd=-28.6157, smsd=89.2490, tTsd=37.9648, psd=-0.319781)),
+    (PANEL[2], dict(r=3279.89, t=40.7378, l=4429.59, L=31007.1, s=448.0, k=0.7, fy=420, endcap=False),
+     (183.747, 14.5739), dict(sasd=-194.027, smsd=86.1095, tTsd=33.1072, tQsd=40.4219, psd=0.578332)),
+])
+def test_v16_exhausted_ring_fails_without_exception(domain, geo, ring, loads):
+    Z = curvature(geo['r'], geo['t'], geo['l'])
+    required = (2 / Z ** 2 + 0.06) * geo['l'] * geo['t']                        # (3.5.1)
+    assert required > 1.3 * ring[0] * ring[1]
+    c = build(domain, R=Sec(*ring, 0, 0, 'FB'), **geo)
+    c.set_stresses(**loads)
+    assert c.get_buckling_results()['Ring stiffened shell'] == math.inf
+    assert not accepted(c)
+
+
+def test_v16_ring_inertia_used_up_by_axial_load_and_shear_has_no_pressure_capacity():
+    small = Sec(60, 10, 0, 0, 'FB')
+    c = build(FULL[2], R=small)
+    c.set_stresses(sasd=-150, tTsd=60, psd=-0.01)
+    z, _ = with_plate(small, 20, ring_leo(2000, 20, 3000))
+    _, I = with_plate(small, 20, 1.56 * 200 / 1.12)
+    r0 = 2010 - z
+    Ix = 150 * 20 * r0 ** 4 / (500 * E * 3000)                                  # (3.5.5)
+    Ixh = (60 / E) ** 1.6 * (r0 / 18000) ** 0.2 * 18000 * r0 * 20 * 3000        # (3.5.7)
+    assert Ix + Ixh > I
+    assert c.get_buckling_results()['Ring stiffened shell'] == math.inf
+
+
+# ---------------------------------------------------------------------------------------------------------
 # V20: unit of the pressure in the force conversion
 # ---------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize('unit', ['m', None])

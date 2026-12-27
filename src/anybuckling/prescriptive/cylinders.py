@@ -1400,14 +1400,23 @@ class CylinderAndCurvedPlate():
         lambda_2 = fr/fE
         lambda_ = np.sqrt(lambda_2)
 
-        fk = [0 if lambda_2[idx] == 0 else fr[idx]*(1+my[idx]+lambda_2[idx]-math.sqrt(math.pow(1+my[idx]+lambda_2[idx],2)-
-                                                                                 4*lambda_2[idx]))/(2*lambda_2[idx])
-              for idx in [0,1]]
+        def ring_strength(idx):
+            # (3.5.15). Without inertia left for the pressure (Ih = 0), or when the expression has no positive real
+            # solution, the ring has no capacity.
+            if lambda_2[idx] == 0 or ih2[idx] == 0:
+                return 0
+            term = 1+my[idx]+lambda_2[idx]
+            discriminant = math.pow(term,2)-4*lambda_2[idx]
+            if term <= 0 or discriminant < 0:
+                return 0
+            return fr[idx]*(term-math.sqrt(discriminant))/(2*lambda_2[idx])
+
+        fk = [ring_strength(idx) for idx in [0,1]]
         gammaM = self._mat_factor # LRFD
         fkd = [fk[idx]/gammaM for idx in [0,1]]
         psd = np.array([0.75*fk[idx]*t*rf[idx]*(1+betta[idx])/(gammaM*math.pow(r,2)*(1-0.3/2)) for idx in [0,1]])
 
-        uf_refined = abs((self._psd/1e6))/psd
+        uf_refined = [abs(self._psd/1e6)/val if val != 0 else (0.0 if self._psd == 0 else math.inf) for val in psd]
 
         return np.max([uf_cross_section, uf_moment_of_inertia, uf_refined], axis=0)
 
