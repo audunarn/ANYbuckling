@@ -1344,13 +1344,17 @@ class CylinderAndCurvedPlate():
                             fT[1] if self._is_fabricated(self._fab_method_ring_girder) else 0.9 * fT[1]])
         shRsd = [abs(val) for val in data_shell_buckling['shRsd']]
 
-        Ih = np.array([0 if E*r0[idx]*(fr_used[idx]/2-shRsd[idx]) == 0 else abs(psd)*r*math.pow(r0[idx],2)*l_Ih[idx]/(3*E)*
+        # 3.5.2.6 and 3.5.2.7 (Ih, fr/2 > |ring stress| and the pressure capacity) are requirements for external
+        # pressure. Zero or internal net pressure (positive, 2.1) leaves the area (3.5.1) and Ix + Ixh.
+        external_pressure = psd < 0
+
+        Ih = np.array([0 if not external_pressure or E*r0[idx]*(fr_used[idx]/2-shRsd[idx]) == 0 else abs(psd)*r*math.pow(r0[idx],2)*l_Ih[idx]/(3*E)*
                                                                         (1.5+3*E*zt[idx]*delta0/(math.pow(r0[idx],2)
                                                                          *(fr_used[idx]/2-shRsd[idx])))
               for idx in [0,1]])
 
         # Pnt. 3.5.2.2     Moment of inertia:
-        IR = [Ih[idx] + Ixhreq[idx] + Ixreq[idx] if all([psd <= 0, Ih[idx] > 0]) else Ixhreq[idx] + Ixreq[idx]
+        IR = [Ih[idx] + Ixhreq[idx] + Ixreq[idx] if Ih[idx] > 0 else Ixhreq[idx] + Ixreq[idx]
               for idx in [0,1]]
         Iy = [data_shell_buckling['cross section data'][idx+1][4] for idx in [0,1]]
 
@@ -1358,7 +1362,10 @@ class CylinderAndCurvedPlate():
         for idx in [0,1]:
 
             if Iy[idx] > 0:
-                uf_moment_of_inertia.append(9.999 if fr_used[idx] <= 2*shRsd[idx] else IR[idx]/Iy[idx])
+                # 9.999 marks a violated fr/2 > |ring stress|. It stays finite: ANYstructure (fe_plate_fields,
+                # _find_cylinder_usage_factor) leaves nonfinite cylinder utilisations out of the governing value.
+                uf_moment_of_inertia.append(9.999 if external_pressure and fr_used[idx] <= 2*shRsd[idx]
+                                            else IR[idx]/Iy[idx])
             else:
                 uf_moment_of_inertia.append(0)
 
@@ -1404,7 +1411,8 @@ class CylinderAndCurvedPlate():
         fkd = [fk[idx]/gammaM for idx in [0,1]]
         psd = np.array([0.75*fk[idx]*t*rf[idx]*(1+betta[idx])/(gammaM*math.pow(r,2)*(1-0.3/2)) for idx in [0,1]])
 
-        uf_refined = [abs(self._psd/1e6)/val if val != 0 else (0.0 if self._psd == 0 else math.inf) for val in psd]
+        uf_refined = [0.0 if not external_pressure else abs(self._psd/1e6)/val if val != 0 else math.inf
+                      for val in psd]
 
         return np.max([uf_cross_section, uf_moment_of_inertia, uf_refined], axis=0)
 

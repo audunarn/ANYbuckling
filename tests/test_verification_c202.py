@@ -500,7 +500,7 @@ def test_v11_ring_centroid_uses_leo_and_inertia_uses_lef():
     (FULL[2], dict(r=4858.41, t=23.7338, l=2423.94, L=31511.3, s=744.5, k=2.0, fy=420, endcap=False),
      (113.195, 21.7370), dict(sasd=-28.6157, smsd=89.2490, tTsd=37.9648, psd=-0.319781)),
     (PANEL[2], dict(r=3279.89, t=40.7378, l=4429.59, L=31007.1, s=448.0, k=0.7, fy=420, endcap=False),
-     (183.747, 14.5739), dict(sasd=-194.027, smsd=86.1095, tTsd=33.1072, tQsd=40.4219, psd=0.578332)),
+     (183.747, 14.5739), dict(sasd=-194.027, smsd=86.1095, tTsd=33.1072, tQsd=40.4219, psd=-0.578332)),
 ])
 def test_v16_exhausted_ring_fails_without_exception(domain, geo, ring, loads):
     Z = curvature(geo['r'], geo['t'], geo['l'])
@@ -523,6 +523,68 @@ def test_v16_ring_inertia_used_up_by_axial_load_and_shear_has_no_pressure_capaci
     Ixh = (60 / E) ** 1.6 * (r0 / 18000) ** 0.2 * 18000 * r0 * 20 * 3000        # (3.5.7)
     assert Ix + Ixh > I
     assert c.get_buckling_results()['Ring stiffened shell'] == math.inf
+
+
+# ---------------------------------------------------------------------------------------------------------
+# V15: 3.5.2.6 and 3.5.2.7 are requirements for external pressure only
+# ---------------------------------------------------------------------------------------------------------
+def hand_ring_without_external_pressure(r, t, l, L, ring, sx, tau, As_st=0.0):
+    '''(3.5.1) and (3.5.2) with Ih = 0: area and inertia utilisation.'''
+    z, _ = with_plate(ring, t, ring_leo(r, t, l))
+    r0 = r + t / 2 - z
+    _, I = with_plate(ring, t, min(l, 1.56 * math.sqrt(r * t) / (1 + 12 * t / r)))
+    Ix = abs(sx) * t * (1 + As_st) * r0 ** 4 / (500 * E * l)                    # (3.5.5)
+    Ixh = (tau / E) ** 1.6 * (r0 / L) ** 0.2 * L * r0 * t * l                   # (3.5.7)
+    return (2 / curvature(r, t, l) ** 2 + 0.06) * l * t / area(ring), (Ix + Ixh) / I
+
+
+@pytest.mark.parametrize('domain, ring, loads', [
+    (FULL[2], Sec(300, 16, 225, 18), dict(sasd=-10, psd=2.3)),               # special calculation, was 1.0807
+    (FULL[3], Sec(300, 16, 225, 18), dict(sasd=-10, psd=2.3)),               # ring tension above fr/2, was 9.999
+    (PANEL[3], Sec(300, 16, 225, 18), dict(sasd=-10, psd=2.3)),
+    (FULL[2], Sec(600, 8, 0, 0, 'FB'), dict(sasd=-150)),                     # no pressure: no fr/2 requirement
+])
+def test_v15_external_pressure_requirements_need_external_pressure(domain, ring, loads):
+    c = build(domain, R=ring)
+    c.set_stresses(**loads)
+    As_st = area(STF) / (500 * 20) if domain in (FULL[3], PANEL[3]) else 0.0
+    ufs = hand_ring_without_external_pressure(2000, 20, 3000, 18000, ring, loads['sasd'], 0, As_st)
+    key = 'Heavy ring frame' if 'Orthogonally' in domain else 'Ring stiffened shell'
+    assert c.get_buckling_results()[key] == pytest.approx(max(ufs), rel=1e-6)
+    if 'psd' in loads:
+        assert max(ufs) == pytest.approx(0.407074, abs=1e-6)                    # independent reference value
+
+
+def test_v15_ring_under_internal_pressure_still_needs_inertia_for_axial_load_and_shear():
+    ring = Sec(120, 12, 0, 0, 'FB')
+    c = build(FULL[2], r=6000, t=12, l=1500, R=ring)
+    c.set_stresses(sasd=-80, tTsd=15, psd=0.2)
+    ufs = hand_ring_without_external_pressure(6000, 12, 1500, 18000, ring, -80, 15)
+    assert ufs[1] > ufs[0]
+    assert c.get_buckling_results()['Ring stiffened shell'] == pytest.approx(ufs[1], rel=1e-6)
+
+
+@pytest.mark.parametrize('domain', [FULL[2], PANEL[2], FULL[3], PANEL[3]])
+@pytest.mark.parametrize('loads', [dict(sasd=-120, smsd=-40, tQsd=30), dict(sasd=60, smsd=70)])
+def test_v15_internal_pressure_adds_no_ring_requirement(domain, loads):
+    key = 'Heavy ring frame' if 'Orthogonally' in domain else 'Ring stiffened shell'
+    ufs = []
+    for p in (0.0, 0.1, 1.0, 4.0):
+        c = build(domain)
+        c.set_stresses(psd=p, **loads)
+        ufs.append(c.get_buckling_results()[key])
+    assert ufs == [ufs[0]] * 4
+
+
+def test_v15_external_pressure_keeps_both_requirements():
+    # (3.5.8) fr/2 > |ring stress| is violated: failure marker. 9.999 is finite because ANYstructure's field view
+    # leaves nonfinite cylinder utilisations out of the governing value.
+    c = build(FULL[3], R=Sec(300, 16, 225, 18))
+    c.set_stresses(sasd=-10, psd=-2.3)
+    shr = (-230 + 3) / (1 + 8850 / 60000) * 2000 / (2000 - 10 - 318)
+    assert abs(shr) > 355 / 2
+    assert c.get_buckling_results()['Heavy ring frame'] >= 9.999
+    assert not accepted(c)
 
 
 # ---------------------------------------------------------------------------------------------------------
