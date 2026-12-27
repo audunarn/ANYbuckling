@@ -776,6 +776,56 @@ def test_s4_sniped_stiffeners_in_tension_against_a_dense_beam_column_solution():
     assert between >= 3
 
 
+def optimiser_panel(sx, p, side='stiffener side', gamma=1.15, acceptance='ultimate'):
+    from anybuckling import FlatStru
+    panel = FlatStru('Flat plate, stiffened')
+    panel.set_material(mat_yield=355, emodule=210000, material_factor=gamma, poisson=0.3)
+    panel.set_plate_geometry(spacing=600, thickness=14, span=3000)
+    panel.set_stresses(pressure=p, sigma_x1=sx, sigma_x2=sx, sigma_y1=0, sigma_y2=0, tau_xy=0)
+    panel.set_stiffener(hw=250, tw=10, bf=100, tf=15, stf_type='T', spacing=600)
+    panel.set_fixation_parameters()
+    panel.set_buckling_parameters(calculation_method='SemiAnalytical S3/U3', buckling_acceptance=acceptance,
+                                  stiffener_support='Sniped', pressure_side=side)
+    return panel
+
+
+@pytest.mark.parametrize('method', ['ultimate', 'buckling'])
+def test_s5_acceptance_with_pressure_is_the_design_check(method):
+    '''Review: tensile secant calculation 316.910 MPa against 355 / 1.15 = 308.696 MPa, UF 1.033847, FlatStru 1.0338.'''
+    panel = optimiser_panel(-190, 0.16, acceptance=method)
+    structure, press = [panel._FlatStructure, None], 160.0
+    vectors = [S.predict_anystructure_uf_with_acceptance(structure, press, selected_method=method),
+               S.predict_anystructure_uf_batch([(structure, None, press)], selected_method=method)[0]]
+    for vector in vectors:
+        assert vector[2] == 1 and vector[3] == pytest.approx(1 / 1.15)
+        assert vector[1] * 1.15 == pytest.approx(1.033847, rel=1e-3)
+        assert vector[0] > vector[3] and vector[1] > vector[3]  # rejected
+        assert vector[1] * 1.15 == pytest.approx(panel.get_buckling_results()['ultimate UF'], rel=1e-9)
+    assert S.predict_anystructure_uf(structure, press, selected_method=method)[1] == vectors[0][1]
+
+
+def test_s5_the_panel_is_solved_twice_only_when_it_would_be_accepted(monkeypatch):
+    yields = []
+    original = S.solve_s3_panel
+    monkeypatch.setattr(S, 'solve_s3_panel', lambda panel, config=None: (yields.append(panel.yield_stress_plate),
+                                                                         original(panel, config))[1])
+    for sx, p, expected in ((-190, 0.16, [355, 355 / 1.15]), (-190, 0.0, [355]), (-230, 0.16, [355])):
+        yields.clear()
+        S.predict_anystructure_uf_with_acceptance([optimiser_panel(sx, p)._FlatStructure, None], 1000 * p)
+        assert yields == pytest.approx(expected)
+    yields.clear()
+    S.predict_anystructure_uf_with_acceptance([optimiser_panel(-190, 0.16, gamma=1.0)._FlatStructure, None], 160.0)
+    assert yields == [355]
+
+
+def test_s5_a_refused_second_solve_is_not_valid(monkeypatch):
+    original = S.solve_s3_panel
+    monkeypatch.setattr(S, 'solve_s3_panel', lambda panel, config=None: original(panel, config)
+                        if panel.yield_stress_plate > 354 else S._invalid_result('pressure'))
+    vector = S.predict_anystructure_uf_with_acceptance([optimiser_panel(-190, 0.16)._FlatStructure, None], 160.0)
+    assert list(vector[:3]) == [math.inf, math.inf, 0.0]
+
+
 @pytest.mark.parametrize('stf', [('T-bar', 250, 10, 100, 15), ('Angle', 300, 11, 100, 16), ('Flatbar', 180, 14, 0, 0),
                                  ('L-bulb', 240, 10, 40, 22)])
 @pytest.mark.parametrize('end', ['Cont', 'Sniped'])

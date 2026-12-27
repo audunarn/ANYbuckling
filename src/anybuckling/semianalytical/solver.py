@@ -1585,32 +1585,59 @@ def _predict_anystructure_uf_core(
     solved = _anystructure_envelope_result(
         [(label, end_panel, _solve_panel(end_panel, fast_config)) for label, end_panel in panels]
     )
+    usage = _usage_factors(solved)
     if (
-        solved.valid
-        and solved.buckling_usage_factor is not None
-        and solved.ultimate_usage_factor is not None
+        usage is not None
+        and 0.0 < acceptance_limit < 1.0
+        and min(usage) <= acceptance_limit
+        and any(end_panel.pressure > 0.0 for _, end_panel in panels)
     ):
-        vector = np.array(
-            [
-                float(solved.buckling_usage_factor),
-                float(solved.ultimate_usage_factor),
-                1.0,
-                float(acceptance_limit),
-            ],
-            dtype=float,
-        )
-        if cache is not None and cache_key is not None:
-            cache[cache_key] = vector.copy()
-        return (
-            float(solved.buckling_usage_factor),
-            float(solved.ultimate_usage_factor),
-            1.0,
-            acceptance_limit,
-        )
-    vector = np.array([float("inf"), float("inf"), 0.0, float(acceptance_limit)], dtype=float)
+        usage = _design_yield_usage(panels, fast_config, acceptance_limit, usage)
+    vector = np.array(
+        [float("inf"), float("inf"), 0.0, float(acceptance_limit)]
+        if usage is None
+        else [*usage, 1.0, float(acceptance_limit)],
+        dtype=float,
+    )
     if cache is not None and cache_key is not None:
         cache[cache_key] = vector.copy()
-    return float("inf"), float("inf"), 0.0, acceptance_limit
+    return float(vector[0]), float(vector[1]), float(vector[2]), acceptance_limit
+
+
+def _usage_factors(solved: S3Result) -> tuple[float, float] | None:
+    if not solved.valid or solved.buckling_usage_factor is None or solved.ultimate_usage_factor is None:
+        return None
+    return float(solved.buckling_usage_factor), float(solved.ultimate_usage_factor)
+
+
+def _design_yield_usage(
+    panels: Sequence[tuple[str, S3PanelInput | U3PanelInput]],
+    config: S3SolverConfig,
+    acceptance_limit: float,
+    usage: tuple[float, float],
+) -> tuple[float, float] | None:
+    """Return usage factors that may be compared with ``acceptance_limit`` = 1 / gamma_M under pressure.
+
+    The solver scales the in-plane stresses and holds the lateral pressure.
+    ``UF gamma_M <= 1`` is therefore the design check only without pressure.
+    With pressure the design usage factor is solved with ``fy / gamma_M``;
+    divided by gamma_M it is on the scale of the other one, and the larger
+    of both counts.  None (refused) when that panel cannot be solved.
+    """
+
+    solved_ends = []
+    for label, panel in panels:
+        yields = {
+            name: getattr(panel, name) * acceptance_limit
+            for name in ("yield_stress_plate", "yield_stress_stiffener")
+            if hasattr(panel, name)
+        }
+        panel = replace(panel, **yields)
+        solved_ends.append((label, panel, _solve_panel(panel, config)))
+    design = _usage_factors(_anystructure_envelope_result(solved_ends))
+    if design is None:
+        return None
+    return max(usage[0], design[0] * acceptance_limit), max(usage[1], design[1] * acceptance_limit)
 
 
 def predict_anystructure_uf(
@@ -1622,8 +1649,10 @@ def predict_anystructure_uf(
 ) -> np.ndarray:
     """Return legacy ANYstructure vector [buckling UF, ultimate UF, valid].
 
-    The factors are intentionally returned un-factored.  ANYstructure compares
-    them against a separate PULS acceptance limit, typically 1 / material factor.
+    The factors are returned without the material factor: ANYstructure compares
+    them with a separate acceptance limit, 1 / material factor.  With lateral
+    pressure they are raised to the value for which that comparison is right,
+    see :func:`_design_yield_usage`.
     """
 
     buckling, ultimate, valid, _ = _predict_anystructure_uf_core(
@@ -1644,7 +1673,12 @@ def predict_anystructure_uf_with_acceptance(
     selected_method: Any = None,
     cache: MutableMapping[Any, np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Return [buckling UF, ultimate UF, valid, acceptance limit] for ANYstructure."""
+    """Return [buckling UF, ultimate UF, valid, acceptance limit] for ANYstructure.
+
+    A candidate is accepted when its usage factor is not above the limit, also
+    with lateral pressure (:func:`_design_yield_usage`).  A candidate rejected
+    with the nominal yield stress keeps that value.
+    """
 
     buckling, ultimate, valid, acceptance = _predict_anystructure_uf_core(
         calc_object,
