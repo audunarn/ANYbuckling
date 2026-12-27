@@ -2878,8 +2878,9 @@ def _membrane_energy_matrix(
     matrix = np.zeros((count, count))
     p_waves = [key[0] * math.pi / length for key in keys]
     q_waves = [key[1] * math.pi / width for key in keys]
+    # The (0, 0) harmonic is never among the keys, so the wave number is not zero.
     inverse_biharmonic = [
-        1.0 / max((p * p + q * q) ** 2, EPS)
+        1.0 / (p * p + q * q) ** 2
         for p, q in zip(p_waves, q_waves)
     ]
     sigma_x_amp = [
@@ -2978,9 +2979,12 @@ def build_membrane_field(
     if count == 0:
         return None
     harmonics: dict[tuple[int, int, int], np.ndarray] = {}
+    negligible = 0.0
 
     def accumulate(p: int, q: int, parity: int, i: int, j: int, coefficient: float) -> None:
-        if (p == 0 and q == 0) or abs(coefficient) <= EPS:
+        # Coefficients are products of four wave numbers (1/mm^4): any threshold
+        # must be relative, or large panels lose their longest waves.
+        if (p == 0 and q == 0) or abs(coefficient) <= negligible:
             return
         matrix = harmonics.setdefault((p, q, parity), np.zeros((count, count)))
         matrix[i, j] += coefficient
@@ -2997,6 +3001,7 @@ def build_membrane_field(
                 normal = 0.5 * (
                     first.kx**2 * second.ky**2 + second.kx**2 * first.ky**2
                 )
+                negligible = EPS * (cross + normal)
                 m_diff, m_sum = abs(first.m - second.m), first.m + second.m
                 n_diff, n_sum = abs(first.n - second.n), first.n + second.n
                 accumulate(m_diff, n_diff, _PARITY_COS_COS, i, j, 0.25 * (cross - normal))
@@ -3006,6 +3011,7 @@ def build_membrane_field(
                 continue
             cylinder, sine = (first, second) if first.n == 0 else (second, first)
             mixed = 0.25 * cylinder.kx**2 * sine.ky**2
+            negligible = 0.0
             accumulate(abs(cylinder.m - sine.m), sine.n, _PARITY_COS_SIN, i, j, -mixed)
             accumulate(cylinder.m + sine.m, sine.n, _PARITY_COS_SIN, i, j, mixed)
     if not harmonics:
@@ -3016,7 +3022,7 @@ def build_membrane_field(
     p_waves = np.asarray([key[0] * math.pi / length for key in keys])
     q_waves = np.asarray([key[1] * math.pi / width for key in keys])
     wave_sq = p_waves**2 + q_waves**2
-    inverse_biharmonic = 1.0 / np.maximum(wave_sq**2, EPS)
+    inverse_biharmonic = 1.0 / wave_sq**2
     is_cos_cos = np.asarray([key[2] == _PARITY_COS_COS for key in keys])
     energy_matrix = _membrane_energy_matrix(
         keys,

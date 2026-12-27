@@ -136,3 +136,24 @@ def test_b2_reported_state_is_a_stable_equilibrium():
     0.52.  An independent energy minimisation gives first yield at UF 1.0753 / 1.15 = 0.935, the saddle
     gave 0.806.'''
     assert S.solve_u3_panel(u3(2400, 600, 5, sx=125, sy=50)).ultimate_usage_factor >= 0.93
+
+
+LENGTHS = ('length', 'width', 'stiffener_spacing', 'plate_thickness', 'stiffener_height', 'web_thickness',
+           'flange_width', 'flange_thickness')
+
+
+@pytest.mark.parametrize('panel', [
+    u3(4200, 3800, 26, sy=160, tau=100), u3(6000, 1200, 20, sx=150, sy=40), u3(3500, 1800, 20, sy=90, p=0.01),
+    s3(4200, 1800, 39, ('Angle', 400, 12, 120, 30), fy=420, sx=-160, sy=90, sy2=140),
+    s3(4000, 4000, 27, ('T-bar', 500, 14, 200, 25), sx=60, tau=160),
+])
+def test_b2_result_does_not_depend_on_the_absolute_size(panel):
+    '''Similar panels under the same stresses and pressure have the same usage factors (dimensional analysis).
+    An absolute threshold of 1e-12 on wave numbers in 1/mm removed the membrane stiffness of the longest waves
+    when a panel is larger than about 2 x 2 m: the local amplitude then grew without limit.'''
+    solve = S.solve_s3_panel if isinstance(panel, S.S3PanelInput) else S.solve_u3_panel
+    small = replace(panel, **{n: 0.05 * getattr(panel, n) for n in LENGTHS if n in panel.__dataclass_fields__})
+    full, scaled = solve(panel), solve(small)
+    assert full.valid and scaled.valid
+    assert full.ultimate_usage_factor == pytest.approx(scaled.ultimate_usage_factor, rel=1e-3)
+    assert full.elastic_buckling_usage_factor == pytest.approx(scaled.elastic_buckling_usage_factor, rel=1e-9)
