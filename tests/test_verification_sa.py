@@ -700,3 +700,12 @@ def test_r11_convention_is_set_through_the_puls_parameters():
     assert usage() == puls
     with pytest.raises(AssertionError):
         panel.set_puls_parameters(sniped_stress_convention='other')
+
+
+def test_r1_the_load_path_does_not_jump_to_another_buckled_shape():
+    '''Newton sometimes landed on a minimum beyond an energy barrier: 0.7287 for some of these, 0.613 for the others.'''
+    factors = [solve(s3(2400, 800, 800 / 140 / (1 + change), ('T-bar', 350, 14, 180, 20), sx=100)
+                     ).ultimate_usage_factor for change in (-3e-4, 0, 1e-6, 1e-5, 3e-4)]
+    assert max(factors) <= min(factors) * 1.002
+    # 23 x 13 half-waves of both parities give 0.6137
+    assert factors[1] == pytest.approx(0.6137, rel=5e-3)

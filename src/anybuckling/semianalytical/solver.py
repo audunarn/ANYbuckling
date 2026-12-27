@@ -5506,7 +5506,9 @@ def _solve_stable_equilibrium(
 
     Newton also converges to saddle points.  When the full tangent stiffness is
     not positive definite, or Newton does not converge, the energy is minimised
-    from the previous stable state over all amplitudes.  A converged saddle is
+    from the previous stable state over all amplitudes.  So it is when Newton
+    converges to a minimum beyond an energy barrier: that is another buckled
+    shape, and which one it finds depends on rounding.  A converged saddle is
     returned only when no minimum is found: the energy then falls without
     limit, which the callers treat as loss of stability
     (:func:`_continuation_stability_loss`).
@@ -5518,7 +5520,9 @@ def _solve_stable_equilibrium(
     if not modes or runtime.membrane is None:
         return amplitudes, converged, iterations
     if converged and _is_stable_state(runtime, amplitudes, load_factor):
-        return amplitudes, converged, iterations
+        midpoint = 0.5 * (np.asarray(amplitudes) + np.asarray(previous_amplitudes))
+        if _is_stable_state(runtime, midpoint, load_factor):
+            return amplitudes, converged, iterations
     minimum = _minimize_potential_energy(
         runtime, load_factor, previous_amplitudes, max(panel.length, panel.width)
     )
