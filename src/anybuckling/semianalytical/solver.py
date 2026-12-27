@@ -5844,34 +5844,59 @@ def u3_pressure_capacity_limit(panel: U3PanelInput) -> dict[str, float]:
     }
 
 
+def _sniped_column_force(
+    panel: S3PanelInput,
+    gross_section: S3SectionProperties,
+    stiffener_section: S3SectionProperties,
+    local_reference_factor: float | None,
+) -> float:
+    """Return the elastic column force of a sniped stiffener with its plating.
+
+    Euler force over the span.  In axial compression it is reduced when the
+    plating buckles first, by the same rule as the global elastic factors: the
+    mean of the uncoupled and the local buckling load.
+    """
+
+    euler_force = (
+        math.pi**2 * panel.elastic_modulus * stiffener_section.inertia_x / max(panel.length**2, EPS)
+    )
+    if panel.axial_stress <= EPS or local_reference_factor is None:
+        return euler_force
+    local_force = local_reference_factor * panel.axial_stress * gross_section.area
+    return min(euler_force, 0.5 * (euler_force + local_force))
+
+
 def _sniped_stiffener_moments(
     panel: S3PanelInput,
     gross_section: S3SectionProperties,
     stiffener_section: S3SectionProperties,
     load_factor: float,
-    lateral_deformation: Mapping[str, Any],
+    column_force: float,
 ) -> dict[str, float]:
     """Return the bending moments of a sniped stiffener with its attached plating.
 
     Simply supported beam-column over the span.  Outside the snipe only the
     plate carries stress, so the axial force ``N = sigma_x A`` (compression
     positive) enters at the plate mid-plane, at the distance ``e`` from the
-    centroid.  Moments that compress the plate are positive:
+    centroid.  Moments that compress the plate are positive.  With
+    ``r = N / N_E`` and ``u = (pi / 2) sqrt(|r|)``:
 
     * at the ends ``M = N e``;
-    * at midspan (secant formula) ``M = N e sec(u) + (p s L^2 / 8) 2 (sec(u) - 1) / u^2``
-      with ``u = (pi / 2) sqrt(r)``, where ``r`` is the load factor divided by
-      the global elastic factor (``N / N_E`` under axial load alone);
-    * the bow ``w0 = L / 1000`` in either direction, ``N_E w0 r / (1 - r)``.
+    * at midspan ``M = N e S + (p s L^2 / 8) 2 |S - 1| / u^2`` with ``S = sec(u)``
+      in compression and ``sech(u)`` in tension (1 and 1 without axial force);
+    * the bow ``w0 = L / 1000`` in either direction, ``N w0 / (1 - r)``.
 
-    Lateral pressure on the plate side bends the span so that the plate is
-    compressed; on the stiffener side the pressure moment changes sign.
+    Only the axial force amplifies; global buckling under transverse stress
+    and shear is limited separately.  Lateral pressure on the plate side bends
+    the span so that the plate is compressed; on the stiffener side the
+    pressure moment changes sign.
     """
 
     eccentricity = float(stiffener_section.centroid_from_plate_midplane)
-    end_moment = load_factor * panel.axial_stress * gross_section.area * eccentricity
-    amplification = float(lateral_deformation["amplification"])
-    if math.isinf(amplification):
+    force = load_factor * panel.axial_stress * gross_section.area
+    end_moment = force * eccentricity
+    ratio = force / max(column_force, EPS)
+    if ratio >= 1.0:
         return {
             "eccentricity": eccentricity,
             "end": end_moment,
@@ -5879,20 +5904,16 @@ def _sniped_stiffener_moments(
             "pressure_midspan": math.inf,
             "bow_midspan": math.inf,
         }
-    # amplification = r / (1 - r)
-    parameter = 0.5 * math.pi * math.sqrt(amplification / (1.0 + amplification))
-    secant = 1.0 / math.cos(parameter)
-    pressure_factor = 2.0 * (secant - 1.0) / parameter**2 if parameter > 1.0e-4 else 1.0
+    parameter = 0.5 * math.pi * math.sqrt(abs(ratio))
+    # sech(u) underflows harmlessly for long spans in tension
+    secant = 1.0 / math.cos(parameter) if ratio > 0.0 else 1.0 / math.cosh(min(parameter, 700.0))
+    pressure_factor = 2.0 * abs(secant - 1.0) / parameter**2 if parameter > 1.0e-4 else 1.0
     return {
         "eccentricity": eccentricity,
         "end": end_moment,
         "eccentric_midspan": end_moment * secant,
         "pressure_midspan": _pressure_stiffener_bending_moment(panel) * pressure_factor,
-        "bow_midspan": (
-            float(lateral_deformation["ideal_elastic_buckling_force"])
-            * float(lateral_deformation["assumed_imperfection"])
-            * amplification
-        ),
+        "bow_midspan": 0.001 * panel.length * force / (1.0 - ratio),
     }
 
 
@@ -5903,7 +5924,8 @@ def _sniped_stiffener_yield_ratios(
     load_factor: float,
     effective_axial_stress: float,
     torsional_stress: float,
-    lateral_deformation: Mapping[str, Any],
+    column_force: float,
+    global_elastic_factor: float | None,
 ) -> dict[str, Any]:
     """Return the first-yield ratios of a sniped stiffener with its plating.
 
@@ -5917,7 +5939,7 @@ def _sniped_stiffener_yield_ratios(
     """
 
     moments = _sniped_stiffener_moments(
-        panel, gross_section, stiffener_section, load_factor, lateral_deformation
+        panel, gross_section, stiffener_section, load_factor, column_force
     )
     shear = load_factor * panel.shear_stress
     transverse_ends = [load_factor * panel.transverse_stress_1, load_factor * panel.transverse_stress_2]
@@ -5940,7 +5962,11 @@ def _sniped_stiffener_yield_ratios(
         "stiffener_moment": moments["end"],
         "plate_moment": moments["end"],
     }
-    if math.isinf(moments["bow_midspan"]):
+    if math.isinf(moments["bow_midspan"]) or (
+        global_elastic_factor is not None and load_factor >= global_elastic_factor - EPS
+    ):
+        # No equilibrium at the elastic column load, nor beyond global buckling
+        # under any other stress.
         return {**result, "stiffener_induced": math.inf, "plate_induced": math.inf}
 
     end_axial_stress = load_factor * panel.axial_stress * gross_section.area / max(stiffener_section.area, EPS)
@@ -6365,6 +6391,7 @@ def _stiffener_yield_ratios(
     config: S3SolverConfig,
     global_elastic_factor: float | None = None,
     runtime: RitzRuntime | None = None,
+    column_force: float | None = None,
 ) -> dict[str, Any]:
     pressure_moment = _pressure_stiffener_bending_moment(panel)
     effective_axial = _stiffener_effective_axial_stress(
@@ -6416,7 +6443,10 @@ def _stiffener_yield_ratios(
             load_factor,
             axial_stress,
             torsional_deformation["stress"],
-            lateral_deformation,
+            _sniped_column_force(panel, gross_section, stiffener_section, None)
+            if column_force is None
+            else column_force,
+            global_elastic_factor,
         )
         si_moment, pi_moment = -sniped["stiffener_moment"], sniped["plate_moment"]
     si_moment_stress = si_moment / max(stiffener_section.top_section_modulus, EPS)
@@ -6476,6 +6506,7 @@ def yield_utilization(
     config: S3SolverConfig,
     global_elastic_factor: float | None = None,
     runtime: RitzRuntime | None = None,
+    column_force: float | None = None,
 ) -> dict[str, Any]:
     plate_ratio = _plate_yield_ratio(panel, modes, amplitudes, load_factor, config, runtime)
     stiffener_ratios = _stiffener_yield_ratios(
@@ -6488,6 +6519,7 @@ def yield_utilization(
         config,
         global_elastic_factor,
         runtime,
+        column_force,
     )
     return {
         "max": max(plate_ratio, stiffener_ratios["max"]),
@@ -6987,6 +7019,7 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
                 else None
             ),
             runtime,
+            result.diagnostics["sniped_column_force"],
         )["max"]
         return ratio > OPPOSITE_SIGN_MARGIN * _s3_major_yield_utilization_limit(config)
 
@@ -7134,6 +7167,18 @@ def _solve_s3_path(
             if value is not None
         ),
         default=None,
+    )
+    # The bow and the eccentricity of a sniped stiffener are amplified by the
+    # axial force alone.
+    column_force = (
+        _sniped_column_force(
+            panel,
+            section,
+            stiffener_section,
+            _optional_float(buckling["elastic_global_coupling"]["local_reference_factor"]),
+        )
+        if config.include_lateral_deformation_in_ultimate_yield
+        else math.inf
     )
     s3_major_yield_limit = _s3_major_yield_utilization_limit(config)
     path_reference = _path_reference(
@@ -7292,6 +7337,7 @@ def _solve_s3_path(
                         config,
                         ultimate_yield_global_factor,
                         state["runtime"],
+                        column_force,
                     )["max"]
                 )
                 if ratio < s3_major_yield_limit:
@@ -7343,6 +7389,7 @@ def _solve_s3_path(
             config,
             ultimate_yield_global_factor,
             runtime,
+            column_force,
         )
         if final_yield["max"] >= s3_major_yield_limit:
             high_load = load_factor
@@ -7412,6 +7459,7 @@ def _solve_s3_path(
                         config,
                         ultimate_yield_global_factor,
                         refined_runtime,
+                        column_force,
                     )
                     if refined_yield["max"] >= s3_major_yield_limit:
                         high_load = refined_load
@@ -7561,6 +7609,7 @@ def _solve_s3_path(
         "raw_capacity_factor": raw_ultimate_capacity_factor,
         "yield_capacity_factor": yield_capacity_factor,
         "governing_global_factor": governing_global_factor,
+        "sniped_column_force": column_force,
         "plate_imperfection_sign": imperfection_sign,
         "s3_major_yield_utilization_limit": s3_major_yield_limit,
         "s3_major_yield_reserve_factor": config.s3_major_yield_reserve_factor,
@@ -7594,6 +7643,7 @@ def _solve_s3_path(
         "raw_capacity_factor": raw_ultimate_capacity_factor,
         "yield_capacity_factor": yield_capacity_factor,
         "governing_global_factor": governing_global_factor,
+        "sniped_column_force": column_force,
         "plate_imperfection_sign": imperfection_sign,
         "global_elastic_cutoff_factor": global_elastic_cutoff_factor,
         "global_column_elastic_cap": global_column_cap,

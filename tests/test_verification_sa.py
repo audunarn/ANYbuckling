@@ -304,8 +304,9 @@ SNIPED = [
 def beam_column_usage_factor(panel):
     '''First yield of the simply supported stiffener with its plate flange, axial force entering at the plate mid-plane.
 
-    Secant formula: M(L/2) = N e sec(u) + (q L^2 / 8) 2 (sec(u) - 1) / u^2 +- N w0 / (1 - N / N_E), u = pi/2 sqrt(N / N_E),
-    q = p s on the plate side, w0 = L / 1000; plate compression positive.  At the ends the plate alone carries N.'''
+    Secant formula: M(L/2) = N e S + (q L^2 / 8) 2 |S - 1| / u^2 +- N w0 / (1 - N / N_E), u = pi/2 sqrt(|N| / N_E),
+    S = sec(u) in compression and sech(u) in tension, q = p s on the plate side, w0 = L / 1000; plate compression
+    positive.  At the ends the plate alone carries N.'''
     sec_ = section(panel)
     length, sigma = panel.length, panel.axial_stress
     euler = math.pi ** 2 * E * sec_.inertia / length ** 2
@@ -316,13 +317,10 @@ def beam_column_usage_factor(panel):
             return math.inf
         moments = [force * sec_.z]
         for load in (0.0, panel.pressure * panel.stiffener_spacing):
-            if force > 0:
-                u = 0.5 * math.pi * math.sqrt(force / euler)
-                sec = 1 / math.cos(u)
-                bow = force * length / 1000 / (1 - force / euler)
-                middle = force * sec_.z * sec + load * length ** 2 / 8 * 2 * (sec - 1) / u ** 2
-            else:
-                bow, middle = 0.0, force * sec_.z + load * length ** 2 / 8
+            u = 0.5 * math.pi * math.sqrt(abs(force) / euler)
+            sec = 1 / math.cos(u) if force > 0 else 1 / math.cosh(u)
+            bow = force * length / 1000 / (1 - force / euler)
+            middle = force * sec_.z * sec + load * length ** 2 / 8 * (2 * abs(sec - 1) / u ** 2 if u > 1e-4 else 1)
             moments += [middle + bow, middle - bow]
         stress = force / sec_.area
         worst = max(max(abs(stress + m * sec_.bottom / sec_.inertia), abs(stress - m * sec_.top / sec_.inertia))
@@ -391,7 +389,8 @@ def test_a2_plate_membrane_action_does_not_relieve_the_beam_column():
 @pytest.mark.parametrize('step', [0.005, 0.05, 0.5])
 def test_r1_unstable_equilibria_are_not_accepted(panel, reference, basis, step):
     long, short = [tuple(range(1, count + 1)) for count in basis]
-    result = solve(panel, initial_load_step=step, auto_mode_count=False, longitudinal_modes=long, transverse_modes=short)
+    result = solve(panel, initial_load_step=step, auto_mode_count=False, longitudinal_modes=long,
+                   transverse_modes=short)
     assert result.ultimate_usage_factor == pytest.approx(reference, rel=1e-3)
 
 
@@ -580,3 +579,33 @@ def test_r8_pressure_preload_finds_the_stable_state(panel):
     assert result.valid
     without = solve(replace(panel, pressure=0.0)).ultimate_usage_factor
     assert result.ultimate_usage_factor >= 0.9 * without
+
+
+def final_moments(panel):
+    '''Moments of the last computed state and the load factor of that state (from the end moment N e).'''
+    moments = solve(panel).diagnostics['final_yield_utilization']['sniped_stiffener']['moments']
+    sec_ = section(panel)
+    return moments, moments['end'] / (panel.axial_stress * sec_.area * sec_.z) if panel.axial_stress else None
+
+
+@pytest.mark.parametrize('load', [dict(tau=70), dict(sy=40), dict(sy=-60, tau=-50)])
+def test_r7_moments_are_not_amplified_without_axial_force(load):
+    moments, _ = final_moments(s3(4000, 800, 14, ('Flatbar', 130, 10, 0, 0), sx=0, p=0.01, end='Sniped', **load))
+    assert moments['pressure_midspan'] == pytest.approx(0.01 * 800 * 4000 ** 2 / 8, rel=1e-9)  # 16 kNm
+    assert moments['bow_midspan'] == 0
+
+
+@pytest.mark.parametrize('sx', [-225, -60, 60])
+def test_r7_moments_follow_the_signed_axial_force(sx):
+    length, t, p = (3000, 14, 0.16) if sx < 0 else (6000, 22, 0.02)
+    panel = s3(length, 600, t, ('T-bar', 250, 10, 100, 15), sx=sx, p=p, end='Sniped')  # compressed: the column buckles before the plate
+    moments, factor = final_moments(panel)
+    expected = beam_column_moments(panel, 1, factor)
+    assert [moments[name] for name in ('eccentric_midspan', 'pressure_midspan', 'bow_midspan')] == pytest.approx(
+        expected, rel=1e-4)
+
+
+def test_r7_sniped_moments_are_continuous_through_zero_axial_force():
+    factors = [solve(s3(4000, 800, 14, ('Flatbar', 130, 10, 0, 0), sx=sx, tau=70, p=0.01, end='Sniped')
+                     ).ultimate_usage_factor for sx in (-1e-3, 0, 1e-3)]
+    assert max(factors) <= min(factors) * 1.001
