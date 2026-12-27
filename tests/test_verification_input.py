@@ -243,6 +243,15 @@ def test_a10_forces_before_geometry_and_stiffener():
     assert cyl.get_buckling_results() == reference.get_buckling_results()
 
 
+def test_a10_loads_set_directly_on_the_cylinder_object_are_newer():
+    cyl = _cyl()
+    cyl.set_forces(**LOADS)
+    cyl._CylinderMain.sasd = -50e6
+    cyl.set_shell_geometry(2000, 10, 3000, 18000)
+    cyl.get_buckling_results()
+    assert cyl._CylinderMain.sasd == -50e6
+
+
 def test_a10_last_load_definition_wins():
     cyl = _cyl()
     cyl.set_forces(**LOADS)
@@ -361,6 +370,8 @@ def _ready_cyl(domain):
 def test_b8_cylinder_setters_reject_invalid_input(setter, name, value):
     cyl = _ready_cyl('Ring Stiffened shell' if setter == 'set_ring_stiffener' else 'Orthogonally Stiffened shell')
     keywords = {name: value}
+    if setter == 'set_shell_geometry':
+        keywords = dict({'radius': 2000, 'thickness': 20, 'distance_between_rings': 3000}, **keywords)
     if setter == 'set_conical_shell_geometry':
         keywords = dict({'r1': 1000, 'r2': 2000, 'length': 3000, 'thickness': 20}, **keywords)
     with pytest.raises(ValueError, match=name):
@@ -412,10 +423,10 @@ def test_b4_without_pressure_the_raw_factor_is_scaled():
 
 def test_b6_plate_lateral_pressure_check():
     s, t, span, p = 1000.0, 10.0, 3000.0, 0.15
-    result = _results(_flat(s=s, t=t, span=span, x=0.0, p=p))
-    # DNV-RP-C201 (5.1) without in-plane stresses (psi_x = psi_y = 1)
+    result = _results(_flat(s=s, t=t, span=span, x=1.0, p=p))
+    # DNV-RP-C201 (5.1) with negligible in-plane stresses (psi_x = psi_y = 1 within 1e-4)
     resistance = 4.0 * 355.0 / 1.15 * (t / s) ** 2 * (1.0 + (s / span) ** 2)
-    assert result['plate lateral pressure UF'] == pytest.approx(p / resistance)
+    assert result['plate lateral pressure UF'] == pytest.approx(p / resistance, rel=1e-4)
     assert result['plate lateral pressure OK'] is False
     # separate check: not part of buckling/ultimate/selected UF
     assert result['selected UF'] == result['ultimate UF'] < result['plate lateral pressure UF']

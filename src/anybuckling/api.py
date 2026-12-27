@@ -764,8 +764,7 @@ class CylStru():
             self.set_conical_forces(Nsd=Nsd, M1sd=Msd, M2sd=0, Tsd=Tsd, Q1sd=Qsd, Q2sd=0, psd=psd)
             return
         self._CylinderMain.psd = api_helpers.mpa_to_pa(psd)
-        self._geometry_load = (self._convert_forces, dict(forces=[Nsd, Msd, Tsd, Qsd]))
-        self._apply_geometry_load()
+        self._set_geometry_load(self._convert_forces, forces=[Nsd, Msd, Tsd, Qsd])
 
     def _convert_forces(self, forces):
         '''Cylinder forces to membrane stresses with the current geometry.'''
@@ -787,21 +786,39 @@ class CylStru():
         self._CylinderMain.tQsd = abs(tQsd)
         self._CylinderMain.shsd = shsd
 
-    def _geometry_is_complete(self):
-        '''True when the geometry needed to convert between forces and stresses has been given.'''
+    def _conversion_geometry(self):
+        '''The geometry used to convert between forces and stresses, or None while it is incomplete.'''
         shell = self._CylinderMain.ShellObj
         if self._CylinderMain.geometry == 9:
-            return None not in (shell.thk, shell.cone_r1, shell.cone_r2, shell.cone_length, shell.cone_alpha)
-        stiffener = self._CylinderMain.LongStfObj
-        stiffener_values = () if stiffener is None else (
-            stiffener._web_height, stiffener._web_th, stiffener._flange_width, stiffener._flange_th,
-            stiffener._spacing)
-        return None not in (shell.thk, shell.radius) + stiffener_values
+            values = (shell.thk, shell.cone_r1, shell.cone_r2, shell.cone_length, shell.cone_alpha)
+        else:
+            stiffener = self._CylinderMain.LongStfObj
+            values = (shell.thk, shell.radius) + (() if stiffener is None else (
+                stiffener._web_height, stiffener._web_th, stiffener._flange_width, stiffener._flange_th,
+                stiffener._spacing))
+        return None if None in values else values
+
+    def _core_loads(self):
+        return tuple(getattr(self._CylinderMain, name, None) for name in (
+            '_sasd', '_smsd', '_tTsd', '_tQsd', '_psd', '_shsd', '_cone_Nsd', '_cone_M1sd', '_cone_M2sd',
+            '_cone_Tsd', '_cone_Q1sd', '_cone_Q2sd'))
+
+    def _set_geometry_load(self, convert, **values):
+        self._geometry_load = dict(convert=convert, values=values, geometry=None, loads=self._core_loads())
+        self._apply_geometry_load()
 
     def _apply_geometry_load(self):
-        if self._geometry_load is not None and self._geometry_is_complete():
-            convert, values = self._geometry_load
-            convert(**values)
+        '''Convert the last load definition again if the geometry differs from the one it was converted with.'''
+        load = self._geometry_load
+        if load is None:
+            return
+        if self._core_loads() != load['loads']:
+            self._geometry_load = None  # loads defined directly on the cylinder object are newer
+            return
+        geometry = self._conversion_geometry()
+        if geometry is not None and geometry != load['geometry']:
+            load['convert'](**load['values'])
+            load.update(geometry=geometry, loads=self._core_loads())
 
     def set_conical_shell_geometry(self, r1: float = 0, r2: float = 0, length: float = 0, thickness: float = 0):
         '''
@@ -837,9 +854,7 @@ class CylStru():
         '''
         api_helpers.check_input(finite=dict(Nsd=Nsd, M1sd=M1sd, M2sd=M2sd, Tsd=Tsd, Q1sd=Q1sd, Q2sd=Q2sd, psd=psd))
         self._CylinderMain.psd = api_helpers.mpa_to_pa(psd)
-        self._geometry_load = (self._convert_conical_forces,
-                               dict(forces=(Nsd, M1sd, M2sd, Tsd, Q1sd, Q2sd)))
-        self._apply_geometry_load()
+        self._set_geometry_load(self._convert_conical_forces, forces=(Nsd, M1sd, M2sd, Tsd, Q1sd, Q2sd))
 
     def _convert_conical_forces(self, forces):
         Nsd, M1sd, M2sd, Tsd, Q1sd, Q2sd = forces
@@ -871,9 +886,8 @@ class CylStru():
         '''
         api_helpers.check_input(finite=dict(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd))
         self._CylinderMain.psd = api_helpers.mpa_to_pa(psd)
-        self._geometry_load = (self._convert_conical_stresses,
-                               dict(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd))
-        self._apply_geometry_load()
+        self._set_geometry_load(self._convert_conical_stresses, sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd,
+                                psd=psd, shsd=shsd)
 
     def _convert_conical_stresses(self, sasd, smsd, tTsd, tQsd, psd, shsd):
         shell = self._CylinderMain.ShellObj
