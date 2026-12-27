@@ -299,3 +299,76 @@ def test_a10_cone_forces_before_geometry():
     reference = _cone(20)
     reference.set_forces(**LOADS)
     assert cyl.get_buckling_results() == reference.get_buckling_results()
+
+
+# ---------------------------------------------------------------- B8 invalid input
+
+def _ready_flat():
+    return _flat('Flat plate, stiffened with girder', method=RP)
+
+
+@pytest.mark.parametrize('setter, name, value', [
+    ('set_material', 'material_factor', 0), ('set_material', 'material_factor', -1.15),
+    ('set_material', 'material_factor', NAN), ('set_material', 'mat_yield', 0),
+    ('set_material', 'emodule', -210000), ('set_material', 'poisson', 0.5),
+    ('set_material', 'poisson', -0.1), ('set_material', 'mat_yield', INF),
+    ('set_plate_geometry', 'spacing', 0), ('set_plate_geometry', 'thickness', -12),
+    ('set_plate_geometry', 'span', 0), ('set_plate_geometry', 'thickness', NAN),
+    ('set_stresses', 'sigma_x1', NAN), ('set_stresses', 'tau_xy', INF), ('set_stresses', 'pressure', -0.1),
+    ('set_stiffener', 'spacing', 0), ('set_stiffener', 'hw', NAN), ('set_stiffener', 'tw', -10),
+    ('set_stiffener', 'bf', -1), ('set_girder', 'span', 0), ('set_girder', 'spacing', -700),
+    ('set_girder', 'tf', INF),
+    ('set_buckling_parameters', 'buckling_length_factor_stf', 0),
+    ('set_buckling_parameters', 'buckling_length_factor_girder', -1),
+    ('set_buckling_parameters', 'panel_length_Lp', NAN),
+    ('set_buckling_parameters', 'load_factor_pressure', -1),
+    ('set_buckling_parameters', 'load_factor_stresses', NAN),
+    ('set_fixation_parameters', 'kpp', 0), ('set_fixation_parameters', 'km1', NAN),
+])
+def test_b8_flat_setters_reject_invalid_input(setter, name, value):
+    with pytest.raises(ValueError, match=name):
+        getattr(_ready_flat(), setter)(**{name: value})
+
+
+def test_b8_negative_pressure_points_to_pressure_side():
+    with pytest.raises(ValueError, match='pressure_side'):
+        _ready_flat().set_stresses(pressure=-0.05)
+
+
+def _ready_cyl():
+    c = _cyl('Orthogonally Stiffened shell')
+    c.set_longitudinal_stiffener()
+    c.set_ring_stiffener()
+    c.set_ring_girder()
+    return c
+
+
+@pytest.mark.parametrize('setter, name, value', [
+    ('set_material', 'material_factor', 0), ('set_material', 'poisson', 0.6),
+    ('set_stresses', 'sasd', NAN), ('set_stresses', 'psd', INF),
+    ('set_forces', 'Nsd', NAN), ('set_conical_forces', 'M2sd', INF), ('set_conical_stresses', 'shsd', NAN),
+    ('set_shell_geometry', 'radius', 0), ('set_shell_geometry', 'thickness', -20),
+    ('set_shell_geometry', 'distance_between_rings', 0), ('set_shell_geometry', 'tot_length_of_shell', -1),
+    ('set_conical_shell_geometry', 'r1', 0), ('set_conical_shell_geometry', 'thickness', NAN),
+    ('set_shell_buckling_parmeters', 'eff_buckling_length_factor', 0),
+    ('set_shell_buckling_parmeters', 'eff_buckling_length_factor', -1),
+    ('set_length_between_girder', 'val', -1), ('set_panel_spacing', 'val', NAN),
+    ('set_imperfection', 'delta_0', NAN),
+    ('set_longitudinal_stiffener', 'spacing', 0), ('set_ring_stiffener', 'spacing', -1),
+    ('set_ring_girder', 'hw', NAN),
+])
+def test_b8_cylinder_setters_reject_invalid_input(setter, name, value):
+    cyl = _ready_cyl()
+    keywords = {name: value}
+    if setter == 'set_conical_shell_geometry':
+        keywords = dict({'r1': 1000, 'r2': 2000, 'length': 3000, 'thickness': 20}, **keywords)
+    with pytest.raises(ValueError, match=name):
+        getattr(cyl, setter)(**keywords)
+
+
+def test_b8_documented_zero_defaults_still_work():
+    cyl = CylStru()
+    cyl.set_panel_spacing()
+    cyl.set_length_between_girder()
+    cyl.set_shell_geometry(radius=2000, thickness=20, distance_between_rings=3000)
+    assert cyl._CylinderMain.ShellObj.tot_cyl_length == pytest.approx(30.0)

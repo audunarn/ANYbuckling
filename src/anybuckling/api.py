@@ -88,6 +88,7 @@ class FlatStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_material(mat_yield, emodule, material_factor, poisson)
         self._FlatStructure.mat_yield = api_helpers.mpa_to_pa(mat_yield)
         self._FlatStructure.E = api_helpers.mpa_to_pa(emodule)
         self._FlatStructure.v = poisson
@@ -118,6 +119,7 @@ class FlatStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_input(positive=dict(kpp=kpp, kps=kps, km1=km1, km2=km2, km3=km3))
         for sub_cls in [self.Plate, self.Stiffeners, self.Girder]:
             if sub_cls is not None:
                 sub_cls._plate_kpp = kpp
@@ -272,6 +274,7 @@ class FlatStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_input(positive=dict(spacing=spacing, thickness=thickness, span=span))
 
         self._FlatStructure.Plate.t = thickness
         self._FlatStructure.Plate.spacing = spacing
@@ -312,6 +315,11 @@ class FlatStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_input(finite=dict(pressure=pressure, sigma_x1=sigma_x1, sigma_x2=sigma_x2, sigma_y1=sigma_y1,
+                                            sigma_y2=sigma_y2, tau_xy=tau_xy))
+        if pressure is not None and pressure < 0:
+            raise ValueError(f'pressure must be >= 0, got {pressure!r}; state the loaded side with '
+                             'set_buckling_parameters(pressure_side=...)')
         self._FlatStructure.Plate.tau_xy = tau_xy
         self._FlatStructure.Plate.sigma_x1 = sigma_x1
         self._FlatStructure.Plate.sigma_x2 = sigma_x2
@@ -348,6 +356,7 @@ class FlatStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_stiffener(hw, tw, *api_helpers.flange_dimensions(stf_type, bf, tf), spacing)
         self._stiffener_spacing_given = spacing
         self._FlatStructure.Stiffener.hw = hw
         self._FlatStructure.Stiffener.tw = tw
@@ -396,6 +405,8 @@ class FlatStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_stiffener(hw, tw, *api_helpers.flange_dimensions(stf_type, bf, tf), spacing)
+        api_helpers.check_input(positive=dict(span=span))
         if span is not None:
             girder_span_m = self._girder_span_m = api_helpers.mm_to_m(span)
         elif getattr(self, '_girder_span_m', None) is not None:
@@ -511,6 +522,14 @@ class FlatStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_input(
+            positive=dict(buckling_length_factor_stf=buckling_length_factor_stf,
+                          buckling_length_factor_girder=buckling_length_factor_girder),
+            non_negative=dict(min_lat_press_adj_span=min_lat_press_adj_span,
+                              stf_dist_between_lateral_supp=stf_dist_between_lateral_supp,
+                              girder_dist_between_lateral_supp=girder_dist_between_lateral_supp,
+                              panel_length_Lp=panel_length_Lp, load_factor_stresses=load_factor_stresses,
+                              load_factor_pressure=load_factor_pressure))
         calculation_method = self._buckling_method if calculation_method is None else calculation_method
         buckling_acceptance = self._buckling_acceptance if buckling_acceptance is None else buckling_acceptance
         api_helpers.assert_choice(calculation_method, api_helpers.BUCKLING_CALCULATION_METHODS, 'calculation_method')
@@ -656,6 +675,7 @@ class CylStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_input(finite=dict(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd))
 
         if self._CylinderMain.geometry == 9:
             self.set_conical_stresses(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd)
@@ -682,6 +702,7 @@ class CylStru():
 
         :return:
         '''
+        api_helpers.check_input(finite=dict(Nsd=Nsd, Msd=Msd, Tsd=Tsd, Qsd=Qsd, psd=psd))
         geometry = api_helpers.geometry_id_for_domain(self._calculation_domain)
         if geometry == 9:
             self.set_conical_forces(Nsd=Nsd, M1sd=Msd, M2sd=0, Tsd=Tsd, Q1sd=Qsd, Q2sd=0, psd=psd)
@@ -735,6 +756,7 @@ class CylStru():
         :param length: axial cone length, l [mm]
         :param thickness: nominal shell thickness [mm]
         '''
+        api_helpers.check_input(positive=dict(r1=r1, r2=r2, length=length, thickness=thickness))
         shell = self._CylinderMain.ShellObj
         shell.thk = api_helpers.mm_to_m(thickness)
         shell.set_conical_geometry(
@@ -757,6 +779,7 @@ class CylStru():
         :param Q2sd: design shear force parallel to principal axis 2 [kN]
         :param psd: design lateral pressure [N/mm2]
         '''
+        api_helpers.check_input(finite=dict(Nsd=Nsd, M1sd=M1sd, M2sd=M2sd, Tsd=Tsd, Q1sd=Q1sd, Q2sd=Q2sd, psd=psd))
         self._CylinderMain.psd = api_helpers.mpa_to_pa(psd)
         self._geometry_load = (self._convert_conical_forces,
                                dict(forces=(Nsd, M1sd, M2sd, Tsd, Q1sd, Q2sd)))
@@ -790,6 +813,7 @@ class CylStru():
         Scalar bending and shear stresses are mapped to principal axis 1:
         ``M2sd = 0`` and ``Q2sd = 0``.
         '''
+        api_helpers.check_input(finite=dict(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd))
         self._CylinderMain.psd = api_helpers.mpa_to_pa(psd)
         self._geometry_load = (self._convert_conical_stresses,
                                dict(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd))
@@ -844,6 +868,7 @@ class CylStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_material(mat_yield, emodule, material_factor, poisson)
         self._CylinderMain.mat_yield = api_helpers.mpa_to_pa(mat_yield)
         self._CylinderMain.E = api_helpers.mpa_to_pa(emodule)
         self._CylinderMain.v = poisson
@@ -858,6 +883,7 @@ class CylStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_input(non_negative=dict(delta_0=delta_0))
         self._CylinderMain.delta0 = delta_0
 
     def set_fabrication_method(self, stiffener: str =  'Fabricated', girder: str = 'Fabricated'):
@@ -940,6 +966,7 @@ class CylStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_input(non_negative=dict(val=val))
         self._CylinderMain.length_between_girders = api_helpers.mm_to_m(val)
     def set_panel_spacing(self, val: float = 0):
         '''
@@ -950,6 +977,7 @@ class CylStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_input(non_negative=dict(val=val))
         self._CylinderMain.panel_spacing = api_helpers.mm_to_m(val)
 
     def set_shell_geometry(self, radius: float = 0, thickness: float = 0,distance_between_rings: float = 0,
@@ -968,6 +996,9 @@ class CylStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_input(positive=dict(radius=radius, thickness=thickness,
+                                              distance_between_rings=distance_between_rings),
+                                non_negative=dict(tot_length_of_shell=tot_length_of_shell))
 
         self._CylinderMain.ShellObj.radius = api_helpers.mm_to_m(radius)
         self._CylinderMain.ShellObj.thk = api_helpers.mm_to_m(thickness)
@@ -988,6 +1019,7 @@ class CylStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_input(positive=dict(eff_buckling_length_factor=eff_buckling_length_factor))
         self._CylinderMain.ShellObj.k_factor = eff_buckling_length_factor
 
     def set_longitudinal_stiffener(self, hw: float = 260, tw: float = 12, bf: float = 49,
@@ -1009,6 +1041,7 @@ class CylStru():
         :type spacing: float
 
         '''
+        api_helpers.check_stiffener(hw, tw, *api_helpers.flange_dimensions(stf_type, bf, tf), spacing)
         self._CylinderMain.LongStfObj.hw = hw
         self._CylinderMain.LongStfObj.tw = tw
         bf, tf = api_helpers.flange_dimensions(stf_type, bf, tf)
@@ -1038,6 +1071,7 @@ class CylStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_stiffener(hw, tw, *api_helpers.flange_dimensions(stf_type, bf, tf), spacing)
 
 
         self._CylinderMain.RingStfObj.hw = hw
@@ -1069,6 +1103,7 @@ class CylStru():
         :return:
         :rtype:
         '''
+        api_helpers.check_stiffener(hw, tw, *api_helpers.flange_dimensions(stf_type, bf, tf), spacing)
 
         self._CylinderMain.RingFrameObj.hw = hw
         self._CylinderMain.RingFrameObj.tw = tw

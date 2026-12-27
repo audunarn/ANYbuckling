@@ -1,3 +1,5 @@
+import math
+
 FLAT_STRUCTURE_DOMAINS = (
     "Flat plate, unstiffened",
     "Flat plate, stiffened",
@@ -106,6 +108,30 @@ def normalize_domain_string(calculation_domain):
 
 def assert_choice(value, choices, label):
     assert value in choices, f"{label} must be one of: {list(choices)}"
+
+
+def check_input(finite=None, positive=None, non_negative=None):
+    """
+    Raise ValueError naming the parameter for a non-finite number, a value <= 0 in ``positive`` or a
+    value < 0 in ``non_negative``. None is not checked; it keeps the meaning given by the setter.
+    """
+    for values, is_valid, requirement in (
+            (finite, lambda value: True, "finite"),
+            (positive, lambda value: value > 0, "finite and > 0"),
+            (non_negative, lambda value: value >= 0, "finite and >= 0")):
+        for name, value in (values or {}).items():
+            if value is not None and not (math.isfinite(value) and is_valid(value)):
+                raise ValueError(f"{name} must be {requirement}, got {value!r}")
+
+
+def check_material(mat_yield, emodule, material_factor, poisson):
+    check_input(positive=dict(mat_yield=mat_yield, emodule=emodule, material_factor=material_factor))
+    if poisson is not None and not 0 <= poisson < 0.5:
+        raise ValueError(f"poisson must be in [0, 0.5), got {poisson!r}")
+
+
+def check_stiffener(hw, tw, bf, tf, spacing):
+    check_input(positive=dict(spacing=spacing), non_negative=dict(hw=hw, tw=tw, bf=bf, tf=tf))
 
 
 def cylinder_input_mode(calculation_domain):
