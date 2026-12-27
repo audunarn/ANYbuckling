@@ -464,3 +464,64 @@ def test_r3_sniped_plate_surface_on_the_stiffener_side_is_checked():
     root = end_section_stresses(panel)['root']
     exact = math.sqrt(root ** 2 + root * 300 + 300 ** 2) / 355
     assert S.solve_s3_panel(panel).ultimate_usage_factor >= exact * (1 - 1e-3)
+
+
+def beam_column_moments(panel, side, factor=1.0):
+    '''Midspan moments N e, pressure and bow of the sniped stiffener (plate compression positive).  N compresses:
+    sec, tension: sech; both from EI w'' + N w = -M0(x) with hinged ends.'''
+    sec_ = section(panel)
+    force = factor * panel.axial_stress * sec_.area
+    euler = math.pi ** 2 * E * sec_.inertia / panel.length ** 2
+    u = 0.5 * math.pi * math.sqrt(abs(force) / euler)
+    first_order = side * panel.pressure * panel.stiffener_spacing * panel.length ** 2 / 8
+    if u < 1e-6:
+        return 0.0, first_order, 0.0
+    sec = 1 / math.cos(u) if force > 0 else 1 / math.cosh(u)
+    lateral = first_order * 2 * (sec - 1) / u ** 2 * (1 if force > 0 else -1)
+    return force * sec_.z * sec, lateral, force * panel.length / 1000 / (1 - force / euler)
+
+
+SNIPED_TENSION = s3(3000, 600, 14, ('T-bar', 250, 10, 100, 15), sx=-225, p=0.16, end='Sniped')
+
+
+def test_r4_pressure_on_the_stiffener_side_adds_to_the_eccentricity_in_tension():
+    sec_ = section(SNIPED_TENSION)
+    moments = beam_column_moments(SNIPED_TENSION, -1)
+    assert moments == pytest.approx([-144.944e6, -97.751e6, -7.597e6], rel=1e-3)
+    exact = abs(-225 - sum(moments) * sec_.top / sec_.inertia) / 355  # at the applied load, stiffener edge
+    exact = max(exact, abs(-225 + sum(moments) * sec_.bottom / sec_.inertia) / 355)
+    results = {side: S.solve_s3_panel(replace(SNIPED_TENSION, pressure_side=side)).ultimate_usage_factor
+               for side in ('plate', 'stiffener', 'both')}
+    # UF as load factor from the review (independent beam-column); above 1 the section is overloaded as applied
+    assert exact > 1
+    assert results['stiffener'] >= 1.027522 * (1 - 1e-3)
+    assert results['plate'] < results['stiffener']
+    assert results['both'] == max(results.values())
+
+
+def test_r4_pressure_side_is_validated_and_does_not_change_continuous_panels():
+    assert not S.solve_s3_panel(replace(SNIPED_TENSION, pressure_side='top')).valid
+    panel = replace(SNIPED_TENSION, stiffener_boundary='Cont')
+    assert len({S.solve_s3_panel(replace(panel, pressure_side=side)).ultimate_usage_factor
+                for side in ('plate', 'stiffener', 'both')}) == 1
+
+
+def sniped_flat_panel(side):
+    from anybuckling import FlatStru
+    panel = FlatStru('Flat plate, stiffened')
+    panel.set_material(mat_yield=355, emodule=210000, material_factor=1.0, poisson=0.3)
+    panel.set_plate_geometry(spacing=600, thickness=14, span=3000)
+    panel.set_stresses(pressure=0.16, sigma_x1=-225, sigma_x2=-225, sigma_y1=0, sigma_y2=0, tau_xy=0)
+    panel.set_stiffener(hw=250, tw=10, bf=100, tf=15, stf_type='T', spacing=600)
+    panel.set_fixation_parameters()
+    panel.set_buckling_parameters(calculation_method='SemiAnalytical S3/U3', buckling_acceptance='ultimate',
+                                  stiffener_support='Sniped', **({} if side is None else {'pressure_side': side}))
+    return panel.get_buckling_results()['ultimate UF raw']
+
+
+def test_r4_flat_panel_passes_the_pressure_side():
+    direct = {side: S.solve_s3_panel(replace(SNIPED_TENSION, pressure_side=side)).ultimate_usage_factor
+              for side in ('plate', 'stiffener')}
+    assert sniped_flat_panel('plate side') == pytest.approx(direct['plate'], rel=1e-9)
+    assert sniped_flat_panel('stiffener side') == pytest.approx(direct['stiffener'], rel=1e-9)
+    assert sniped_flat_panel('both sides') == sniped_flat_panel(None) == sniped_flat_panel('stiffener side')

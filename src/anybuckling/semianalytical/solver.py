@@ -52,6 +52,7 @@ SUPPORTED_IN_PLANE_SUPPORTS = {
 }
 SUPPORTED_STIFFENER_TYPES = {"T-bar", "L-bulb", "Angle", "Flatbar"}
 SUPPORTED_STIFFENER_BOUNDARIES = {"Cont", "Sniped"}
+PRESSURE_SIDE_SIGNS = {"plate": (1.0,), "stiffener": (-1.0,), "both": (1.0, -1.0)}
 SUPPORTED_ROTATIONAL_SUPPORTS = {"SS", "CL", "FS", ""}
 # Rotational support codes are recognised but the U3 Ritz basis is simply
 # supported on every edge: "CL" (clamped) is analysed as simply supported
@@ -141,6 +142,12 @@ class S3PanelInput:
     Sec 6.8 / Fig 6-6, as in the RP-C201 path of this package).  The elastic
     buckling driver uses the RP-C201 Sec 6.8 design value; the yield checks
     use the linear distribution.
+
+    ``pressure_side`` is the side the lateral pressure acts on: ``"plate"``,
+    ``"stiffener"`` or ``"both"`` (either may occur, the worse one counts).  It
+    sets the sign of the pressure bending moment of sniped stiffeners.
+    Continuous stiffeners use the support moment on the stiffener flange for
+    every side.
     """
 
     length: float
@@ -165,6 +172,7 @@ class S3PanelInput:
     plate_corrosion_addition: float = 0.0
     web_corrosion_addition: float = 0.0
     flange_corrosion_addition: float = 0.0
+    pressure_side: str = "plate"
 
     @property
     def width(self) -> float:
@@ -1064,6 +1072,18 @@ def _anystructure_load_factor(all_structure: Any, name: str) -> float:
     return parsed
 
 
+def _s3_pressure_side(overpressure_side: str | None) -> str:
+    """Return the S3 ``pressure_side`` of an ``_overpressure_side`` setting.
+
+    A missing or unknown setting means both sides, as in the RP-C201 path.
+    """
+
+    text = (overpressure_side or "").lower()
+    return {"plate side": "plate", "plate": "plate", "stiffener side": "stiffener", "stiffener": "stiffener"}.get(
+        text, "both"
+    )
+
+
 def _anystructure_overpressure_side(all_structure: Any) -> str | None:
     try:
         value = getattr(all_structure, "_overpressure_side")
@@ -1080,9 +1100,9 @@ def anystructure_adapter_diagnostics(calc_object: Any, lat_press: float = 0.0) -
 
     The RP-C201 path multiplies every in-plane stress by ``_stress_load_factor``
     and the lateral pressure by ``_lat_load_factor``; the SemiAnalytical
-    adapter applies the same factors.  The reduced S3/U3 model applies lateral
-    pressure as one fixed load acting on the plate side, so the AllStructure
-    ``_overpressure_side`` setting cannot be represented and is recorded only.
+    adapter applies the same factors.  The ``_overpressure_side`` setting is
+    used for sniped stiffeners; continuous stiffeners and unstiffened plates
+    give the same result for every side.
     """
 
     all_structure = calc_object[0] if isinstance(calc_object, (list, tuple)) else calc_object
@@ -1093,21 +1113,17 @@ def anystructure_adapter_diagnostics(calc_object: Any, lat_press: float = 0.0) -
     notes = [
         "in-plane stresses are multiplied by the AllStructure stress load factor and the lateral "
         "pressure by the pressure load factor, as in the DNV-RP-C201 path",
-        "lateral pressure is applied on the plate side only: the reduced S3/U3 model has a single "
-        "fixed pressure load and does not evaluate the overpressure side setting",
+        "the overpressure side (plate side, stiffener side or both sides) sets the sign of the pressure "
+        "moment of sniped stiffeners; continuous stiffeners are checked for the support moment on the "
+        "stiffener flange whatever the side",
     ]
-    if pressure_side is not None and pressure_side.lower() not in {"plate side", "plate"}:
-        notes.append(
-            f"overpressure side '{pressure_side}' is not modelled by SemiAnalytical S3/U3; "
-            "pressure acting on the stiffener side is not checked"
-        )
     return {
         "stress_load_factor": stress_factor,
         "pressure_load_factor": pressure_factor,
         "unfactored_lateral_pressure_kpa": unfactored_kpa,
         "design_lateral_pressure_mpa": unfactored_kpa * pressure_factor / 1000.0,
         "overpressure_side": pressure_side,
-        "pressure_side_modelled": "plate side",
+        "pressure_side_modelled": _s3_pressure_side(pressure_side),
         "notes": notes,
     }
 
@@ -1190,6 +1206,7 @@ def anystructure_panel_inputs(
                         plate_corrosion_addition=plate_corrosion,
                         web_corrosion_addition=stiffener_corrosion,
                         flange_corrosion_addition=stiffener_corrosion,
+                        pressure_side=_s3_pressure_side(_anystructure_overpressure_side(all_structure)),
                     ),
                 )
             )
@@ -2674,6 +2691,8 @@ def collect_s3_validation_reasons(panel: S3PanelInput, config: S3SolverConfig) -
         reasons.append("unsupported-stiffener-type")
     if panel.stiffener_boundary not in SUPPORTED_STIFFENER_BOUNDARIES:
         reasons.append("unsupported-stiffener-boundary")
+    if panel.pressure_side not in PRESSURE_SIDE_SIGNS:
+        reasons.append("unsupported-pressure-side")
     if panel.in_plane_support not in SUPPORTED_IN_PLANE_SUPPORTS:
         reasons.append("unsupported-in-plane-support")
     if panel.width > EPS:
@@ -6028,7 +6047,8 @@ def _sniped_stiffener_moments(
       the global elastic factor (``N / N_E`` under axial load alone);
     * the bow ``w0 = L / 1000`` in either direction, ``N_E w0 r / (1 - r)``.
 
-    Lateral pressure acts on the plate side.
+    Lateral pressure on the plate side bends the span so that the plate is
+    compressed; on the stiffener side the pressure moment changes sign.
     """
 
     eccentricity = float(stiffener_section.centroid_from_plate_midplane)
@@ -6075,8 +6095,8 @@ def _sniped_stiffener_yield_ratios(
     midspan sections of the beam-column of :func:`_sniped_stiffener_moments`:
     the free edge and the root of the stiffener and, with the transverse and
     shear stress, both plate surfaces.  Midspan is checked with both bow
-    directions, and with and without the lateral pressure, so that no load
-    relieves another that may be absent.
+    directions, and with and without the lateral pressure (on
+    ``pressure_side``), so that no load relieves another that may be absent.
     """
 
     moments = _sniped_stiffener_moments(
@@ -6112,8 +6132,11 @@ def _sniped_stiffener_yield_ratios(
     ]
     # The membrane stress shed by the plate field may add to the axial stress,
     # but it is not credited as a relief.
+    pressure_moments = {0.0} | {
+        sign * moments["pressure_midspan"] for sign in PRESSURE_SIDE_SIGNS[panel.pressure_side]
+    }
     for axial_stress in {end_axial_stress, effective_axial_stress}:
-        for pressure_moment in {0.0, moments["pressure_midspan"]}:
+        for pressure_moment in pressure_moments:
             for bow_moment in {moments["bow_midspan"], -moments["bow_midspan"]}:
                 sections.append(
                     (
