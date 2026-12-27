@@ -15,7 +15,7 @@ import math
 from dataclasses import dataclass, field
 
 from . import critical
-from ._input import MemberInputError, choice, flag, number, positive
+from ._input import MemberInputError, choice, flag, number
 from .sections import HOT_FINISHED, MemberSection
 
 EDITION = 'EN 1993-1-1:2005'
@@ -74,13 +74,13 @@ def reduction_factor(slenderness, curve):
 
 def buckling_curves(section, s460, thick_box_welds):
     '''Table 6.2: curves for buckling about y and about z.'''
-    s, thin = section, section.tf <= 0.040 * (1 + _CLOSE)
+    s, thin = section, section.tf <= 0.040
     if s.kind == 'rolled I':
-        if s.h / s.b > 1.2 * (1 + _CLOSE):
+        if s.h / s.b > 1.2 * (1 + _CLOSE):         # rounding goes to the more severe row
             if thin:
                 return ('a0', 'a0') if s460 else ('a', 'b')
             return ('a', 'a') if s460 else ('b', 'c')       # above 100 mm is not in the table: check_ec3 refuses it
-        if s.tf <= 0.100 * (1 + _CLOSE):
+        if s.tf <= 0.100:
             return ('a', 'a') if s460 else ('b', 'c')
         return ('c', 'c') if s460 else ('d', 'd')
     if s.kind == 'welded I':
@@ -96,7 +96,7 @@ def buckling_curves(section, s460, thick_box_welds):
 
 def ltb_curve(section, method):
     '''Table 6.4 for the general method and Table 6.5 for rolled and equivalent welded sections.'''
-    slender = section.h / section.b > 2 * (1 + _CLOSE)
+    slender = section.h / section.b > 2
     if method == GENERAL:
         if not section.is_i:
             return 'd'
@@ -234,22 +234,18 @@ def _cross_section_factor(section, plastic, f, N, My, Mz):
     return high
 
 
-def _tube_moment(My, Mz, qz, length):
+def _tube_moment(My, Mz, qz, length, largest):
     '''
     Equivalent moment of a round tube: Cm times the largest moment, in the direction in which it is largest. A tube has
-    no axes of its own, so each direction is a case of bending in one plane.
+    no axes of its own, so each direction is a case of bending in one plane. largest is the largest resultant moment.
     '''
-    def one(c, s):
-        a, b = c * My[0] + s * Mz[0], c * My[1] + s * Mz[1]
-        middle = (a + b) / 2 + c * qz * length ** 2 / 8
-        return equivalent_moment_factor(a, b, middle) * _largest(a, b, c * qz, length)[1]
-    if My == (0, 0) and qz == 0:
-        return one(0.0, 1.0)
+    if qz == 0:
+        # Table B.3 for one plane is the largest of 0.6 M1 + 0.4 M2, 0.4 M1 + 0.6 M2, 0.4 M1 and 0.4 M2 with either
+        # sign. Over all directions each of them reaches the length of its vector
+        return max(math.hypot(a * My[0] + b * My[1], a * Mz[0] + b * Mz[1]) for a, b in ((0.6, 0.4), (0.4, 0.6), (0.4, 0), (0, 0.4)))
     if Mz == (0, 0):
-        return one(1.0, 0.0)
-    step = math.radians(0.5)
-    # A moment in a direction between two steps is at most this much larger than at the nearest step
-    return max(one(math.cos(i * step), math.sin(i * step)) for i in range(360)) / math.cos(step / 2)
+        return equivalent_moment_factor(*My, (My[0] + My[1]) / 2 + qz * length ** 2 / 8) * largest
+    return largest              # Cm is never above 1.0
 
 
 def _largest(start, end, q, length):
@@ -261,6 +257,38 @@ def _largest(start, end, q, length):
             values.append(start * (1 - x) + end * x + q * length ** 2 * x * (1 - x) / 2)
     low = 0.0 if min(values) <= 0 <= max(values) else min(map(abs, values))
     return low, max(map(abs, values))
+
+
+def _shear_lag(half_width, start, end, q, length):
+    '''
+    Factor on the flange area for shear lag: EN 1993-1-5 Table 3.1 for hogging, which is the lower one, with (3.5).
+    The effective length is twice the distance from the largest moment to the nearest zero of the diagram, which is
+    continued beyond an end if it is not zero within the member.
+    '''
+    large = _largest(start, end, q, length)[1]
+    if large == 0:
+        return 1.0
+    # moment / large = a x^2 + b x + c, with x from 0 to 1
+    a, c = -q * length ** 2 / 2 / large, start / large
+    b = end / large - c - a
+    zeros, peaks = [], [(x, value) for x, value in ((0.0, c), (1.0, end / large)) if abs(value) >= 1 - 1e-9]
+    if a == 0:
+        zeros = [-c / b] if b != 0 else []
+    else:
+        if 0 < -b / (2 * a) < 1:
+            peaks.append((-b / (2 * a), c - b * b / (4 * a)))
+        root = b * b - 4 * a * c
+        if root >= 0:
+            half = -(b + math.copysign(math.sqrt(root), b)) / 2
+            zeros = [half / a] + ([c / half] if half != 0 else [])
+    # From a peak at an end only the zeros on the side of the member count
+    distance = min((abs(z - x) for x, value in peaks if abs(value) >= 1 - 1e-9 for z in zeros
+                    if not (x == 0 and z < 0 or x == 1 and z > 1)), default=math.inf)
+    k = half_width / (2 * distance * length)
+    if k <= 0.02:
+        return 1.0
+    beta = 1 / (1 + 6 * (k - 1 / (2500 * k)) + 1.6 * k ** 2) if k <= 0.7 else 1 / (8.6 * k)
+    return max(beta, beta ** k)
 
 
 def _shear_refusals(section, fy, f, Vy, Vz):
@@ -316,9 +344,9 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         raise MemberInputError('section must be a MemberSection')
     if not isinstance(national, NationalValues):
         raise MemberInputError('national must be NationalValues')
-    s, fy, L = section, number(fy, 'fy [Pa]', 100e6, 2000e6), positive(length, 'length [m]', 1000.0)
-    lengths = {'y': positive(buckling_length_y, 'buckling_length_y [m]'), 'z': positive(buckling_length_z, 'buckling_length_z [m]'),
-               't': positive(buckling_length_t, 'buckling_length_t [m]')}
+    s, fy, L = section, number(fy, 'fy [Pa]', 100e6, 2000e6), number(length, 'length [m]', 0.01, 1000.0)
+    lengths = {axis: number(value, f'buckling_length_{axis} [m]', 0.001, 1e6)
+               for axis, value in (('y', buckling_length_y), ('z', buckling_length_z), ('t', buckling_length_t))}
     N, qz, (My1, My2), (Mz1, Mz2) = number(N, 'N [N]', -_LARGEST, _LARGEST), number(qz, 'qz [N/m]', -_LARGEST, _LARGEST), _pair(My, 'My'), _pair(Mz, 'Mz')
     held = flag(torsionally_restrained, 'torsionally_restrained')
     flag(s460, 's460')
@@ -335,6 +363,7 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     # Largest moments and shear forces
     middle = (My1 + My2) / 2 + qz * L ** 2 / 8
     (My_min, My_max), Mz_max = _largest(My1, My2, qz, L), max(abs(Mz1), abs(Mz2))
+    My_gross = My_max
     Vz, Vy = abs(My2 - My1) / L + abs(qz) * L / 2, abs(Mz2 - Mz1) / L
     compression = max(0.0, -N)
 
@@ -348,17 +377,22 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
                         'supports between the ends are not covered')
     if s.kind == 'T' and (My_max > 0 or Mz_max > 0 or qz != 0):
         refusals.append('A T-section is covered for axial force only')
-    if s.kind == 'rolled I' and s.h / s.b > 1.2 * (1 + _CLOSE) and s.tf > 0.100 * (1 + _CLOSE):
+    if s.kind == 'rolled I' and s.h / s.b > 1.2 * (1 + _CLOSE) and s.tf > 0.100:
         refusals.append('Table 6.2 gives no buckling curve for a rolled section with h/b > 1.2 and flanges above 100 mm')
     if not held and s.kind in ('rolled I', 'welded I', 'welded box') and Mz_max > 0 and s.Iz > s.Iy * (1 + _CLOSE):
         refusals.append('z is the strong axis of this section: lateral-torsional buckling is covered for My only')
-    if qz != 0 and bends_sideways and abs(load_height) > s.h:
+    if qz != 0 and bends_sideways and abs(load_height) > s.h / 2 * (1 + _CLOSE):
         refusals.append('load_height is outside the section: a load on a separate part above or below is not covered')
     # The class must hold along the whole member. The web is worst where My is smallest, other parts where it is largest
     section_class = max(_section_class(s, fy, compression, moment, Mz_max) for moment in (My_min, My_max))
     if section_class == 4:
         refusals.append('The section is class 4 somewhere along the member, for a web usually where My is smallest: '
                         'local buckling reduces the resistance (5.5.2)')
+    if My_max > 0 and (s.is_i or s.kind == 'welded box'):
+        hw, webs = s.h - 2 * s.tf, 1 if s.is_i else 2
+        k = 0.4 if section_class <= 2 else 0.55
+        if hw / s.tw > k * E / fy * math.sqrt(webs * hw * s.tw / (s.b * s.tf)):
+            refusals.append('The web is too thin to hold the compression flange in place: EN 1993-1-5 (8.1)')
     if s.kind != 'T':
         refusals += _shear_refusals(s, fy, fy / national.gamma_M0, Vy, Vz)
     if ltb_method == ROLLED and not s.is_i:
@@ -370,6 +404,12 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     plastic = section_class <= 2 and s.Wpl_y is not None
     Wy, Wz = (s.Wpl_y, s.Wpl_z) if plastic else (s.Wel_y, s.Wel_z)
     f1 = fy / national.gamma_M1
+    # 6.2.2.3: shear lag reduces the flange area. Reducing the whole section modulus instead is on the safe side
+    if s.is_i or s.kind == 'welded box':
+        lag_y = _shear_lag(s.b / 2, My1, My2, qz, L)
+        lag_z = _shear_lag(s.h / 2, Mz1, Mz2, 0.0, L) if s.kind == 'welded box' else 1.0
+        steps['shear lag y'], steps['shear lag z'] = lag_y, lag_z
+        My_max, Mz_max = My_max / lag_y, Mz_max / lag_z
     checks = {'cross-section': _cross_section_factor(s, plastic, fy / national.gamma_M0, abs(N), My_max, Mz_max)}
 
     # 6.3.1: axial compression
@@ -394,7 +434,7 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     chi_lt = 1.0
     if bends_sideways and My_max > 0:
         factor = critical.lateral_torsional_factor(E, G, s.Iz, s.It, s.Iw, L, My1, My2, qz, load_height or 0.0)
-        slender_lt = math.sqrt(Wy * fy / (factor * My_max))
+        slender_lt = math.sqrt(Wy * fy / (factor * My_gross))
         curve = ltb_curve(s, ltb_method)
         if ltb_method == GENERAL:
             chi_lt = reduction_factor(slender_lt, curve)
@@ -406,7 +446,7 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
             elif My1 == My2 == 0:
                 correction = 0.94
             chi_lt = _ltb_factor_rolled(slender_lt, curve, correction, national)
-        steps['critical moment'], steps['slenderness LT'] = factor * My_max, slender_lt
+        steps['critical moment'], steps['slenderness LT'] = factor * My_gross, slender_lt
         checks['lateral-torsional buckling'] = My_max / (chi_lt * Wy * f1)
     steps['chi LT'] = chi_lt
 
@@ -417,7 +457,7 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
                  'the worst direction',)
         worst = max(usage['y'], usage['z'])
         kyy = _interaction_factors(s, plastic, False, (max(slenderness.values()),) * 2, (worst, worst), (1.0, 1.0, 1.0))[0]
-        moment = _tube_moment((My1, My2), (Mz1, Mz2), qz, L)
+        moment = _tube_moment((My1, My2), (Mz1, Mz2), qz, L, math.hypot(My_max, Mz_max))
         steps.update({'Cm M': moment, 'kyy/Cmy': kyy})
         checks['beam-column (6.61)'] = worst + kyy * moment / (Wy * f1)
     elif compression and (My_max > 0 or Mz_max > 0):

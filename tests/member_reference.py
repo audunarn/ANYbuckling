@@ -47,32 +47,35 @@ def eigen_factor(E, G, Iy, Iz, It, Iw, L, A=1.0, compression=0.0, z0=0.0, moment
     return 1 / mu[-1]
 
 
-def _torsion_fd(h, b, tw, tf, r, d):
-    ny, nz, hi = round(b / 2 / d), round(h / 2 / d), h / 2 - tf
-    Y, Z = np.meshgrid(np.arange(ny + 1) * d, np.arange(nz + 1) * d, indexing='ij')
-    e = 1e-9
-    inside = (Y < tw / 2 - e) | (Z > hi + e)
-    inside |= ((Y < tw / 2 + r) & (Y >= tw / 2 - e) & (Z > hi - r) & (Z <= hi + e)
-               & ((Y - tw / 2 - r) ** 2 + (Z - hi + r) ** 2 > r * r + e))
-    inside &= (Y < b / 2 - e) & (Z < h / 2 - e)
-    index = -np.ones(inside.shape, int)
-    index[inside] = np.arange(inside.sum())
-    I, J = np.nonzero(inside)
-    n, rows, cols = len(I), [np.arange(len(I))], [np.arange(len(I))]
-    for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        k = index[abs(I + di), abs(J + dj)]
-        rows.append(index[I, J][k >= 0])
-        cols.append(k[k >= 0])
-    rows, cols = np.concatenate(rows), np.concatenate(cols)
-    values = np.where(np.arange(len(rows)) < n, 4.0, -1.0)
-    phi = spl.spsolve(sp.coo_matrix((values, (rows, cols)), (n, n)).tocsc(), np.full(n, 2 * d * d))
-    weight = np.where(I == 0, .5, 1) * np.where(J == 0, .5, 1)
-    return 8 * (phi * weight).sum() * d * d
-
-
 def torsion_constant_fd(h, b, tw, tf, r, d):
-    '''Two grids, extrapolated. Every dimension (and tw/2, h/2, b/2) must be a multiple of ``d``.'''
-    return 2 * _torsion_fd(h, b, tw, tf, r, d / 2) - _torsion_fd(h, b, tw, tf, r, d)
+    """
+    Finite differences on a quarter of the section, with the true position of the root fillet between the grid points
+    (Shortley-Weller), so that the error falls with d squared. h/2, b/2, tw/2 and tf must be multiples of ``d``.
+    """
+    ny, nz, hi = round(b / 2 / d), round(h / 2 / d), h / 2 - tf
+    yc, zc, e = tw / 2 + r, hi - r, 1e-9 * d
+    Y, Z = np.meshgrid(np.arange(ny + 1) * d, np.arange(nz + 1) * d, indexing='ij')
+    inside = (Y < tw / 2 - e) | (Z > hi + e)
+    inside |= (Y < yc - e) & (Z > zc + e) & ((Y - yc) ** 2 + (Z - zc) ** 2 > (r + e) ** 2)
+    inside &= (Y < b / 2 - e) & (Z < h / 2 - e)
+    I, J = np.nonzero(inside)
+    n, y, z = len(I), I * d, J * d
+    index = -np.ones(inside.shape, int)
+    index[inside] = np.arange(n)
+    right, left, up, down = (np.full(n, float(d)) for _ in range(4))
+    k = (index[np.minimum(I + 1, ny), J] < 0) & (z > zc + e) & (z < hi - e)
+    right[k] = np.minimum(d, yc - np.sqrt(np.maximum(r ** 2 - (z[k] - zc) ** 2, 0)) - y[k])
+    k = (index[I, abs(J - 1)] < 0) & (y > tw / 2 + e) & (y < yc - e)
+    down[k] = np.minimum(d, z[k] - zc - np.sqrt(np.maximum(r ** 2 - (y[k] - yc) ** 2, 0)))
+    rows, columns, values = [np.arange(n)], [np.arange(n)], [2 / (right * left) + 2 / (up * down)]
+    for di, dj, own, other in ((1, 0, right, left), (-1, 0, left, right), (0, 1, up, down), (0, -1, down, up)):
+        k = index[abs(I + di), abs(J + dj)]
+        rows.append(np.arange(n)[k >= 0])
+        columns.append(k[k >= 0])
+        values.append(-(2 / (own * (own + other)))[k >= 0])
+    matrix = sp.csc_matrix((np.concatenate(values), (np.concatenate(rows), np.concatenate(columns))), (n, n))
+    phi = spl.spsolve(matrix, np.full(n, 2.0))
+    return 8 * d ** 2 * (phi * np.where(I == 0, .5, 1) * np.where(J == 0, .5, 1)).sum()
 
 
 def box_torsion_constant_fd(h, b, tw, tf, d):

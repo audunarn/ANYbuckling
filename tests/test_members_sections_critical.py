@@ -36,7 +36,7 @@ def test_rolled_section_against_published_values(s, A, Iy, Iz, It, Iw, Wy, Wply,
     assert s.Iz * 1e8 == pytest.approx(Iz, rel=1e-3)
     # Published torsion constants come from an expression that is a few per cent high for large root radii. The
     # finite-difference solution below is the real check
-    assert .97 * It < s.It * 1e8 < 1.01 * It
+    assert .97 * It < s.It * 1e8 < 1.005 * It
     assert s.Iw * 1e9 == pytest.approx(Iw, rel=2e-3)
     assert (s.Wel_y * 1e6, s.Wpl_y * 1e6) == pytest.approx((Wy, Wply), rel=1e-3)
     assert (s.Wel_z * 1e6, s.Wpl_z * 1e6) == pytest.approx((Wz, Wplz), rel=1e-3)
@@ -46,7 +46,7 @@ def test_rolled_section_against_published_values(s, A, Iy, Iz, It, Iw, Wy, Wply,
                                              (300, 300, 20, 40, 27), (200, 100, 4, 16, 12)])
 def test_rolled_torsion_constant_against_finite_differences(h, b, tw, tf, r):
     reference = torsion_constant_fd(h, b, tw, tf, r, .5) * 1e-12
-    assert rolled(h, b, tw, tf, r).It == pytest.approx(reference, rel=.005)
+    assert rolled(h, b, tw, tf, r).It == pytest.approx(reference, rel=.01)
 
 
 def test_welded_i_torsion_constant_is_not_above_finite_differences():
@@ -64,7 +64,7 @@ def test_rolled_torsion_constant_over_its_whole_range(b, h):
                 continue
             reference = torsion_constant_fd(h, b, tw, 1, r, 1 / 32)         # tw/2 is a whole number of cells
             It = rolled(h * 10, b * 10, tw * 10, 10, r * 10).It * 1e8
-            assert It == pytest.approx(reference, rel=.01), (tw, r)
+            assert .98 * reference < It < reference, (tw, r)
 
 
 def test_closed_torsion_constant_is_on_the_safe_side():

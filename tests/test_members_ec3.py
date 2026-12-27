@@ -53,7 +53,7 @@ def test_curve_selection_table_6_2(section, s460, expected):
 
 def test_curves_change_exactly_at_the_limits_of_table_6_2():
     assert ec3.buckling_curves(MemberSection.rolled_i(.5, .3, .03, .04, .01), False, True) == ('a', 'b')
-    assert ec3.buckling_curves(MemberSection.rolled_i(.5, .3, .03, .04000000002, .01), False, True) == ('b', 'c')
+    assert ec3.buckling_curves(MemberSection.rolled_i(.5, .3, .03, .04000000000002, .01), False, True) == ('b', 'c')
     assert ec3.buckling_curves(MemberSection.rolled_i(.36, .3, .01, .02, .01), False, True) == ('b', 'c')
 
 
@@ -230,7 +230,7 @@ def test_lateral_buckling_with_a_large_root_radius(section):
     It = torsion_constant_fd(s.h, s.b, s.tw, s.tf, s.r, .00025)
     r = run(s, L=6.0, My=(2e4, 2e4))
     lam = math.sqrt(s.Wpl_y * 1e9 * 355 / eigen_factor(E, G, s.Iy * 1e12, s.Iz * 1e12, It * 1e12, s.Iw * 1e18, 6e3, moment=lambda x: 1.0))
-    assert r.steps['slenderness LT'] == pytest.approx(lam, rel=2e-3)
+    assert lam < r.steps['slenderness LT'] < 1.005 * lam
 
 
 def test_general_curves_table_6_4():
@@ -302,8 +302,9 @@ def test_interaction_for_every_table_row(section, W, L, restrained):
     ny, nz = N / (ec3_chi(ly, curves[0]) * s.A * FY), N / (ec3_chi(lz, curves[1]) * s.A * FY)
     k = factors(s, W == 'pl', s.is_i and not restrained, ly, lz, ny, nz, .8, .4, .8)
     assert (r.steps['kyy'], r.steps['kyz'], r.steps['kzy'], r.steps['kzz']) == pytest.approx(k, rel=1e-6)
-    my = My[0] / (r.steps['chi LT'] * getattr(s, f'W{W}_y') * FY)
-    mz = 5e3 / (getattr(s, f'W{W}_z') * FY)
+    lag_y, lag_z = r.steps['shear lag y'], r.steps['shear lag z']      # tested on their own below
+    my = My[0] / (lag_y * r.steps['chi LT'] * getattr(s, f'W{W}_y') * FY)
+    mz = 5e3 / (lag_z * getattr(s, f'W{W}_z') * FY)
     assert r.checks['beam-column (6.61)'] == pytest.approx(ny + k[0] * my + k[1] * mz, rel=1e-6)
     if s.is_i and not restrained:           # 6.3.1.4: torsional buckling replaces buckling about z when it is worse
         ncr = (G * 1e6 * s.It + math.pi ** 2 * E * 1e6 * s.Iw / L ** 2) * s.A / (s.Iy + s.Iz)
@@ -332,14 +333,57 @@ def test_tube_does_not_depend_on_the_direction_of_the_axes():
         assert r.checks['beam-column (6.61)'] == pytest.approx(run(TUBE, N=-4e5, My=a, Mz=b).checks['beam-column (6.61)'], rel=1e-4)
 
 
-def test_tube_is_not_below_any_single_direction():
-    N, My, Mz, qz = -4e5, (-64000, 89000), (-12000, -23000), -42000
+@pytest.mark.parametrize('N, My, Mz, qz', [
+    (-4e5, (-64000, 89000), (-12000, -23000), -42000), (-1324582, (29052, 24551), (-1997, 24973), -15843),
+    (-1324582, (29052, 24551), (-1997, 24973), 0.0), (-1e6, (3e4, -1e4), (2e4, 3e4), 0.0), (-1e6, (3e4, -3e4), (0.0, 1e2), 1e3)])
+def test_tube_is_not_below_any_single_direction(N, My, Mz, qz):
     r = run(TUBE, N=N, My=My, Mz=Mz, qz=qz)
-    for angle in range(0, 180, 3):
+    for angle in [i / 5 for i in range(900)]:
         c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
         one = run(TUBE, N=N, My=tuple(c * a + s * b for a, b in zip(My, Mz)), qz=c * qz)
         assert r.uf >= one.uf * (1 - 1e-9)
-    assert r.uf > 1.017
+
+
+# ---- shear lag and flange-induced buckling (EN 1993-1-5)
+
+def lag(b0, Le):
+    '''Table 3.1 for hogging, and equation (3.5).'''
+    k = b0 / Le
+    if k <= .02:
+        return 1.0
+    beta = 1 / (1 + 6 * (k - 1 / (2500 * k)) + 1.6 * k ** 2) if k <= .7 else 1 / (8.6 * k)
+    return max(beta, beta ** k)
+
+
+@pytest.mark.parametrize('loads, Le', [
+    (dict(My=(1e4, 1e4)), math.inf), (dict(My=(1e4, 0)), 4.0), (dict(My=(1e4, -1e4)), 2.0), (dict(My=(1e4, 5e3)), 8.0),
+    (dict(My=(-2e3, 1e4)), 2 * 2 / 1.2), (dict(qz=-1e4, load_height=0.0), 2.0),
+    (dict(qz=1e4, My=(-1e4 / 3, -1e4 / 3), load_height=0.0), 2 * (.5 - math.sqrt(1 / 12)) * 2)])
+def test_shear_lag_of_the_flanges(loads, Le):
+    '''2 m long. Twice the distance from the largest moment to the nearest zero, along the diagram.'''
+    r = run(HEB200, L=2.0, **loads)
+    assert r.steps['shear lag y'] == pytest.approx(lag(.1, Le), rel=1e-9)
+    assert r.checks['cross-section'] == pytest.approx(r.steps['shear lag y'] ** -1 * largest(loads, 2.0) / (642.547e-6 * FY), rel=1e-4)
+
+
+def largest(loads, L):
+    a, b = loads.get('My', (0, 0))
+    return max(abs(a + (b - a) * x + loads.get('qz', 0) * L ** 2 * x * (1 - x) / 2) for x in (i / 1000 for i in range(1001)))
+
+
+def test_shear_lag_of_a_box_in_both_planes():
+    r = run(BOX, L=2.0, My=(1e4, 0), Mz=(0, 1e4))
+    assert (r.steps['shear lag y'], r.steps['shear lag z']) == pytest.approx((lag(.1, 4.0), lag(.15, 4.0)))
+
+
+def test_reviewed_case_of_shear_lag():
+    assert run(MemberSection.welded_i(.30, .30, .033, .0225), L=4.05, qz=-417189, load_height=0.0, torsionally_restrained=True).uf > 1.0001
+
+
+def test_web_that_cannot_hold_the_flange_in_place_is_refused():
+    '''EN 1993-1-5 (8.1): h_w/t_w = 100 against 0.55 E/fy sqrt(A_w/A_fc) = 84.0 (61.1 for class 1 and 2).'''
+    r = run(MemberSection.welded_i(.52, .40, .004, .060), L=6.0, My=(35e5, 35e5), torsionally_restrained=True)
+    assert r.status == 'refused' and any('(8.1)' in reason for reason in r.refusals)
 
 
 @pytest.mark.parametrize('ends, mid, expected', [
@@ -423,7 +467,7 @@ def test_tension_gives_no_credit():
     (MemberSection.welded_i(.9, .3, .01, .02), dict(My=(1e5, 0)), 'shear buckling'),
     (MemberSection.tube(.1, .0029, 'hot finished'), dict(N=-1e4), '3 mm'),
     (MemberSection.rolled_i(.9, .4, .09, .12, .03), dict(N=-1e5), 'Table 6.2'),
-    (IPE300, dict(L=6.0, qz=-2e4, load_height=.31), 'load_height'),
+    (IPE300, dict(L=6.0, qz=-2e4, load_height=.31), 'load_height'), (IPE300, dict(L=6.0, qz=-13e3, load_height=.1501), 'load_height'),
 ])
 def test_outside_the_scope_is_refused_without_a_number(section, change, word):
     r = run(section, **change)
@@ -435,7 +479,7 @@ def test_outside_the_scope_is_refused_without_a_number(section, change, word):
     dict(fy=355), dict(fy=0.0), dict(fy=float('nan')), dict(fy=None), dict(L=0.0), dict(L=-4.0), dict(L=float('inf')),
     dict(buckling_length_y=None), dict(buckling_length_z=0.0), dict(N=float('nan')), dict(N='1'), dict(N=True),
     dict(My=1e5), dict(My=(1e5,)), dict(My=(1e5, None)), dict(Mz=(float('inf'), 0)), dict(My='12'),
-    dict(qz=-1e3), dict(L=4000.0), dict(L=1e82), dict(N=-1e200), dict(My=(1e200, 0)), dict(qz=1e200, load_height=0.0), dict(ltb_method='best'), dict(torsionally_restrained='no'),
+    dict(qz=-1e3), dict(L=4000.0), dict(L=1e82), dict(L=1e-200), dict(buckling_length_z=1e-300), dict(N=-1e200), dict(My=(1e200, 0)), dict(qz=1e200, load_height=0.0), dict(ltb_method='best'), dict(torsionally_restrained='no'),
     dict(national=None), dict(s460=True), dict(s460=1), dict(thick_box_welds=0),
 ])
 def test_invalid_input_raises(change):

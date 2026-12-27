@@ -6,7 +6,7 @@ member; use DNV-RP-C201 for that.
 
 The text used is a print of BS EN 1993-1-1:2005 with the corrigenda of February 2006 and March 2009. Every equation and
 table value in the code was compared with the page image, not with extracted text. Amendment A1:2014, EN 1993-1-1:2022
-and the national annexes were not available. The defaults are the recommended values; national values are entered with
+and the national annexes were not available. Two rules are taken from the same print of EN 1993-1-5:2006. The defaults are the recommended values; national values are entered with
 `NationalValues`.
 
 ## Clauses
@@ -28,6 +28,8 @@ The last column is the printed page number of the standard.
 | Lateral-torsional buckling, rolled or equivalent welded | 6.3.2.3 (6.57), (6.58); Tables 6.5, 6.6 | 62-63 |
 | Bending and axial compression | 6.3.3 (6.61), (6.62) | 64-65 |
 | Interaction factors, method 2 | Annex B, Tables B.1-B.3 | 79-80 |
+| Shear lag | 6.2.2.3; EN 1993-1-5 3.1, Table 3.1, (3.5) | 47; 9, 10, 13 |
+| Flange-induced buckling of the web | EN 1993-1-5 8 (8.1) | 29 |
 
 ## Covered, and refused
 
@@ -36,10 +38,15 @@ about both axes and a uniform load along z; T-sections with axial force only.
 
 Refused with a reason and without a usage factor: class 4 sections; T-sections in bending; yield strength above
 460 MPa; plates below 3 mm; buckling lengths outside 0.5 to 1.0 times the length (sway, supports between the ends);
-shear above half the plastic resistance; webs that need a shear buckling check; rolled sections outside Table 6.2;
+shear above half the plastic resistance; webs that need a shear buckling check; webs too
+thin to hold the compression flange in place; rolled sections outside Table 6.2;
 bending about z when z is the strong axis; a load height outside the section.
 
-The input cannot describe concentrated loads, tapered members, holes or joints. They are not covered.
+Input that is malformed raises `MemberInputError`. So do sections outside the range in which the section constants are
+verified (the constructors say which), members shorter than 0.01 m or longer than 1000 m, and forces above 1e12.
+
+The input cannot describe concentrated loads, loads that twist the member, tapered members, holes or joints. They are
+not covered, and neither is the web at supports and other points where a force is introduced.
 
 ## Choices where the standard leaves room
 
@@ -52,9 +59,14 @@ The input cannot describe concentrated loads, tapered members, holes or joints. 
   tabulated factors.
 * For an I-section, the first term of (6.62) uses the more severe of buckling about z and torsional buckling.
 * Annex B has no row for round tubes. The factors for rectangular hollow sections are used, and the result says so. A tube
-  has no axes of its own, so moments about y and z are checked in the direction where they are worst.
+  has no axes of its own, so moments about y and z are checked in the direction where they are worst. With a distributed load and
+  moments about both axes, Cm is 1.0.
+* Shear lag in I-sections and boxes reduces the whole section modulus instead of the flange area, with the lower factor
+  of Table 3.1 (hogging). The effective length is twice the distance from the largest moment to the nearest zero of
+  the moment diagram. The factor is 1.0 when half the flange width is at most 1/50 of that length.
 * The torsion constant of rolled sections uses own finite-difference results for the junction of web and flange. It is
-  up to a few per cent below published tables, whose usual expression is too high for large root radii.
+  0 to 2 % below the exact value, and up to 3 % below published tables, whose usual expression is too high for large
+  root radii. For the other sections it is also on the low side.
 * Tension gives no credit in the lateral-torsional check.
 
 ## Verification
@@ -63,10 +75,11 @@ The input cannot describe concentrated loads, tapered members, holes or joints. 
   critical loads against a finite-element eigenvalue.
 * `tests/test_members_ec3.py`: every curve, class limit, interaction factor and refusal, with separate arithmetic.
 * `docs/review/checks/verify_members_ec3.py`: a second-order plastic column model with residual stresses and a bow of
-  L/1000. 324 cases, of which 60 are refused as class 4. For members that fail by buckling, the usage
-  factor at the failure load of the model lies between 0.98 and 1.58, so the standard is mostly on the safe side.
+  L/1000. 324 cases, of which 60 are refused as class 4. For members that fail by buckling, the
+  largest of the usage factors for the plane of bending lies between 0.98 and 1.59 at the failure load of the model, so the standard is mostly on the safe side.
 * Equations (6.36) to (6.40) give no reduction of the plastic moment for a small axial force. At a fixed axial force
-  they allow up to 8 % more than the exact plastic moment (rectangular box, N/Npl = 0.25). This is a property of the standard, and the code follows it.
+  they allow up to 8 % more than the exact plastic moment in the sections of the script (box 300 x 200 x 12,
+  N/Npl = 0.25), and nearly 9 % in a square box. This is a property of the standard, and the code follows it.
 
 Not verified: the lateral-torsional buckling **resistance** against a non-linear shell model. Only its critical
 moments are verified independently.

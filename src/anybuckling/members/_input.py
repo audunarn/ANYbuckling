@@ -4,7 +4,7 @@ import numbers
 
 
 class MemberInputError(ValueError):
-    '''Input that is missing, not a finite number, or physically impossible. No result is calculated.'''
+    '''Input that is missing, not a finite number, physically impossible, or a section outside the verified range.'''
 
 
 def number(value, name, low=None, high=None, strict=False):
