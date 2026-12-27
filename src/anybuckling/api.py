@@ -281,10 +281,48 @@ class FlatStru():
         return api_result
 
 
+    # (private, public) names of the plate inputs that the stiffener and girder share with the plate
+    _SHARED_PLATE_INPUTS = (
+        ('_plate_th', 't'), ('_span', 'span'), ('_girder_lg', 'girder_lg'), ('_mat_yield', 'mat_yield'), ('_E', 'E'),
+        ('_v', 'v'), ('_mat_factor', 'mat_factor'), ('_tauxy', 'tau_xy'), ('_sigma_x1', 'sigma_x1'),
+        ('_sigma_x2', 'sigma_x2'), ('_sigma_y1', 'sigma_y1'), ('_sigma_y2', 'sigma_y2'))
+
+    def _copy_plate_inputs(self, target, only_missing=False):
+        plate = self._FlatStructure.Plate
+        for private, public in self._SHARED_PLATE_INPUTS:
+            if getattr(plate, private, None) is None:
+                continue  # not given yet; set_plate_geometry, set_material and set_stresses pass it on later
+            if not (only_missing and getattr(target, private, None) is not None):
+                setattr(target, public, getattr(plate, public))
+
+    def _prepare_evaluation(self, need_stiffener=True, need_girder=False, need_fixation=False):
+        '''Single step before evaluation: check the inputs and complete those that depend on the call order.'''
+        structure = self._FlatStructure
+        plate, stiffener, girder = structure.Plate, structure.Stiffener, structure.Girder
+        missing = []
+        if None in (plate._plate_th, plate._spacing, plate._span):
+            missing.append('set_plate_geometry')
+        if None in (plate._mat_yield, getattr(plate, '_E', None), plate._mat_factor):
+            missing.append('set_material')
+        if plate._sigma_x1 is None:
+            missing.append('set_stresses')
+        if need_stiffener and stiffener is not None and stiffener._web_height is None:
+            missing.append('set_stiffener')
+        if need_girder and girder is not None and girder._web_height is None:
+            missing.append('set_girder')
+        if need_fixation and plate._plate_kpp is None:
+            missing.append('set_fixation_parameters')
+        if missing:
+            raise ValueError('missing input, call before evaluating: ' + ', '.join(missing))
+        for target in (stiffener, girder):
+            if target is not None and target._web_height is not None:
+                self._copy_plate_inputs(target, only_missing=True)
+        self._apply_plate_spacing()
+
     def _apply_plate_spacing(self):
         '''The plate spacing is the authority for the stiffener spacing in every check.'''
         plate, stiffener = self._FlatStructure.Plate, self._FlatStructure.Stiffener
-        if stiffener is None or plate._spacing is None or stiffener._spacing is None:
+        if stiffener is None or plate._spacing is None or stiffener._web_height is None:
             return
         given = self._stiffener_spacing_given
         if given is not None and not math.isclose(given, plate.spacing, rel_tol=1e-9):
@@ -318,7 +356,9 @@ class FlatStru():
         '''
         calculation_method = self._buckling_method if calculation_method is None else calculation_method
         api_helpers.assert_choice(calculation_method, api_helpers.BUCKLING_CALCULATION_METHODS, 'calculation_method')
-        self._apply_plate_spacing()
+        prescriptive = calculation_method == "DNV-RP-C201 - prescriptive"
+        unstiffened_model = self._FlatStructure.Plate.get_puls_sp_or_up() == 'UP'
+        self._prepare_evaluation(need_stiffener=prescriptive or not unstiffened_model, need_girder=prescriptive)
 
         if calculation_method == "DNV-RP-C201 - prescriptive":
             return  self._FlatStructure.plate_buckling()
@@ -352,7 +392,7 @@ class FlatStru():
                 sub_cls.t = thickness
                 sub_cls.span = self._FlatStructure.Plate.span
         stiffener = self._FlatStructure.Stiffener
-        if stiffener is not None and stiffener._spacing is not None and self._stiffener_spacing_given is None:
+        if stiffener is not None and stiffener._web_height is not None and self._stiffener_spacing_given is None:
             stiffener.spacing = spacing
 
 
@@ -430,19 +470,11 @@ class FlatStru():
         self._FlatStructure.Stiffener.b = bf
         self._FlatStructure.Stiffener.tf = tf
         self._FlatStructure.Stiffener.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
-        self._FlatStructure.Stiffener.spacing = self._FlatStructure.Plate.spacing if spacing is None else spacing
-        self._FlatStructure.Stiffener.girder_lg = self._FlatStructure.Plate.girder_lg
-        self._FlatStructure.Stiffener.t = self._FlatStructure.Plate.t
-        self._FlatStructure.Stiffener.span = self._FlatStructure.Plate.span
-        self._FlatStructure.Stiffener.mat_yield = self._FlatStructure.Plate.mat_yield
-        self._FlatStructure.Stiffener.E = self._FlatStructure.Plate.E
-        self._FlatStructure.Stiffener.v = self._FlatStructure.Plate.v
-        self._FlatStructure.Stiffener.mat_factor = self._FlatStructure.Plate.mat_factor
-        self._FlatStructure.Stiffener.tau_xy = self._FlatStructure.Plate.tau_xy
-        self._FlatStructure.Stiffener.sigma_x1 = self._FlatStructure.Plate.sigma_x1
-        self._FlatStructure.Stiffener.sigma_x2 = self._FlatStructure.Plate.sigma_x2
-        self._FlatStructure.Stiffener.sigma_y1 = self._FlatStructure.Plate.sigma_y1
-        self._FlatStructure.Stiffener.sigma_y2 = self._FlatStructure.Plate.sigma_y2
+        if spacing is None and self._FlatStructure.Plate._spacing is None:
+            self._FlatStructure.Stiffener._spacing = None  # the plate spacing is not known yet
+        else:
+            self._FlatStructure.Stiffener.spacing = self._FlatStructure.Plate.spacing if spacing is None else spacing
+        self._copy_plate_inputs(self._FlatStructure.Stiffener)
 
 
     def set_girder(self, hw: float = 500, tw: float = 15, bf: float = 200,
@@ -492,17 +524,7 @@ class FlatStru():
         self._FlatStructure.Girder.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
         self._FlatStructure.Girder.spacing = spacing
         self._FlatStructure.Girder.girder_lg = girder_span_m
-        self._FlatStructure.Girder.t = self._FlatStructure.Plate.t
-        self._FlatStructure.Girder.span = self._FlatStructure.Plate.span
-        self._FlatStructure.Girder.mat_yield = self._FlatStructure.Plate.mat_yield
-        self._FlatStructure.Girder.E = self._FlatStructure.Plate.E
-        self._FlatStructure.Girder.v = self._FlatStructure.Plate.v
-        self._FlatStructure.Girder.mat_factor = self._FlatStructure.Plate.mat_factor
-        self._FlatStructure.Girder.tau_xy = self._FlatStructure.Plate.tau_xy
-        self._FlatStructure.Girder.sigma_x1 = self._FlatStructure.Plate.sigma_x1
-        self._FlatStructure.Girder.sigma_x2 = self._FlatStructure.Plate.sigma_x2
-        self._FlatStructure.Girder.sigma_y1 = self._FlatStructure.Plate.sigma_y1
-        self._FlatStructure.Girder.sigma_y2 = self._FlatStructure.Plate.sigma_y2
+        self._copy_plate_inputs(self._FlatStructure.Girder)
 
     def set_puls_parameters(self, sp_or_up: str = KEEP, puls_boundary: str = KEEP,
                             stiffener_end: str = None, up_boundary: str = KEEP):
@@ -665,7 +687,7 @@ class FlatStru():
         :return: minium dimensions and actual dimensions for the current structure in mm/mm^2/mm^3
         :rtype: dict
         '''
-        self._apply_plate_spacing()
+        self._prepare_evaluation(need_fixation=True)
         min_pl_thk = self.Plate.get_dnv_min_thickness(design_pressure_kpa=self._FlatStructure.lat_press * 1000)
         min_sec_mod = self.Stiffeners.get_dnv_min_section_modulus(
             design_pressure_kpa=self._FlatStructure.lat_press * 1000) * 1000**3
@@ -805,6 +827,44 @@ class CylStru():
         self._CylinderMain.tTsd = abs(tTsd)
         self._CylinderMain.tQsd = abs(tQsd)
         self._CylinderMain.shsd = shsd
+
+    def _set_section_thickness(self):
+        '''The shell plate thickness of the stiffener sections, in mm; the shell may be given after them.'''
+        main = self._CylinderMain
+        if main.ShellObj.thk is None:
+            return
+        for section in (main.LongStfObj, main.RingStfObj, main.RingFrameObj):
+            if section is not None and section._web_height is not None:
+                section.t = main.ShellObj.thk * 1000
+
+    def _missing_inputs(self):
+        '''Names of the setters that have not given what the evaluation needs.'''
+        main = self._CylinderMain
+        shell = main.ShellObj
+        missing = []
+        if main.geometry == 9:
+            if None in (shell.thk, shell.cone_r1):
+                missing.append('set_conical_shell_geometry')
+        elif None in (shell.thk, shell.radius, shell.dist_between_rings):
+            missing.append('set_shell_geometry')
+        if None in (main._mat_yield, main._E, main._v, main._mat_factor):
+            missing.append('set_material')
+        if main._sasd is None and self._geometry_load is None:
+            missing.append('set_stresses or set_forces')
+        for section, excluded, setter in (
+                (main.LongStfObj, False, 'set_longitudinal_stiffener'),
+                (main.RingStfObj, main._ring_stiffener_excluded, 'set_ring_stiffener'),
+                (main.RingFrameObj, main._ring_frame_excluded, 'set_ring_girder')):
+            if section is not None and not excluded and section._web_height is None:
+                missing.append(setter)
+        if missing:
+            return missing
+        return [setter for value, setter in (
+            (main._delta0, 'set_imperfection'), (main._fab_method_ring_stf, 'set_fabrication_method'),
+            (main._end_cap_pressure_included, 'set_end_cap_pressure_included_in_stress'),
+            (main._uls_or_als, 'set_uls_or_als'), (shell._k_factor, 'set_shell_buckling_parmeters'),
+            (main._length_between_girders, 'set_length_between_girder'),
+            (main._panel_spacing, 'set_panel_spacing')) if value is None]
 
     def _conversion_geometry(self):
         '''The geometry used to convert between forces and stresses, or None while it is incomplete.'''
@@ -1155,7 +1215,7 @@ class CylStru():
         self._CylinderMain.LongStfObj.tf = tf
         self._CylinderMain.LongStfObj.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
         self._CylinderMain.LongStfObj.spacing = spacing
-        self._CylinderMain.LongStfObj.t = self._CylinderMain.ShellObj.thk
+        self._set_section_thickness()
 
     def set_ring_stiffener(self, hw: float = 260, tw: float = 12, bf: float = 49,
                                    tf: float = 28, stf_type: str = 'bulb', spacing: float = 680):
@@ -1187,7 +1247,7 @@ class CylStru():
         self._CylinderMain.RingStfObj.tf = tf
         self._CylinderMain.RingStfObj.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
         self._CylinderMain.RingStfObj.s = spacing
-        self._CylinderMain.RingStfObj.t = self._CylinderMain.ShellObj.thk
+        self._set_section_thickness()
 
     def set_ring_girder(self, hw: float = 500, tw: float = 15, bf: float = 200,
                                    tf: float = 25, stf_type: str = 'T', spacing: float = 700):
@@ -1218,7 +1278,7 @@ class CylStru():
         self._CylinderMain.RingFrameObj.tf = tf
         self._CylinderMain.RingFrameObj.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
         self._CylinderMain.RingFrameObj.s = spacing
-        self._CylinderMain.RingFrameObj.t = self._CylinderMain.ShellObj.thk
+        self._set_section_thickness()
 
 
     def get_buckling_results(self):
@@ -1227,5 +1287,15 @@ class CylStru():
         :return:
         :rtype:
         '''
+        pending = self._geometry_load is not None and self._conversion_geometry() is None
+        if pending:
+            raise ValueError('missing input, call before evaluating: ' + ', '.join(self._missing_inputs()))
         self._apply_geometry_load()  # the geometry may have changed after the loads were set
-        return self._CylinderMain.get_utilization_factors()
+        self._set_section_thickness()
+        try:
+            return self._CylinderMain.get_utilization_factors()
+        except (AssertionError, AttributeError, TypeError) as err:
+            missing = self._missing_inputs()
+            if not missing:
+                raise
+            raise ValueError('missing input, call before evaluating: ' + ', '.join(missing)) from err
