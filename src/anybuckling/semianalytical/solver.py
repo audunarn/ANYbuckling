@@ -6073,7 +6073,7 @@ def _sniped_stiffener_yield_ratios(
     Checked are the snipe, where the plate alone carries the axial force
     together with the transverse and shear stress (von Mises), and the end and
     midspan sections of the beam-column of :func:`_sniped_stiffener_moments`:
-    the free edge of the stiffener, the plate surface and, with the transverse
+    the free edge and the root of the stiffener, the plate surface and, with the transverse
     and shear stress, the plate mid-plane.  Midspan is checked with both bow
     directions, and with and without the lateral pressure, so that no load
     relieves another that may be absent.
@@ -6133,6 +6133,10 @@ def _sniped_stiffener_yield_ratios(
         if flange_critical_stress is not None:
             stiffener_ratio = max(stiffener_ratio, (edge_stress + torsional) / flange_critical_stress)
         surface_stress = axial_stress + moment / max(stiffener_section.attached_plate_section_modulus, EPS)
+        root_stress = axial_stress + moment * (
+            moments["eccentricity"] - 0.5 * panel.plate_thickness
+        ) / inertia
+        stiffener_ratio = max(stiffener_ratio, abs(root_stress) / max(panel.yield_stress_stiffener, EPS))
         middle_stress = axial_stress + moment * moments["eccentricity"] / inertia
         plate_ratio = max(
             abs(surface_stress), _stress_von_mises(middle_stress, transverse, shear)

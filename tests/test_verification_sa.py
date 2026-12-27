@@ -429,3 +429,22 @@ def test_r1_result_does_not_depend_on_the_load_step_or_the_load_level():
         factors = [solve(panel).ultimate_usage_factor, solve(panel, initial_load_step=0.5).ultimate_usage_factor,
                    solve(scale_loads(panel, 3.0), initial_load_step=0.005).ultimate_usage_factor / 3.0]
         assert max(factors) <= min(factors) * (1 + 1e-3), (panel, factors)
+
+
+def end_section_stresses(panel):
+    '''Stresses at the intact end section of a sniped stiffener: web root, plate surfaces (MPa, no pressure, no bow).'''
+    sec_ = section(panel)
+    moment = panel.axial_stress * sec_.area * sec_.z
+    return {name: panel.axial_stress + moment * (sec_.z - y) / sec_.inertia
+            for name, y in (('root', 0.5 * panel.plate_thickness), ('outer', -0.5 * panel.plate_thickness))}
+
+
+@pytest.mark.parametrize('sx', [-190, 190])
+def test_r2_web_root_of_a_sniped_stiffener_yields_at_the_end_section(sx):
+    panel = replace(s3(2500, 600, 18, ('T-bar', 200, 12, 150, 16), sx=sx, end='Sniped'), yield_stress_stiffener=235)
+    root = end_section_stresses(panel)['root']
+    assert abs(root) == pytest.approx(245.299, abs=1e-3)
+    result = S.solve_s3_panel(panel)
+    assert result.ultimate_usage_factor >= abs(root) / 235 * (1 - 1e-3)
+    if sx < 0:
+        assert result.ultimate_usage_factor <= abs(root) / 235 * 1.05
