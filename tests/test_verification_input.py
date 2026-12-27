@@ -372,3 +372,36 @@ def test_b8_documented_zero_defaults_still_work():
     cyl.set_length_between_girder()
     cyl.set_shell_geometry(radius=2000, thickness=20, distance_between_rings=3000)
     assert cyl._CylinderMain.ShellObj.tot_cyl_length == pytest.approx(30.0)
+
+
+# ---------------------------------------------------------------- B4 gamma_M with pressure
+
+@pytest.mark.parametrize('domain', ['Flat plate, stiffened', 'Flat plate, unstiffened'])
+def test_b4_pressure_is_not_scaled_by_gamma_m(domain):
+    p = 0.2 if domain == 'Flat plate, stiffened' else 0.15
+    result = _results(_flat(domain, p=p, x=150))
+    # with gamma_M = 1 and yield fy/gamma_M the solver gives the design value directly
+    design = _results(_flat(domain, p=p, x=150, fy=355 / 1.15, gm=1.0))
+    assert design['available']
+    for key in ('buckling', 'ultimate'):
+        expected = max(result[key + ' UF raw'] * 1.15, design[key + ' UF raw'])
+        assert result[key + ' UF'] == pytest.approx(expected, rel=1e-9)
+    assert result['selected UF'] == result['ultimate UF']
+    # raw keys keep their meaning: the solver result with the nominal yield stress
+    nominal = _results(_flat(domain, p=p, x=150, gm=1.0))
+    assert result['ultimate UF raw'] == nominal['ultimate UF raw']
+
+
+def test_b4_refused_design_solve_makes_the_result_unavailable():
+    design = _results(_flat(p=0.4, x=150, fy=355 / 1.15, gm=1.0))
+    assert not design['available']
+    result = _results(_flat(p=0.4, x=150))
+    assert not result['available'] and result['valid prediction'] == 0
+    assert result['ultimate UF'] == result['buckling UF'] == result['selected UF'] == INF
+    assert design['error'] in result['error'] and 'fy/gamma_M' in result['error']
+
+
+def test_b4_without_pressure_the_raw_factor_is_scaled():
+    result = _results(_flat(x=150))
+    assert result['ultimate UF'] == result['ultimate UF raw'] * 1.15
+    assert result['buckling UF'] == result['buckling UF raw'] * 1.15

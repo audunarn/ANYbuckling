@@ -11,6 +11,7 @@ ANYstructure/ANYintelligent.
 '''
 import math
 import warnings
+from dataclasses import replace
 
 from . import helpers as api_helpers
 from .conversions import helper_cylinder_stress_to_force_to_stress
@@ -165,6 +166,27 @@ class FlatStru():
             return results.get("ultimate UF", float("inf"))
         return results.get("buckling UF", float("inf"))
 
+    def _design_yield_usage_factors(self, mat_fac):
+        '''
+        SemiAnalytical usage factors solved with fy / gamma_M, the lateral pressure held fixed.
+        Returns (buckling UF, ultimate UF, refusal reason).
+        '''
+        solver = _semi_analytical
+        try:
+            solved_ends = []
+            for label, panel in solver.anystructure_panel_inputs(self._FlatStructure, self._design_pressure_kpa()):
+                yields = {name: getattr(panel, name) / mat_fac
+                          for name in ('yield_stress_plate', 'yield_stress_stiffener') if hasattr(panel, name)}
+                panel = replace(panel, **yields)
+                solve = solver.solve_s3_panel if isinstance(panel, solver.S3PanelInput) else solver.solve_u3_panel
+                solved_ends.append((label, panel, solve(panel, solver.S3SolverConfig())))
+            solved = solver._anystructure_envelope_result(solved_ends)
+        except Exception as err:
+            return float("inf"), float("inf"), str(err)
+        if not solved.valid or solved.buckling_usage_factor is None or solved.ultimate_usage_factor is None:
+            return float("inf"), float("inf"), solved.invalid_reason or "unsupported or invalid"
+        return float(solved.buckling_usage_factor), float(solved.ultimate_usage_factor), ""
+
     def _semi_analytical_buckling_results(self):
         self._ensure_puls_defaults()
         mat_fac = float(self._FlatStructure.Plate.mat_factor)
@@ -191,23 +213,37 @@ class FlatStru():
 
         buckling_raw = float(result.get("buckling_usage_factor", float("inf"))) if valid_prediction else float("inf")
         ultimate_raw = float(result.get("ultimate_usage_factor", float("inf"))) if valid_prediction else float("inf")
+        buckling_uf = buckling_raw * mat_fac
+        ultimate_uf = ultimate_raw * mat_fac
+        error = result.get("invalid_reason") or ""
+        valid_label = result.get("valid_label", "SemiAnalytical S3/U3 unsupported or invalid")
+        design_pressure = self._FlatStructure.lat_press * self._FlatStructure._lat_load_factor
+        if valid_prediction and design_pressure > 0 and mat_fac != 1:
+            # The pressure is held fixed in the solve, so UF * gamma_M is not the design value.
+            design_buckling, design_ultimate, refusal = self._design_yield_usage_factors(mat_fac)
+            buckling_uf = max(buckling_uf, design_buckling)
+            ultimate_uf = max(ultimate_uf, design_ultimate)
+            if refusal:
+                valid_prediction = False
+                error = f"solve with fy/gamma_M refused: {refusal}"
+                valid_label = "SemiAnalytical S3/U3 unsupported or invalid"
         diagnostics = result.get("result", {}).get("diagnostics", {})
         buckling_diagnostics = diagnostics.get("buckling", {}) if isinstance(diagnostics, dict) else {}
         strength_diagnostics = diagnostics.get("buckling_strength", {}) if isinstance(diagnostics, dict) else {}
         api_result = {
             "method": "SemiAnalytical S3/U3",
-            "buckling UF": buckling_raw * mat_fac,
-            "ultimate UF": ultimate_raw * mat_fac,
+            "buckling UF": buckling_uf,
+            "ultimate UF": ultimate_uf,
             "buckling UF raw": buckling_raw,
             "ultimate UF raw": ultimate_raw,
             "material factor": mat_fac,
             "acceptance": 1.0,
             "panel family": result.get("panel_family", None),
             "confidence": result.get("confidence", None),
-            "error": result.get("invalid_reason") or "",
+            "error": error,
             "available": valid_prediction,
             "valid prediction": 1 if valid_prediction else 0,
-            "valid label": result.get("valid_label", "SemiAnalytical S3/U3 unsupported or invalid"),
+            "valid label": valid_label,
             "CSR": result.get("csr_vector", [0, 0, 0, 0]),
             "CSR color": result.get("csr_color", "red"),
             "CSR requirement": result.get("csr_requirement", {}),
@@ -247,6 +283,9 @@ class FlatStru():
         (allowable dimensions in mm per DNV-RP-C201 sec. 9.1; 0 means not checked, e.g. flat-bar web)\n
         SemiAnalytical returns a method result dictionary with buckling/ultimate UF,\n
         raw UF, validity, and selected UF fields.\n
+        Raw UFs are the solver values with the nominal yield stress. 'buckling UF' and 'ultimate UF' are the raw\n
+        values times gamma_M; with lateral pressure (held fixed in the solve) each is the larger of that and the\n
+        UF solved with fy / gamma_M, and the result is unavailable if that solve is refused.\n
         :return: Buckling results for the selected method\n
         :rtype: dict
         '''
