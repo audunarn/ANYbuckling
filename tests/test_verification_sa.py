@@ -96,3 +96,43 @@ def test_a1_shear_combines_with_axial_and_transverse_compression():
                             (use(tau=60, sx=60, sy=8), (shear, axial, transverse))):
         assert 1.02 * max(parts) < combined <= sum(parts) * (1 + 1e-6)
     assert use(tau=-60, sx=60) == pytest.approx(use(tau=60, sx=60), rel=1e-12)
+
+
+# --- B2 / F6: load stepping --------------------------------------------------------------------------------------
+
+def test_b2_first_step_does_not_jump_to_the_unstable_flat_branch():
+    '''U3 4000 x 800 x 5.333, sigma_y = 340: elastic UF 37.  The nominal stress sigma/fy = 0.96 was returned
+    from the unstable flat branch.  An effective-width bound (Karman, b_eff/b = sqrt(sigma_cr/fy) on the loaded
+    4000 mm edge, sigma_cr = 9.1 MPa) gives UF >= 340/355/sqrt(9.1/355) = 5.9.'''
+    assert S.solve_u3_panel(u3(4000, 800, 800 / 150, sy=340)).ultimate_usage_factor > 5.9
+
+
+SCALE_CASES = [
+    u3(4000, 800, 800 / 150, sy=20), u3(2400, 800, 4.0, sx=40), u3(1600, 800, 800 / 110, sx=30, sy=20),
+    s3(4400, 880, 8, ('T-bar', 400, 12, 150, 20), sy=20),
+    s3(3500, 700, 14, ('T-bar', 250, 10, 100, 15), sx=60),
+    s3(3500, 700, 14, ('T-bar', 250, 10, 100, 15), sx=40, sy=20, tau=20),
+    s3(3000, 700, 12, ('Angle', 300, 10, 90, 14), sx=60, tau=10),
+    s3(3500, 750, 14, ('Flatbar', 160, 14, 0, 0), sx=60, sy=5),
+]
+
+
+@pytest.mark.parametrize('panel', SCALE_CASES)
+def test_f6_capacity_stress_does_not_depend_on_the_applied_load_level(panel):
+    '''Without pressure the capacity stress is a panel property: UF(c x load) = c x UF(load).'''
+    solve = S.solve_s3_panel if isinstance(panel, S.S3PanelInput) else S.solve_u3_panel
+    names = [n for n in ('axial_stress', 'axial_stress_1', 'axial_stress_2', 'transverse_stress_1',
+                         'transverse_stress_2', 'shear_stress') if n in panel.__dataclass_fields__]
+    base = None
+    for scale in (1.0, 2.2, 3.7, 5.3, 7.9, 12.0, 17.0):
+        scaled = replace(panel, **{n: scale * getattr(panel, n) for n in names})
+        capacity = solve(scaled).ultimate_usage_factor / scale
+        base = base or capacity
+        assert capacity == pytest.approx(base, rel=0.01), scale
+
+
+def test_b2_reported_state_is_a_stable_equilibrium():
+    '''U 2400 x 600 x 5, x = 125, y = 50 (Astra H03): the default path stayed on a saddle from load factor
+    0.52.  An independent energy minimisation gives first yield at UF 1.0753 / 1.15 = 0.935, the saddle
+    gave 0.806.'''
+    assert S.solve_u3_panel(u3(2400, 600, 5, sx=125, sy=50)).ultimate_usage_factor >= 0.93

@@ -270,6 +270,8 @@ class S3SolverConfig:
     yield_utilization_limit: float = 1.0
     pressure_yield_limit: float = 1.0
     max_load_factor: float = 100.0
+    # Load-factor step; the continuation also limits every step relative to the
+    # local elastic factor and the current load, see ``_next_load_step``.
     initial_load_step: float = 0.05
     load_step_growth: float = 1.08
     max_load_step: float = 1.5
@@ -5325,6 +5327,218 @@ def solve_equilibrium_amplitudes(
 
 GLOBAL_STABILITY_FAMILIES = ("global", "global-cylindrical")
 GLOBAL_STABILITY_SHARE = 0.5
+# Load-step limits (numerical, not calibrated): at least five steps up to the
+# local elastic factor and ten per e-fold of load beyond it, and the first
+# failure located within 0.2 % of the load (0.02 % when the step is too
+# coarse for a linear interpolation).
+LOAD_STEP_ELASTIC_FRACTION = 0.2
+LOAD_STEP_GROWTH_FRACTION = 0.1
+DEEP_POSTBUCKLING_RATIO = 4.0
+FAILURE_LOAD_TOLERANCE = 2.0e-3
+FAILURE_LOAD_REFINEMENT = 2.0e-4
+
+
+def _path_reference(
+    panel: S3PanelInput | U3PanelInput,
+    elastic_factor: float | None,
+) -> dict[str, Any]:
+    """Return the local elastic factor and whether the path goes far beyond it.
+
+    ``deep`` marks plating whose nominal yield factor exceeds
+    ``DEEP_POSTBUCKLING_RATIO`` times the local elastic factor (plate
+    slenderness above 2).  Both quantities scale with the inverse of the
+    applied load, so the flag is a panel property.
+    """
+
+    if elastic_factor is None or elastic_factor <= EPS:
+        return {"elastic_factor": None, "deep": False}
+    nominal = max(
+        _stress_von_mises(axial, transverse, panel.shear_stress)
+        for axial in _axial_edge_stresses(panel)
+        for transverse in (panel.transverse_stress_1, panel.transverse_stress_2)
+    )
+    return {
+        "elastic_factor": elastic_factor,
+        "deep": panel.yield_stress_plate > DEEP_POSTBUCKLING_RATIO * elastic_factor * nominal,
+    }
+
+
+def _next_load_step(
+    current_step: float,
+    load_factor: float,
+    reference: Mapping[str, Any],
+    cutbacks: int,
+) -> float:
+    """Return a step that follows the path through local buckling.
+
+    A step that is large compared with the elastic factor starts Newton beyond
+    the bifurcation, where it finds the unstable, nearly flat branch.  Slender
+    plating (``deep``) can jump between buckling modes, so its steps are taken
+    from the panel alone: the path is then the same for every load level.
+    """
+
+    elastic_factor = reference["elastic_factor"]
+    if elastic_factor is None:
+        return current_step
+    limit = max(LOAD_STEP_ELASTIC_FRACTION * elastic_factor, LOAD_STEP_GROWTH_FRACTION * load_factor)
+    if reference["deep"] and cutbacks == 0:
+        return limit
+    return min(current_step, limit)
+
+
+def _refine_failure_load(
+    evaluate: Any,
+    lower: float,
+    lower_ratio: float,
+    upper: float,
+    upper_ratio: float,
+    limit: float,
+) -> float:
+    """Return the load at which ``evaluate(load)`` reaches ``limit``.
+
+    ``lower`` is a passing and ``upper`` a failing load.  The linear
+    interpolation between them is accepted when the ratio evaluated there puts
+    the root within ``FAILURE_LOAD_TOLERANCE`` (secant from the passing load);
+    otherwise the bracket is narrowed to ``FAILURE_LOAD_REFINEMENT``.  An infinite ratio (loss of global stability, or a column moment
+    beyond its elastic load) has no slope and is bisected.  A jump across the
+    limit returns the last passing load.
+    """
+
+    tolerance = FAILURE_LOAD_TOLERANCE
+    for _ in range(60):
+        if math.isfinite(upper_ratio):
+            trial = _interpolate_capacity(lower, lower_ratio, upper, upper_ratio, limit)
+        else:
+            trial = 0.5 * (lower + upper)
+        if upper - lower <= tolerance * upper:
+            return lower
+        # Keep the trial inside the bracket so that every pass narrows it.
+        margin = 0.25 * tolerance * upper
+        inner = min(max(trial, lower + margin), upper - margin)
+        ratio = evaluate(inner)
+        if inner == trial and math.isfinite(ratio) and ratio > lower_ratio:
+            slope = (ratio - lower_ratio) / (trial - lower)
+            if abs(ratio - limit) <= slope * tolerance * trial:
+                return trial
+        tolerance = FAILURE_LOAD_REFINEMENT
+        width = upper - lower
+        if ratio >= limit:
+            upper, upper_ratio = inner, ratio
+        else:
+            lower, lower_ratio = inner, ratio
+        if upper - lower > 0.5 * width:
+            middle = 0.5 * (lower + upper)
+            ratio = evaluate(middle)
+            if ratio >= limit:
+                upper, upper_ratio = middle, ratio
+            else:
+                lower, lower_ratio = middle, ratio
+    return lower
+
+
+def _solve_stable_equilibrium(
+    panel: S3PanelInput | U3PanelInput,
+    modes: Sequence[RitzMode],
+    load_factor: float,
+    previous_amplitudes: Sequence[float],
+    config: S3SolverConfig,
+    runtime: RitzRuntime,
+) -> tuple[list[float], bool, int]:
+    """Solve the equilibrium and leave locally unstable solutions.
+
+    Newton also converges to saddle points of the potential energy.  When the
+    tangent stiffness of the plate modes is not positive definite, the energy
+    is minimised over the plate modes from the previous stable state, with the
+    global amplitudes held.  Global instability is a collapse and is left to
+    :func:`_continuation_stability_loss`.  The two are kept apart because the
+    S3 local and global strip families contain the same shapes: a local
+    amplitude with the opposite global amplitude has no net deflection, hence
+    no membrane stiffening, so the energy over both families can be unbounded.
+    """
+
+    amplitudes, converged, iterations = solve_equilibrium_amplitudes(
+        panel, modes, load_factor, previous_amplitudes, config, runtime
+    )
+    if not converged or not modes or runtime.membrane is None:
+        return amplitudes, converged, iterations
+    plate = np.asarray([mode.family not in GLOBAL_STABILITY_FAMILIES for mode in modes])
+    scaled = _scaled_tangent(_continuation_tangent(runtime, amplitudes, load_factor), runtime)
+    if _is_positive_definite(scaled[np.ix_(plate, plate)]):
+        return amplitudes, converged, iterations
+    minimum = _minimize_potential_energy(runtime, load_factor, previous_amplitudes, plate)
+    if minimum is None:
+        return list(previous_amplitudes), False, iterations
+    return solve_equilibrium_amplitudes(panel, modes, load_factor, minimum, config, runtime)
+
+
+def _minimize_potential_energy(
+    runtime: RitzRuntime,
+    load_factor: float,
+    start: Sequence[float],
+    free: np.ndarray,
+) -> np.ndarray | None:
+    """Descend from ``start`` to a stable equilibrium, or return None.
+
+    ``free`` marks the amplitudes that move; the others keep their value.
+
+    Newton steps with the absolute eigenvalues of the scaled tangent and a
+    backtracking line search.  At a saddle the state moves along the negative
+    eigenvector, to the side with the lower energy.
+    """
+
+    membrane = runtime.membrane
+    stiffness = runtime.linear - load_factor * runtime.geometric
+    force = runtime.pressure + load_factor * (runtime.geometric @ runtime.imperfection)
+    scale = 1.0 / np.sqrt(np.maximum(np.abs(np.diagonal(runtime.linear)), EPS))
+    scale = np.where(free, scale, 0.0)
+
+    def energy(q: np.ndarray) -> float:
+        amplitudes = _membrane_amplitudes(membrane, q + runtime.imperfection)
+        return float(
+            0.5 * q @ stiffness @ q
+            + 0.5 * amplitudes @ _energy_product(membrane, amplitudes)
+            - force @ q
+        )
+
+    q = np.asarray(start, dtype=float).copy()
+    current = energy(q)
+    for _ in range(300):
+        _, response, membrane_tangent = _membrane_state_python(membrane, q + runtime.imperfection)
+        gradient = (stiffness @ q + response - force) * scale
+        hessian = (stiffness + membrane_tangent) * scale[:, None] * scale[None, :]
+        hessian[~free, ~free] = 1.0
+        eigenvalues, vectors = np.linalg.eigh(hessian)
+        magnitude = max(float(np.max(np.abs(force * scale))), float(np.max(np.abs(response * scale))), EPS)
+        if float(np.max(np.abs(gradient))) <= 1.0e-6 * magnitude:
+            if eigenvalues[0] > 0.0:
+                return q
+            direction = scale * vectors[:, 0]
+            direction = direction / np.max(np.abs(direction))
+            trials = [
+                (energy(q + sign * amplitude * direction), sign * amplitude)
+                for amplitude in (0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0)
+                for sign in (1.0, -1.0)
+            ]
+            lowest, amplitude = min(trials)
+            if lowest >= current:
+                return None
+            q, current = q + amplitude * direction, lowest
+            continue
+        floor = 1.0e-3 * float(np.max(np.abs(eigenvalues)))
+        step = -scale * (vectors @ ((vectors.T @ gradient) / np.maximum(np.abs(eigenvalues), floor)))
+        length = 1.0
+        descent = float((stiffness @ q + response - force) @ step)
+        for _ in range(40):
+            value = energy(q + length * step)
+            if value <= current + 1.0e-4 * length * descent:
+                break
+            length *= 0.5
+        else:
+            # The energy change is below round-off: the state is converged as
+            # far as the energy can tell and the final Newton solve decides.
+            return q if eigenvalues[0] > 0.0 else None
+        q, current = q + length * step, value
+    return None
 
 
 def _continuation_tangent(
@@ -5955,7 +6169,6 @@ def _stiffener_lateral_deformation_moment(
     if (
         load_factor <= EPS
         or global_elastic_factor is None
-        or global_elastic_factor <= load_factor + EPS
         or slenderness["reduction_factor"] <= EPS
     ):
         return {
@@ -5963,6 +6176,16 @@ def _stiffener_lateral_deformation_moment(
             "ideal_elastic_buckling_force": 0.0,
             "assumed_imperfection": panel.length / 1000.0,
             "amplification": 0.0,
+            **slenderness,
+        }
+    if global_elastic_factor <= load_factor + EPS:
+        # The bow grows without limit when the load reaches the global elastic
+        # factor; no equilibrium exists beyond it.
+        return {
+            "moment": math.inf,
+            "ideal_elastic_buckling_force": 0.0,
+            "assumed_imperfection": panel.length / 1000.0,
+            "amplification": math.inf,
             **slenderness,
         }
 
@@ -6252,6 +6475,11 @@ GLOBAL_COLUMN_CAP_FAILURE_FAMILIES = (
     GLOBAL_PANEL_SHEAR_FAILURE_FAMILY,
     "torsional-stiffener",
 )
+
+
+# Confidence only: a capacity this close to the global elastic factor depends
+# on the assumed bow and has no reserve.
+GLOBAL_CAP_PROXIMITY = 0.95
 
 
 def _global_column_elastic_cap(buckling: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -6702,6 +6930,9 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
         default=None,
     )
     s3_major_yield_limit = _s3_major_yield_utilization_limit(config)
+    path_reference = _path_reference(
+        panel, _optional_float(buckling["elastic_global_coupling"]["local_reference_factor"])
+    )
 
     previous_load = 0.0
     previous_yield = pressure_yield["max"]
@@ -6725,7 +6956,8 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
     cutback_factor = min(max(config.load_step_cutback, EPS), 0.95)
 
     while previous_load < config.max_load_factor - EPS:
-        load_factor = min(previous_load + current_step, config.max_load_factor)
+        step = _next_load_step(current_step, previous_load, path_reference, cutbacks)
+        load_factor = min(previous_load + step, config.max_load_factor)
         attempted_step = load_factor - previous_load
         local_global_coupling = local_global_stiffness_scale(panel, modes, amplitudes, load_factor, config)
         if local_global_coupling["scale"] < 1.0:
@@ -6736,7 +6968,7 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
                 global_stiffness_scale=local_global_coupling["scale"],
             )
             runtime = _build_ritz_runtime(panel, modes, config)
-        trial_amplitudes, converged, iterations = solve_equilibrium_amplitudes(
+        trial_amplitudes, converged, iterations = _solve_stable_equilibrium(
             panel,
             modes,
             load_factor,
@@ -6747,7 +6979,7 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
         max_iterations = max(max_iterations, iterations)
         if not converged:
             rejected_steps += 1
-            next_step = current_step * cutback_factor
+            next_step = attempted_step * cutback_factor
             if (
                 next_step < max(config.min_load_step, EPS)
                 or cutbacks >= config.max_load_step_cutbacks
@@ -6807,6 +7039,71 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
             if max_accepted_step is None
             else max(max_accepted_step, attempted_step)
         )
+
+        def refine_failure(upper_ratio: float) -> tuple[float, str]:
+            """Locate the first failure between the last passing load and this one."""
+
+            state = {
+                "amplitudes": lower_amplitudes,
+                "modes": lower_modes,
+                "runtime": lower_runtime,
+                "scale": local_global_coupling["scale"],
+                "failure": "major-yield" if math.isfinite(upper_ratio) else "global-stability-loss",
+            }
+
+            def yield_ratio_at(trial_load: float) -> float:
+                scale = local_global_stiffness_scale(
+                    panel, state["modes"], state["amplitudes"], trial_load, config
+                )["scale"]
+                if scale != state["scale"]:
+                    state["modes"] = build_ritz_modes(
+                        panel, section, config, global_stiffness_scale=scale
+                    )
+                    state["runtime"] = _build_ritz_runtime(panel, state["modes"], config)
+                    state["scale"] = scale
+                trial, trial_converged, _ = _solve_stable_equilibrium(
+                    panel, state["modes"], trial_load, state["amplitudes"], config, state["runtime"]
+                )
+                if not trial_converged:
+                    return math.inf
+                tangent = _continuation_tangent(state["runtime"], trial, trial_load)
+                if not _is_positive_definite(_scaled_tangent(tangent, state["runtime"])):
+                    state["failure"] = "global-stability-loss"
+                    return math.inf
+                ratio = float(
+                    yield_utilization(
+                        panel,
+                        section,
+                        stiffener_section,
+                        state["modes"],
+                        trial,
+                        trial_load,
+                        config,
+                        ultimate_yield_global_factor,
+                        state["runtime"],
+                    )["max"]
+                )
+                if ratio < s3_major_yield_limit:
+                    state["amplitudes"] = trial
+                else:
+                    state["failure"] = "major-yield"
+                return ratio
+
+            refined = _refine_failure_load(
+                yield_ratio_at,
+                lower_load,
+                lower_yield,
+                load_factor,
+                upper_ratio,
+                s3_major_yield_limit,
+            )
+            return refined, state["failure"]
+
+        ultimate_yield_global_factor = (
+            governing_global_factor
+            if config.include_lateral_deformation_in_ultimate_yield
+            else None
+        )
         stability_loss = _continuation_stability_loss(
             modes,
             runtime,
@@ -6821,15 +7118,10 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
             # The converged state lies on an unstable global branch: the load
             # path passed the global (column-type) instability between the
             # last stable step and this one.  No post-buckling reserve.
-            yield_capacity_factor = max(float(stability_loss["load_factor"]), EPS)
-            collapse_state = "global-stability-loss"
+            yield_capacity_factor, collapse_state = refine_failure(math.inf)
+            yield_capacity_factor = max(yield_capacity_factor, EPS)
             previous_load = load_factor
             break
-        ultimate_yield_global_factor = (
-            governing_global_factor
-            if config.include_lateral_deformation_in_ultimate_yield
-            else None
-        )
         final_yield = yield_utilization(
             panel,
             section,
@@ -6929,15 +7221,16 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
                 final_yield = high_yield
                 local_global_coupling = high_coupling
                 previous_load = high_load
+                yield_capacity_factor = _interpolate_capacity(
+                    lower_load,
+                    lower_yield,
+                    previous_load,
+                    final_yield["max"],
+                    s3_major_yield_limit,
+                )
             else:
                 previous_load = load_factor
-            yield_capacity_factor = _interpolate_capacity(
-                lower_load,
-                lower_yield,
-                previous_load,
-                final_yield["max"],
-                s3_major_yield_limit,
-            )
+                yield_capacity_factor, collapse_state = refine_failure(float(final_yield["max"]))
             break
         previous_load = load_factor
         previous_yield = final_yield["max"]
@@ -6999,7 +7292,9 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
             ultimate_capacity_factor = cap_factor
             collapse_state = "global-column-elastic-cap"
             confidence_downgrades.append("ultimate-capped-at-global-column-elastic-factor")
-    if stability_loss is not None:
+        elif ultimate_capacity_factor >= GLOBAL_CAP_PROXIMITY * cap_factor:
+            confidence_downgrades.append("ultimate-close-to-global-column-elastic-factor")
+    if stability_loss is not None or collapse_state == "global-stability-loss":
         confidence_downgrades.append("continuation-lost-stability")
 
     pressure_dominated_yield = _pressure_dominated_yield_limit(
@@ -7208,6 +7503,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
 
     buckling = elastic_u3_buckling_factors(panel, modes, config)
     buckling_factor = buckling["critical_factor"]
+    path_reference = _path_reference(panel, _optional_float(buckling_factor))
     elastic_buckling_usage = None if buckling_factor is None else 1.0 / max(buckling_factor, EPS)
 
     previous_load = 0.0
@@ -7229,9 +7525,10 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
     cutback_factor = min(max(config.load_step_cutback, EPS), 0.95)
 
     while previous_load < config.max_load_factor - EPS:
-        load_factor = min(previous_load + current_step, config.max_load_factor)
+        step = _next_load_step(current_step, previous_load, path_reference, cutbacks)
+        load_factor = min(previous_load + step, config.max_load_factor)
         attempted_step = load_factor - previous_load
-        trial_amplitudes, converged, iterations = solve_equilibrium_amplitudes(
+        trial_amplitudes, converged, iterations = _solve_stable_equilibrium(
             panel,
             modes,
             load_factor,
@@ -7242,7 +7539,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
         max_iterations = max(max_iterations, iterations)
         if not converged:
             rejected_steps += 1
-            next_step = current_step * cutback_factor
+            next_step = attempted_step * cutback_factor
             if (
                 next_step < max(config.min_load_step, EPS)
                 or cutbacks >= config.max_load_step_cutbacks
@@ -7283,6 +7580,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
             cutbacks += 1
             continue
 
+        lower_amplitudes = amplitudes
         amplitudes = trial_amplitudes
         accepted_steps += 1
         min_accepted_step = (
@@ -7297,7 +7595,23 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
         )
         final_yield = u3_yield_utilization(panel, modes, amplitudes, load_factor, config, runtime)
         if final_yield["max"] >= config.yield_utilization_limit:
-            yield_capacity_factor = _interpolate_capacity(
+
+            def yield_ratio_at(trial_load: float) -> float:
+                nonlocal lower_amplitudes
+                state, trial_converged, _ = _solve_stable_equilibrium(
+                    panel, modes, trial_load, lower_amplitudes, config, runtime
+                )
+                if not trial_converged:
+                    return math.inf
+                ratio = float(
+                    u3_yield_utilization(panel, modes, state, trial_load, config, runtime)["max"]
+                )
+                if ratio < config.yield_utilization_limit:
+                    lower_amplitudes = state
+                return ratio
+
+            yield_capacity_factor = _refine_failure_load(
+                yield_ratio_at,
                 previous_load,
                 previous_yield,
                 load_factor,

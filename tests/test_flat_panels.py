@@ -45,7 +45,9 @@ def test_semi_analytical_stiffened_panel(flat_panel_builder):
     # (ceil(2 a/b) + 1, review S1) and the global cross-rigidity
     # H = D + G I_t / (2 s) (review S5; the Huber form sqrt(D11 D22) gave 1.090471957072501).
     # The fixed m <= 3 basis with Huber H gave the unconservative 0.9465671231264069.
-    assert results['ultimate UF raw'] == pytest.approx(1.1431898345126301, rel=1e-6)
+    # Verification 2026-12-27: 1.1431898345126301 before the failure load was located
+    # inside the last load step (F6).
+    assert results['ultimate UF raw'] == pytest.approx(1.1402328992869155, rel=1e-6)
     # UFs include the material factor of 1.15
     assert results['ultimate UF'] == pytest.approx(results['ultimate UF raw'] * 1.15, rel=1e-9)
     assert results['selected UF'] == results['ultimate UF']
