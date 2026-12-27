@@ -5952,6 +5952,7 @@ def _sniped_stiffener_moments(
     if ratio >= 1.0:
         return {
             "eccentricity": eccentricity,
+            "parameter": math.inf,
             "end": end_moment,
             "eccentric_midspan": math.inf,
             "pressure_midspan": math.inf,
@@ -5963,6 +5964,7 @@ def _sniped_stiffener_moments(
     pressure_factor = 2.0 * abs(secant - 1.0) / parameter**2 if parameter > 1.0e-4 else 1.0
     return {
         "eccentricity": eccentricity,
+        "parameter": math.copysign(parameter, ratio),
         "end": end_moment,
         "eccentric_midspan": end_moment * secant,
         "pressure_midspan": _pressure_stiffener_bending_moment(panel) * pressure_factor,
@@ -5979,16 +5981,23 @@ def _sniped_stiffener_yield_ratios(
     torsional_stress: float,
     column_force: float,
     global_elastic_factor: float | None,
+    torsional_half_waves: int = 1,
 ) -> dict[str, Any]:
     """Return the first-yield ratios of a sniped stiffener with its plating.
 
     Checked are the snipe, where the plate alone carries the axial force
-    together with the transverse and shear stress (von Mises), and the end and
-    midspan sections of the beam-column of :func:`_sniped_stiffener_moments`:
-    the free edge and the root of the stiffener and, with the transverse and
-    shear stress, both plate surfaces.  Midspan is checked with both bow
-    directions, and with and without the lateral pressure (on
-    ``pressure_side``), so that no load relieves another that may be absent.
+    together with the transverse and shear stress (von Mises), and every
+    section of the beam-column of :func:`_sniped_stiffener_moments`:
+    the free edge and the root of the stiffener and, with the shear stress and
+    the transverse stress of that section, both plate surfaces.  The bow is
+    checked in both directions and the span with and without the lateral
+    pressure (on ``pressure_side``), so that no load relieves another that may
+    be absent.
+
+    The governing section is searched for every combination on
+    ``SNIPED_STATIONS`` stations, closer towards the ends where the moment in
+    tension changes fastest, and refined by the parabola through the highest
+    station and its neighbours.
     """
 
     moments = _sniped_stiffener_moments(
@@ -5996,7 +6005,6 @@ def _sniped_stiffener_yield_ratios(
     )
     shear = load_factor * panel.shear_stress
     transverse_ends = [load_factor * panel.transverse_stress_1, load_factor * panel.transverse_stress_2]
-    transverse_mean = load_factor * panel.mean_transverse_stress
     plate_only_stress = (
         load_factor
         * panel.axial_stress
@@ -6023,50 +6031,117 @@ def _sniped_stiffener_yield_ratios(
         return {**result, "stiffener_induced": math.inf, "plate_induced": math.inf}
 
     end_axial_stress = load_factor * panel.axial_stress * gross_section.area / max(stiffener_section.area, EPS)
-    sections = [
-        (end_axial_stress, moments["end"], 0.0, transverse) for transverse in transverse_ends
-    ]
-    # The membrane stress shed by the plate field may add to the axial stress,
-    # but it is not credited as a relief.
+    # One row per combination: membrane stress shed by the plate field (never
+    # credited as a relief), pressure moment and bow, all at midspan.
     pressure_moments = {0.0} | {
         sign * moments["pressure_midspan"] for sign in PRESSURE_SIDE_SIGNS[panel.pressure_side]
     }
-    for axial_stress in {end_axial_stress, effective_axial_stress}:
-        for pressure_moment in pressure_moments:
-            for bow_moment in {moments["bow_midspan"], -moments["bow_midspan"]}:
-                sections.append(
-                    (
-                        axial_stress,
-                        moments["eccentric_midspan"] + pressure_moment + bow_moment,
-                        torsional_stress,
-                        transverse_mean,
-                    )
-                )
-
+    shed, pressure_moment, bow_moment = np.asarray(
+        [
+            (shed, pressure, bow)
+            for shed in sorted({0.0, effective_axial_stress - end_axial_stress})
+            for pressure in sorted(pressure_moments)
+            for bow in sorted({moments["bow_midspan"], -moments["bow_midspan"]})
+        ]
+    ).T[:, :, None]
     flange_critical_stress = _flange_outstand_critical_stress(panel)
     inertia = max(stiffener_section.inertia_x, EPS)
-    for axial_stress, moment, torsional, transverse in sections:
-        edge_stress = axial_stress - moment / max(stiffener_section.top_section_modulus, EPS)
-        # The torsional stress has opposite signs at the two flange edges.
-        stiffener_ratio = (abs(edge_stress) + torsional) / max(panel.yield_stress_stiffener, EPS)
+    plate_yield = max(panel.yield_stress_plate, EPS)
+    stiffener_yield = max(panel.yield_stress_stiffener, EPS)
+    transverse_change = transverse_ends[1] - transverse_ends[0]
+
+    def ratios(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return moments (combination, station) and usage (check, combination, station) at x / L."""
+
+        end_share, pressure_share = _beam_column_shapes(moments["parameter"], x)
+        half_wave = np.sin(math.pi * x)
+        moment = moments["end"] * end_share + pressure_moment * pressure_share + bow_moment * half_wave
+        axial = end_axial_stress + shed * half_wave
+        # The torsional stress has opposite signs at the two flange edges.  It
+        # follows its half-waves; between the outer crests its envelope counts.
+        phase = torsional_half_waves * np.minimum(x, 1.0 - x)
+        torsional = torsional_stress * np.where(phase < 0.5, np.sin(math.pi * phase), 1.0)
+        transverse = transverse_ends[0] + transverse_change * x
+        edge = axial - moment / max(stiffener_section.top_section_modulus, EPS)
+        outer = axial + moment / max(stiffener_section.attached_plate_section_modulus, EPS)
+        root = axial + moment * (moments["eccentricity"] - 0.5 * panel.plate_thickness) / inertia
+        checks = [
+            np.abs(edge + torsional) / stiffener_yield,
+            np.abs(edge - torsional) / stiffener_yield,
+            np.abs(root) / stiffener_yield,
+        ]
         if flange_critical_stress is not None:
-            stiffener_ratio = max(stiffener_ratio, (edge_stress + torsional) / flange_critical_stress)
-        outer_stress = axial_stress + moment / max(stiffener_section.attached_plate_section_modulus, EPS)
-        root_stress = axial_stress + moment * (
-            moments["eccentricity"] - 0.5 * panel.plate_thickness
-        ) / inertia
-        stiffener_ratio = max(stiffener_ratio, abs(root_stress) / max(panel.yield_stress_stiffener, EPS))
+            checks.append((edge + torsional) / flange_critical_stress)
         # The von Mises stress is convex in the axial stress, so the two plate
         # surfaces bound the plate mid-plane.
-        plate_ratio = max(
-            _stress_von_mises(outer_stress, transverse, shear),
-            _stress_von_mises(root_stress, transverse, shear),
-        ) / max(panel.yield_stress_plate, EPS)
-        if stiffener_ratio > result["stiffener_induced"]:
-            result.update({"stiffener_induced": stiffener_ratio, "stiffener_moment": moment})
-        if plate_ratio > result["plate_induced"]:
-            result.update({"plate_induced": plate_ratio, "plate_moment": moment})
+        checks.extend(
+            np.sqrt(np.maximum(stress**2 - stress * transverse + transverse**2 + 3.0 * shear**2, 0.0))
+            / plate_yield
+            for stress in (outer, root)
+        )
+        return moment, np.broadcast_to(np.asarray(checks), (len(checks), *moment.shape))
+
+    stations = _SNIPED_STATION_FRACTIONS
+    moment, usage = ratios(stations[None, :])
+    peak = np.clip(np.argmax(usage, axis=2), 1, len(stations) - 2)
+    x0, x1, x2 = stations[peak - 1], stations[peak], stations[peak + 1]
+    f0, f1, f2 = (np.take_along_axis(usage, (peak + k)[:, :, None], 2)[:, :, 0] for k in (-1, 0, 1))
+    slope_low, slope_high = (f1 - f0) / (x1 - x0), (f2 - f1) / (x2 - x1)
+    curvature = (slope_high - slope_low) / (x2 - x0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        vertex = np.where(curvature < 0.0, 0.5 * (x0 + x1) - 0.5 * slope_low / curvature, x1)
+    vertex = np.clip(np.nan_to_num(vertex, nan=0.5), x0, x2)
+    for check in range(len(usage)):
+        fine_moment, fine_usage = ratios(vertex[check][:, None])
+        name, key = (
+            ("plate_induced", "plate_moment")
+            if check >= len(usage) - 2
+            else ("stiffener_induced", "stiffener_moment")
+        )
+        for values, places, at in (
+            (usage[check], stations, moment),
+            (fine_usage[check], None, fine_moment),
+        ):
+            row, column = np.unravel_index(int(np.argmax(values)), values.shape)
+            if values[row, column] > result[name]:
+                position = vertex[check][row] if places is None else places[column]
+                result.update(
+                    {
+                        name: float(values[row, column]),
+                        key: float(np.broadcast_to(at, values.shape)[row, column]),
+                        name + "_position": float(position),
+                    }
+                )
     return result
+
+
+# Stations of the search along a sniped stiffener, x / L.
+SNIPED_STATIONS = 41
+_SNIPED_STATION_FRACTIONS = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, SNIPED_STATIONS)))
+def _beam_column_shapes(parameter: float, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the moments along a hinged beam-column due to end moments and uniform load.
+
+    ``parameter`` is ``u = (pi / 2) sqrt(|N| / N_E)``, negative in tension.
+    With ``z = 1 - 2 x`` from -1 to 1 over the span the end moment is
+    multiplied by ``cos(u z) / cos(u)`` (``cosh`` in tension); the moment of
+    the uniform load is returned relative to its value at midspan,
+    ``(cos(u z) - cos(u)) / (1 - cos(u))``.
+    """
+
+    z = 1.0 - 2.0 * x
+    if abs(parameter) <= 1.0e-4:
+        return np.ones_like(x), 1.0 - z * z
+    if parameter > 0.0:
+        shape, end = np.cos(parameter * z), math.cos(parameter)
+        # 1 - cos and the difference of cosines as products: no cancellation
+        difference = np.sin(0.5 * parameter * (1.0 - z)) * np.sin(0.5 * parameter * (1.0 + z))
+        return shape / end, difference / math.sin(0.5 * parameter) ** 2
+    u = -parameter
+    # cosh(u z) / cosh(u) without overflow for long spans
+    decay = 1.0 + math.exp(-2.0 * u)
+    shape = (np.exp(-u * (1.0 - z)) + np.exp(-u * (1.0 + z))) / decay
+    half = 1.0 - math.exp(-u)
+    return shape, (1.0 - np.exp(-u * (1.0 - z))) * (1.0 - np.exp(-u * (1.0 + z))) / half**2
 
 
 def _stiffener_torsional_edge_distance(
@@ -6513,6 +6588,7 @@ def _stiffener_yield_ratios(
             if column_force is None
             else column_force,
             global_elastic_factor,
+            torsional_deformation["half_waves"],
         )
         si_moment, pi_moment = -sniped["stiffener_moment"], sniped["plate_moment"]
     si_moment_stress = si_moment / max(stiffener_section.top_section_modulus, EPS)

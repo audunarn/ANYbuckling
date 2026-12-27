@@ -712,6 +712,70 @@ def test_r1_the_load_path_does_not_jump_to_another_buckled_shape():
 
 
 # Review round 2 (specs/sa-r3.md) -------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('convention, reference', [('puls', 1.010484), ('mechanical', 1.002230)])
+@pytest.mark.parametrize('side', ['stiffener', 'both'])
+def test_s4_yield_between_the_end_and_midspan_of_a_sniped_stiffener(convention, reference, side):
+    '''Review: tensile beam-column with adverse sinusoidal bow and linearly varying sigma_y, critical at x/L = 0.655.'''
+    panel = s3(3000, 600, 14, ('T-bar', 250, 10, 100, 15), sx=-218, sy=-38, sy2=38, p=.16, end='Sniped')
+    result = solve(replace(panel, pressure_side=side), sniped_stress_convention=convention)
+    assert result.ultimate_usage_factor == pytest.approx(reference, rel=2e-4)
+    assert result.buckling_usage_factor == pytest.approx(reference, rel=2e-4)
+
+
+def beam_column_scan(panel, load, stations=4001):
+    '''Largest yield ratio along a sniped stiffener in tension: finite differences for E I w'' - N w = M0(x).'''
+    sec_ = section(panel)
+    x = np.linspace(0, panel.length, stations)
+    h = x[1]
+    force = -load * panel.axial_stress * sec_.area  # tension positive
+    transverse = load * (panel.transverse_stress_1 + (panel.transverse_stress_2 - panel.transverse_stress_1) * x / panel.length)
+    worst = 0.0
+    for side in (0, 1, -1):
+        for bow in (1, -1):
+            lateral = side * panel.pressure * panel.stiffener_spacing * x * (panel.length - x) / 2
+            straight = -force * sec_.z + lateral + bow * -force * panel.length / 1000 * np.sin(math.pi * x / panel.length)
+            # M'' = N / (E I) M + (straight)'' with M = straight at both ends
+            k = force / (E * sec_.inertia)
+            band = np.zeros((3, stations))
+            band[0, 2:], band[2, :-2], band[1, 1:-1], band[1, [0, -1]] = 1 / h ** 2, 1 / h ** 2, -2 / h ** 2 - k, 1
+            right = np.empty(stations)
+            right[1:-1] = (straight[2:] - 2 * straight[1:-1] + straight[:-2]) / h ** 2
+            right[[0, -1]] = straight[[0, -1]]
+            from scipy.linalg import solve_banded
+            moment = solve_banded((1, 1), band, right)
+            axial = -force / sec_.area
+            for distance, plate in ((-sec_.top, False), (sec_.z - .5 * panel.plate_thickness, False),
+                                    (sec_.z - .5 * panel.plate_thickness, True), (sec_.bottom, True)):
+                stress = axial + moment * distance / sec_.inertia
+                if plate:
+                    stress = np.sqrt(stress ** 2 - stress * transverse + transverse ** 2 + 3 * (load * panel.shear_stress) ** 2)
+                worst = max(worst, float(np.abs(stress).max()) / panel.yield_stress_plate)
+    return worst
+
+
+def test_s4_sniped_stiffeners_in_tension_against_a_dense_beam_column_solution():
+    import random
+    r = random.Random(3)
+    between = 0
+    for _ in range(80):
+        length = r.uniform(2000, 6000)
+        panel = s3(length, 600, r.uniform(12, 20), ('T-bar', r.uniform(150, 300), 11, r.uniform(80, 200), 16),
+                   sx=r.uniform(-250, -40), sy=r.uniform(-120, 0), sy2=r.uniform(-60, 120), tau=r.choice([0, 1]) * r.uniform(0, 60),
+                   p=r.uniform(0.02, 0.16), end='Sniped')
+        panel = replace(panel, pressure_side='both')
+        result = solve(panel, sniped_stress_convention='mechanical')
+        if not result.valid:
+            continue
+        ratio = beam_column_scan(panel, 1 / result.ultimate_usage_factor)
+        assert ratio <= 1 + 2e-4, panel
+        yield_ = result.diagnostics['final_yield_utilization']['sniped_stiffener']
+        governing = max(('plate_induced', 'stiffener_induced'), key=lambda name: yield_[name])
+        if yield_[governing] > 0.9999 and 0.02 < abs(yield_.get(governing + '_position', 0.5) - 0.5) < 0.48:
+            assert ratio == pytest.approx(1, abs=2e-4)
+            between += 1
+    assert between >= 3
+
+
 @pytest.mark.parametrize('stf', [('T-bar', 250, 10, 100, 15), ('Angle', 300, 11, 100, 16), ('Flatbar', 180, 14, 0, 0),
                                  ('L-bulb', 240, 10, 40, 22)])
 @pytest.mark.parametrize('end', ['Cont', 'Sniped'])
