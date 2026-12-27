@@ -1,0 +1,178 @@
+'''
+Regression tests for slice c201 of the 2026-12-27 verification of DNV-RP-C201 (October 2010):
+A5 (axial tension in the interaction formulas of sec. 7.7 / 8), F3 (lower limit of l_k in eq. (7.74))
+and F6 (sec. 6.8 with sigma_y of mixed sign).
+
+Expected values are hand formulas built from section properties computed here (stiffeners), or from
+the package's section resistances combined by the elastic rule stated in the test (girders).
+'''
+import math
+import warnings
+
+import pytest
+
+from anybuckling import FlatStru
+
+E, NU, FY, GAMMA_M = 210000.0, 0.3, 355.0, 1.15
+STIFFENED = 'Flat plate, stiffened'
+GIRDER = 'Flat plate, stiffened with girder'
+UNSTIFFENED = 'Flat plate, unstiffened'
+SIDES = ('Overpressure plate side', 'Overpressure stiffener side')
+
+
+def _panel(domain=STIFFENED, s=800, t=12, l=5000, sx=0.0, sy=0.0, sy2=None, tau=0.0, p=0.0,
+           stf=(400, 12, 90, 15, 'T'), gir=(700, 12, 200, 20, 'T'), lg=9000, fy=FY, e=E, gm=GAMMA_M,
+           **buckling):
+    panel = FlatStru(domain)
+    panel.set_material(mat_yield=fy, emodule=e, material_factor=gm, poisson=NU)
+    panel.set_plate_geometry(spacing=s, thickness=t, span=l)
+    panel.set_stresses(pressure=p, sigma_x1=sx, sigma_x2=sx, sigma_y1=sy,
+                       sigma_y2=sy if sy2 is None else sy2, tau_xy=tau)
+    if domain != UNSTIFFENED:
+        hw, tw, bf, tf, kind = stf
+        panel.set_stiffener(hw=hw, tw=tw, bf=bf, tf=tf, stf_type=kind, spacing=s)
+    if domain == GIRDER:
+        hw, tw, bf, tf, kind = gir
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            panel.set_girder(hw=hw, tw=tw, bf=bf, tf=tf, stf_type=kind, spacing=l, span=lg)
+    kwargs = dict(calculation_method='DNV-RP-C201 - prescriptive', buckling_acceptance='ultimate')
+    kwargs.update(buckling)
+    panel.set_buckling_parameters(**kwargs)
+    return panel
+
+
+def _stiffener_uf(**kw):
+    result = _panel(**kw).get_buckling_results()['Stiffener']
+    return [result[side] for side in SIDES]
+
+
+def _section(s, t, hw, tw, b, tf, fy=FY, e=E):
+    '''Effective section of sec. 7.3 / Fig. 7-3 for sigma_y = 0 (C_ys = 1, C_xs from eq. (7.14));
+    distances from the plate mid-plane.'''
+    alpha_p = 0.525 * s / t * math.sqrt(fy / e)
+    c_xs = (alpha_p - 0.22) / alpha_p ** 2 if alpha_p > 0.673 else 1.0
+    parts = [(c_xs * s * t, 0.0, t), (hw * tw, t / 2 + hw / 2, hw), (b * tf, t / 2 + hw + tf / 2, tf)]
+    area = sum(a for a, _, _ in parts)
+    zp = sum(a * z for a, z, _ in parts) / area
+    inertia = sum(a * (z - zp) ** 2 + a * h ** 2 / 12 for a, z, h in parts)
+    zt = t / 2 + hw + tf - zp
+    return dict(area=area, zp=zp, w_plate=inertia / zp, w_flange=inertia / zt)
+
+
+T400 = dict(s=800, t=12, l=5000, stf=(400, 12, 90, 15, 'T'))
+T400_GROSS_AREA = 400 * 12 + 90 * 15 + 800 * 12
+
+
+# A5 - continuous stiffener: with a tensile force the yield resistance replaces N_ks,Rd and N_kp,Rd
+@pytest.mark.parametrize('sx', [-100.0, -200.0, -300.0])
+@pytest.mark.parametrize('side', ['stiffener side', 'plate side'])
+def test_tension_continuous_stiffener_is_not_below_the_elastic_bound(sx, side):
+    # Whatever z*, the support and midspan moments add up to M1 + M2 = q l^2/8, so one of the two sections
+    # carries at least q l^2/16 on top of the axial tension.
+    p, s, l = 0.1405, 800, 5000
+    sec = _section(s, 12, 400, 12, 90, 15)
+    axial = abs(sx) * T400_GROSS_AREA / (sec['area'] * FY / GAMMA_M)
+    bending = p * s * l ** 2 / 16 / (max(sec['w_plate'], sec['w_flange']) * FY / GAMMA_M)
+    ufs = _stiffener_uf(sx=sx, p=p, pressure_side=side, **T400)
+    assert ufs[0 if side == 'plate side' else 1] >= axial + bending - 1e-9
+    assert min(ufs) >= axial - 1e-9
+
+
+def test_tension_with_pressure_case_from_the_verification_fails():
+    # Elastic beam stress alone gives a usage factor above 1 (reported 0.73 before the fix)
+    assert max(_stiffener_uf(sx=-200, p=0.1405, pressure_side='stiffener side', **T400)) > 1.2
+
+
+# A5 - sniped stiffener: N eccentric at z* = z_p, one section, elastic superposition on both fibres
+@pytest.mark.parametrize('p, sx', [(0.10, -20.0),     # pressure moment larger than N*z_p
+                                   (0.02, -150.0),    # N*z_p larger: the moment changes sign
+                                   (0.0, -150.0)])
+def test_tension_sniped_stiffener_matches_hand_formula(p, sx):
+    s, l = 800, 5000
+    sec = _section(s, 12, 400, 12, 90, 15)
+    n = sx * T400_GROSS_AREA                                   # negative: tension
+    n_rd = sec['area'] * FY / GAMMA_M
+    m_flange = sec['w_flange'] * FY / GAMMA_M                  # f_r = f_y: lateral supports every 500 mm
+    m_plate = sec['w_plate'] * FY / GAMMA_M
+    axial = abs(n) / n_rd
+
+    def uf(flange_tension_moment):
+        m = abs(flange_tension_moment)
+        if flange_tension_moment >= 0:
+            return max(axial + m / m_flange, -axial + m / m_plate)
+        return max(-axial + m / m_flange, axial + m / m_plate)
+
+    q = p * s
+    ufs = _stiffener_uf(sx=sx, p=p, pressure_side='plate side', stiffener_support='Sniped',
+                        stf_dist_between_lateral_supp=500, **T400)
+    assert ufs[0] == pytest.approx(uf(q * l ** 2 / 8 + n * sec['zp']), rel=1e-6)
+    assert ufs[1] == pytest.approx(uf(n * sec['zp']), rel=1e-6)    # no load on the stiffener side
+
+
+FLAT_BAR_EXTREME = dict(s=426, t=28.2, l=4694, p=0.373, e=200000, gm=1.3, stf=(121, 22.2, 0, 0, 'FB'),
+                        pressure_side='stiffener side')
+
+
+@pytest.mark.parametrize('case', [FLAT_BAR_EXTREME,
+                                  dict(p=0.1405, pressure_side='stiffener side', **T400),
+                                  dict(p=0.1, pressure_side='plate side', stiffener_support='Sniped', **T400),
+                                  dict(p=0.05, tau=40, **T400)])
+def test_usage_factor_is_continuous_at_zero_axial_force_and_never_negative(case):
+    at_zero = _stiffener_uf(sx=0.0, **case)
+    for compression_or_tension in (1e-4, -1e-4):
+        assert _stiffener_uf(sx=compression_or_tension, **case) == pytest.approx(at_zero, rel=1e-3, abs=1e-3)
+    for sx in (-1.0, -10.0, -50.0, -150.0, -350.0):
+        assert min(_stiffener_uf(sx=sx, **case)) >= 0
+    # 1 MPa moves N*z* only; no jump
+    assert max(_stiffener_uf(sx=-1.0, **case)) == pytest.approx(max(at_zero), rel=0.06)
+
+
+# A5 - girders, sec. 8.1
+GIRDER_CASE = dict(domain=GIRDER, s=700, t=12, l=3000, p=0.08, stf=(200, 10, 90, 14, 'L'), lg=9000,
+                   pressure_side='plate side')
+
+
+def _girder_data(**kw):
+    structure = _panel(**kw)._FlatStructure
+    unstiffened = structure.unstiffened_plate_buckling()
+    stiffened = structure.stiffened_panel(unstf_pl_data=unstiffened)
+    return structure.girder(unstf_pl_data=unstiffened, stf_pl_data=stiffened)
+
+
+@pytest.mark.parametrize('sy', [-50.0, -100.0])
+def test_tension_continuous_girder_is_not_below_the_elastic_bound(sy):
+    data = _girder_data(sy=sy, **GIRDER_CASE)
+    axial = abs(data['NySd']) / data['NRd']
+    bending = data['qSd plate side'] * data['LG'] ** 2 / 16 / max(data['MstRd'], data['MpRd'])
+    assert data['UF Cont. plate side'] >= axial + bending - 1e-9
+    assert data['UF Cont. girder side'] >= axial - 1e-9
+    assert data['UF Cont. plate side'] > 1.0
+
+
+@pytest.mark.parametrize('sy, p', [(-20.0, 0.08), (-150.0, 0.005)])
+def test_tension_sniped_girder_matches_hand_formula(sy, p):
+    case = dict(GIRDER_CASE, p=p)
+    data = _girder_data(sy=sy, girder_support='Sniped', **case)
+    axial = abs(data['NySd']) / data['NRd']
+
+    def uf(flange_tension_moment):
+        m = abs(flange_tension_moment)
+        if flange_tension_moment >= 0:
+            return max(axial + m / data['MstRd'], -axial + m / data['MpRd'])
+        return max(-axial + m / data['Ms2Rd'], axial + m / data['MpRd'])
+
+    n_z = data['NySd'] * data['zstar']
+    assert data['UF Simplified plate side'] == pytest.approx(
+        uf(data['qSd plate side'] * data['LG'] ** 2 / 8 + n_z))
+    assert data['UF Simplified girder side'] == pytest.approx(
+        uf(-data['qSd girder side'] * data['LG'] ** 2 / 8 + n_z))
+
+
+def test_girder_usage_factor_is_continuous_at_zero_axial_force():
+    for support in ('Continuous', 'Sniped'):
+        results = [_panel(sy=sy, girder_support=support, **GIRDER_CASE).get_buckling_results()['Girder']
+                   for sy in (-1e-4, 0.0, 1e-4)]
+        for side in ('Overpressure plate side', 'Overpressure girder side'):
+            assert results[0][side] == pytest.approx(results[1][side], rel=1e-3, abs=1e-3)
+            assert results[2][side] == pytest.approx(results[1][side], rel=1e-3, abs=1e-3)
