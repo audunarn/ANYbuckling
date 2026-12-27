@@ -153,8 +153,18 @@ def mm_to_m(value):
     return value / 1000
 
 
+FLAT_BAR_TYPES = ("FB", "F", "Flatbar")
+
+
 def normalize_bulb_stiffener_type(stiffener_type):
+    if stiffener_type in FLAT_BAR_TYPES:
+        return "FB"
     return "L-bulb" if stiffener_type in ["hp", "HP", "HP-bulb", "bulb"] else stiffener_type
+
+
+def flange_dimensions(stiffener_type, bf, tf):
+    """A flat bar has no flange: the flange inputs, including the setter defaults, are ignored."""
+    return (0, 0) if stiffener_type in FLAT_BAR_TYPES else (bf, tf)
 
 
 def normalize_flat_fabrication_method(method):

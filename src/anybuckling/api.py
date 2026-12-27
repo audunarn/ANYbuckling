@@ -351,6 +351,7 @@ class FlatStru():
         self._stiffener_spacing_given = spacing
         self._FlatStructure.Stiffener.hw = hw
         self._FlatStructure.Stiffener.tw = tw
+        bf, tf = api_helpers.flange_dimensions(stf_type, bf, tf)
         self._FlatStructure.Stiffener.b = bf
         self._FlatStructure.Stiffener.tf = tf
         self._FlatStructure.Stiffener.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
@@ -408,6 +409,7 @@ class FlatStru():
                 sub_cls.girder_lg = girder_span_m
         self._FlatStructure.Girder.hw = hw
         self._FlatStructure.Girder.tw = tw
+        bf, tf = api_helpers.flange_dimensions(stf_type, bf, tf)
         self._FlatStructure.Girder.b = bf
         self._FlatStructure.Girder.tf = tf
         self._FlatStructure.Girder.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
@@ -973,6 +975,7 @@ class CylStru():
         '''
         self._CylinderMain.LongStfObj.hw = hw
         self._CylinderMain.LongStfObj.tw = tw
+        bf, tf = api_helpers.flange_dimensions(stf_type, bf, tf)
         self._CylinderMain.LongStfObj.b = bf
         self._CylinderMain.LongStfObj.tf = tf
         self._CylinderMain.LongStfObj.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
@@ -1003,6 +1006,7 @@ class CylStru():
 
         self._CylinderMain.RingStfObj.hw = hw
         self._CylinderMain.RingStfObj.tw = tw
+        bf, tf = api_helpers.flange_dimensions(stf_type, bf, tf)
         self._CylinderMain.RingStfObj.b = bf
         self._CylinderMain.RingStfObj.tf = tf
         self._CylinderMain.RingStfObj.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
@@ -1032,6 +1036,7 @@ class CylStru():
 
         self._CylinderMain.RingFrameObj.hw = hw
         self._CylinderMain.RingFrameObj.tw = tw
+        bf, tf = api_helpers.flange_dimensions(stf_type, bf, tf)
         self._CylinderMain.RingFrameObj.b = bf
         self._CylinderMain.RingFrameObj.tf = tf
         self._CylinderMain.RingFrameObj.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)

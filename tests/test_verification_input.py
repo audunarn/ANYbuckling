@@ -133,3 +133,43 @@ def test_a4_equal_spacing_does_not_warn():
     with warnings.catch_warnings():
         warnings.simplefilter('error', UserWarning)
         _flat(s=800).get_buckling_results()
+
+
+# ---------------------------------------------------------------- A6 flat bars
+
+@pytest.mark.parametrize('kind', ['FB', 'Flatbar', 'F'])
+@pytest.mark.parametrize('method', [SA, RP])
+def test_a6_flat_bar_ignores_flange_input(kind, method):
+    def build(**flange):
+        o = _flat(stiffener=False, x=100, s=700, t=12, span=4000, method=method)
+        o.set_stiffener(hw=200, tw=12, stf_type=kind, **flange)
+        return o
+
+    default = build()
+    assert (default.Stiffeners.b, default.Stiffeners.tf) == (0, 0)
+    bare = _flat(s=700, t=12, span=4000, x=100, method=method, stf=(200, 12, 0, 0, 'FB'))
+    assert _results(default) == _results(bare)
+    assert _results(build(bf=90, tf=20)) == _results(bare)
+
+
+def test_a6_flat_bar_girder():
+    def build(**flange):
+        o = _flat('Flat plate, stiffened with girder', method=RP)
+        o.set_girder(hw=400, tw=20, stf_type='FB', span=8000, **flange)
+        return o
+
+    assert (build().Girder.b, build().Girder.tf) == (0, 0)
+    assert _results(build()) == _results(build(bf=0, tf=0))
+
+
+@pytest.mark.parametrize('setter, attribute', [('set_longitudinal_stiffener', 'LongStfObj'),
+                                               ('set_ring_stiffener', 'RingStfObj'),
+                                               ('set_ring_girder', 'RingFrameObj')])
+def test_a6_flat_bar_cylinder_stiffeners(setter, attribute):
+    domain = 'Longitudinal Stiffened shell' if attribute == 'LongStfObj' else \
+        'Orthogonally Stiffened shell' if attribute == 'RingFrameObj' else 'Ring Stiffened shell'
+    cyl = CylStru(domain)
+    cyl.set_shell_geometry(radius=5000, thickness=20, distance_between_rings=3000, tot_length_of_shell=20000)
+    getattr(cyl, setter)(hw=200, tw=12, stf_type='FB')
+    stiffener = getattr(cyl._CylinderMain, attribute)
+    assert (stiffener.b, stiffener.tf) == (0, 0)
