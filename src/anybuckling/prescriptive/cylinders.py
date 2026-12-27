@@ -684,8 +684,9 @@ class CylinderAndCurvedPlate():
                     h_tot = obj.hw + obj.tf
                     zt = h_tot -zp
                 else:
-                    se = self._Shell.get_effective_width_shell_plate()
-                    zp = obj.get_cross_section_centroid_with_effective_plate(se=se, tf1=self._Shell.thk) * 1000 # ch7.5.1 page 19
+                    # Figure 1-2: r0 and zt refer to the centroid of the ring frame with effective shell flange leo
+                    # (2.2.13). The moment of inertia Iy above uses lef (3.5.3)/(3.5.4) instead (3.5.2.3).
+                    zp = obj.get_cross_section_centroid_with_effective_plate(se=leo/1000, tf1=self._Shell.thk) * 1000
                     h_tot = self._Shell.thk*1000 + obj.hw + obj.tf
                     zt = h_tot -zp
 
@@ -738,7 +739,7 @@ class CylinderAndCurvedPlate():
                 shsd_ring = ((self._psd / 1e6) * r / t) - parameters[0][0] * parameters[0][3] / (parameters[0][0] + 1) * \
                             ((self._psd / 1e6) * r / t - 0.3 * sxsd[0])
                 shsd.append(np.nan if stucture_objects['Ring Stiffeners'] == None else shsd_ring + self._shsd/1e6)
-                shRsd.append(((self._psd/1e6)*r/t-0.3*sxsd[0])*(1/(1+parameters[0][0]))*(r/rf))
+                shRsd.append(((self._psd/1e6)*r/t-0.3*sxsd[0])*(1/(1+self._ring_stress_alpha(obj, parameters[0][0])))*(r/rf))
                 if self._geometry > 4:
                     sxsd.append(sxsd[0])
                     tsd.append(tsd[0])
@@ -750,7 +751,8 @@ class CylinderAndCurvedPlate():
                 rf = parameters[1][4]
                 shsd.append(((self._psd/1e6)*r/t)-parameters[1][0]*parameters[1][3]/(parameters[1][0]+1)*
                             ((self._psd/1e6)*r/t-0.3*self._sasd/1e6))
-                shRsd.append(((self._psd/1e6)*r/t-0.3*self._sasd/1e6)*(1/(1+parameters[1][0]))*(r/rf))
+                shRsd.append(((self._psd/1e6)*r/t-0.3*self._sasd/1e6)*
+                             (1/(1+self._ring_stress_alpha(obj, parameters[1][0])))*(r/rf))
                 if self._geometry > 4:
                     sxsd.append(sxsd[0])
                     tsd.append(tsd[0])
@@ -765,6 +767,16 @@ class CylinderAndCurvedPlate():
 
         return {'sjsd': sjsd, 'parameters': parameters, 'cross section data': cross_sec_data,
                 'shRsd': shRsd, 'shsd': shsd, 'sxsd': sxsd}
+
+    def _ring_stress_alpha(self, ring, alpha):
+        '''
+        alpha of (2.2.15)/(2.2.16): AR/(leo t) (2.2.12) for ring stiffened shells, AR/(l t) for longitudinally
+        stiffened shells (2.2.5, last sentence).
+        '''
+        if self._LongStf is None:
+            return alpha
+        return ring.get_cross_section_area(include_plate=False)*1000**2/\
+            (self._Shell.dist_between_rings*1000*self._Shell.thk*1000)
 
     def conical_stress_state(self, radius):
         assert self._Shell.cone_alpha is not None, 'Input missing: self._Shell.cone_alpha'

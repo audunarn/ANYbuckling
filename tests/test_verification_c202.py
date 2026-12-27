@@ -219,6 +219,56 @@ def test_v01_cone_pressure_acts_at_every_station(N, p):
 
 
 # ---------------------------------------------------------------------------------------------------------
+# V09: ring stress of longitudinally stiffened shells (2.2.5). V11: centroid with leo (Figure 1-2)
+# ---------------------------------------------------------------------------------------------------------
+def hand_ring_general(r, t, l, ring, p, alpha, sx, fr, As_st=0.0):
+    '''3.5.2.2 with (3.5.5) and (3.5.8), no shear: utilisation of the moment of inertia, r0, zt, ring stress.'''
+    z, _ = with_plate(ring, t, ring_leo(r, t, l))                               # Figure 1-2, point A
+    r0, rf = r + t / 2 - z, r - t / 2 - ring.h - ring.tf
+    zt = r0 - rf
+    lef = min(l, 1.56 * math.sqrt(r * t) / (1 + 12 * t / r))                    # (3.5.3), (3.5.4)
+    _, I = with_plate(ring, t, lef)
+    shr = (p * r / t - NU * sx) / (1 + alpha) * r / rf                          # (2.2.15)
+    Ix = abs(sx) * t * (1 + As_st) * r0 ** 4 / (500 * E * l)
+    Ih = -p * r * r0 ** 2 * l / (3 * E) * (1.5 + 3 * E * zt * 0.005 * r / (r0 ** 2 * (fr / 2 - abs(shr))))
+    return (Ix + Ih) / I, r0, zt, shr
+
+
+def test_v09_ring_stress_of_longitudinally_stiffened_shell_uses_ring_area_over_l_t():
+    r, t, l, fy = 2500, 35, 3800, 235
+    ring = Sec(370, 20, 230, 26)
+    assert ring.b >= 7 * ring.h / math.sqrt(10 + E * ring.h / (fy * r))         # (3.5.11): fr = fy
+    c = build(FULL[3], r=r, t=t, l=l, L=34200, s=490, fy=fy, R=ring)
+    c.set_stresses(psd=-0.95)
+    uf, _, _, shr = hand_ring_general(r, t, l, ring, -0.95, area(ring) / (l * t), 0, fy)
+    assert c._CylinderMain.shell_buckling()['shRsd'][1] == pytest.approx(shr, rel=1e-9)
+    assert c.get_buckling_results()['Heavy ring frame'] == pytest.approx(uf, rel=1e-6)
+
+
+def test_v09_reference_ring_stress():
+    c = build(FULL[3], r=2500, t=35, l=3800, L=34200, s=490, fy=235, R=Sec(370, 20, 150, 26))
+    c.set_stresses(psd=-0.89)
+    alpha = 11300 / (3800 * 35)                                                 # = 0.08496
+    expected = -0.89 * 2500 / 35 / (1 + alpha) * 2500 / (2500 - 17.5 - 396)     # = -70.2
+    assert c._CylinderMain.shell_buckling()['shRsd'][1] == pytest.approx(expected, rel=1e-9)
+    assert not accepted(c)
+
+
+def test_v11_ring_centroid_uses_leo_and_inertia_uses_lef():
+    r, t, l, fy = 4000, 25, 2000, 355
+    ring = Sec(220, 12, 240, 16)
+    assert ring.b >= 7 * ring.h / math.sqrt(10 + E * ring.h / (fy * r))         # (3.5.11): fr = fy
+    c = build(FULL[2], r=r, t=t, l=l, R=ring)
+    c.set_stresses(sasd=-30, psd=-0.4)
+    alpha = area(ring) / (ring_leo(r, t, l) * t)
+    uf, r0, zt, _ = hand_ring_general(r, t, l, ring, -0.4, alpha, -30, fy)
+    parameters = c._CylinderMain.shell_buckling()['parameters'][0]
+    assert parameters[5] == pytest.approx(r0, rel=1e-9)
+    assert parameters[6] == pytest.approx(zt, rel=1e-9)
+    assert c.get_buckling_results()['Ring stiffened shell'] == pytest.approx(uf, rel=1e-6)
+
+
+# ---------------------------------------------------------------------------------------------------------
 # V16: a ring without capacity left for the pressure
 # ---------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize('domain, geo, ring, loads', [
