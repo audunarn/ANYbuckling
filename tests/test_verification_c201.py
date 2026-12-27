@@ -176,3 +176,13 @@ def test_girder_usage_factor_is_continuous_at_zero_axial_force():
         for side in ('Overpressure plate side', 'Overpressure girder side'):
             assert results[0][side] == pytest.approx(results[1][side], rel=1e-3, abs=1e-3)
             assert results[2][side] == pytest.approx(results[1][side], rel=1e-3, abs=1e-3)
+
+
+# F3 - eq. (7.74): l_k is not shorter than 0.5 l (both ends fixed)
+@pytest.mark.parametrize('p', [0.2123, 0.35, 0.45])
+def test_buckling_length_is_limited_to_half_the_span(p):
+    case = dict(s=800, t=18, l=2400, sx=160, p=p, stf=(200, 15, 0, 0, 'FB'), pressure_side='plate side')
+    sec = _section(800, 18, 200, 15, 0, 0)
+    pf = 12 * min(sec['w_plate'], sec['w_flange']) * FY / (2400 ** 2 * 800 * GAMMA_M)      # eq. (7.75)
+    assert p > pf                                              # beyond p_f, where (7.74) gives l_k < 0.5 l
+    assert _stiffener_uf(**case) == pytest.approx(_stiffener_uf(buckling_length_factor_stf=0.5, **case))

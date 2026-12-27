@@ -1938,6 +1938,8 @@ class AllStructure():
 
         With a tensile axial force (N_Sd < 0) the yield resistance N_Rd replaces N_ks,Rd and N_kp,Rd in
         eq. (7.50)-(7.64) and no amplification 1/(1 - N_Sd/N_E) is applied, see _tension_section_usage.
+        For a continuous stiffener the buckling length of eq. (7.74) is not taken below 0.5 l, the value
+        for two fixed ends.
         '''
         E = self._E / 1e6
         v = self._v
@@ -2160,7 +2162,8 @@ class AllStructure():
 
         if self._buckling_length_factor_stf is None:
             if self._stf_end_support == 'Continuous':
-                lk = l*(1-0.5*abs(psd_min_adj/pf))
+                # eq. (7.74), not below the value for two fixed ends (the formula reaches 0 at p_Sd = 2 p_f)
+                lk = max(l*(1-0.5*abs(psd_min_adj/pf)), 0.5*l)
 
             else:
                 lk = l
