@@ -1708,7 +1708,7 @@ class AllStructure():
         # One evaluation of the member checks for each combination of sigma_x and sigma_y sides (only one when
         # no end stresses change sign). All quantities derived from a stress stay within its evaluation; the
         # largest usage factor of each result is reported.
-        stiffener_ufs, girder_ufs = [], []
+        stiffener_ufs, girder_ufs, sniped_end_ufs = [], [], []
         # the check that stopped an optimising run early, under the key of the ordinary result
         result_keys = {'UF Shear force': 'Shear capacity', 'UF shear force': 'Shear capacity',
                        'UF Plate resistance': 'Resistance between stiffeners'}
@@ -1719,6 +1719,8 @@ class AllStructure():
                 if all([optimizing, type(stf_pla) == list]):
                     return_dummy['Stiffener'][result_keys[stf_pla[0]]] = stf_pla[1]
                     return return_dummy
+                if 'UF sniped end plate' in stf_pla:
+                    sniped_end_ufs.append(stf_pla['UF sniped end plate'])
                 continuous = self._stf_end_support == 'Continuous'
                 stiffener_ufs.append((
                     stf_pla['UF Plate side' if continuous else 'UF simply supported plate side'],
@@ -1739,6 +1741,10 @@ class AllStructure():
             [max(ufs) for ufs in zip(*stiffener_ufs)] if stiffener_ufs else (0, 0, 0, 0)
         girder_buckling_pl_side, girder_buckling_girder_side, girder_shear_capacity = \
             [max(ufs) for ufs in zip(*girder_ufs)] if girder_ufs else (0, 0, 0)
+
+        # Kept with 'Local buckling', which consumers leave out when they take the largest usage factor
+        if sniped_end_ufs and not optimizing:
+            local_buckling['Sniped end plate yield'] = max(sniped_end_ufs)
 
         return {'Plate': {'Plate buckling': up_buckling},
                 'Stiffener': {'Overpressure plate side': stf_buckling_pl_side,
@@ -2122,6 +2128,13 @@ class AllStructure():
         As = self._Stiffener.tw*self._Stiffener.hw + self._Stiffener.b*self._Stiffener.tf
 
         NSd = sxsd*(As+s*t)+ttf*s*t
+
+        # Where a sniped stiffener ends, the plate alone carries N_Sd. RP-C201 has no equation for this; it is a
+        # separate yield check (owner decision 2026-12-27) and not part of any of its usage factors.
+        if self._stf_end_support != 'Continuous' and s*t > 0:
+            sx_plate = NSd/(s*t)
+            stf_pl_data['UF sniped end plate'] = max(
+                math.sqrt(sx_plate**2 + sy**2 - sx_plate*sy + 3*tsd**2) for sy in (sig_y1, sig_y2))/fy*gammaM
 
         #7.4  Resistance of plate between stiffeners
         ksp = math.sqrt(1-3*math.pow(tsd/fy,2)) if tsd < (fy/math.sqrt(3)) else 0

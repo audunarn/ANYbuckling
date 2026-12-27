@@ -346,6 +346,9 @@ class FlatStru():
         Girder: {'Overpressure plate side': UF, 'Overpressure girder side': UF, 'Shear capacity': UF}\n
         Local buckling {'Stiffener': [max web height, max flange outstand], 'Girder': [...]}\n
         (allowable dimensions in mm per DNV-RP-C201 sec. 9.1; 0 means not checked, e.g. flat-bar web)\n
+        With sniped stiffeners 'Local buckling' also holds 'Sniped end plate yield': the plate alone where the\n
+        stiffener ends (von Mises with N_Sd / (s t), against fy / gamma_M). It is a separate check, not part of\n
+        any usage factor above, so it has to be checked in addition to them.\n
         SemiAnalytical returns a method result dictionary with buckling/ultimate UF,\n
         raw UF, validity, and selected UF fields.\n
         Raw UFs are the solver values with the nominal yield stress. 'buckling UF' and 'ultimate UF' are the raw\n

@@ -524,3 +524,35 @@ def test_z_star_search_is_stable_for_a_continuous_stiffener_with_reversing_stres
 
     values = [uf(sy2) for sy2 in (-1e-2, -1e-3, -1e-6, 0.0, 1e-6, 1e-3)]
     assert values == pytest.approx([values[0]] * len(values), rel=1e-4)
+
+
+# Owner decision 2026-12-27: the plate alone where a sniped stiffener ends, reported outside the usage factors
+SNIPED_END = dict(s=300, t=20, l=1200, stf=(150, 40, 0, 0, 'FB'), stiffener_support='Sniped')
+
+
+@pytest.mark.parametrize('domain', [STIFFENED, GIRDER])
+@pytest.mark.parametrize('sx', [-175.0, 175.0])
+def test_plate_at_a_sniped_stiffener_end_carries_the_whole_axial_force(domain, sx):
+    results = _panel(domain, sx=sx, **SNIPED_END).get_buckling_results()
+    sigma_plate = sx * (150 * 40 + 300 * 20) / (300 * 20)                       # N_Sd / (s t)
+    assert results['Local buckling']['Sniped end plate yield'] == pytest.approx(
+        _von_mises_usage(sigma_plate, 0.0))
+    assert results['Local buckling']['Sniped end plate yield'] == pytest.approx(1.133803, rel=1e-6)
+    if sx < 0:
+        assert max(results['Stiffener'].values()) == pytest.approx(0.937847, rel=1e-5)
+    assert set(results) == {'Plate', 'Stiffener', 'Girder', 'Local buckling'}
+    for member in ('Plate', 'Stiffener', 'Girder'):                             # not part of any usage factor
+        assert all(uf < 1.0 for uf in results[member].values()) or sx > 0
+
+
+@pytest.mark.parametrize('sx1, sx2', [(100.0, -175.0), (-175.0, 100.0)])
+def test_sniped_end_plate_yield_covers_both_edges_and_both_ends(sx1, sx2):
+    panel = _panel(**SNIPED_END)
+    panel.set_stresses(pressure=0, sigma_x1=sx1, sigma_x2=sx2, sigma_y1=60, sigma_y2=-80, tau_xy=30)
+    expected = max(_von_mises_usage(sx * 2, sy, 30) for sx in (sx1, sx2) for sy in (60, -80))
+    assert panel.get_buckling_results()['Local buckling']['Sniped end plate yield'] == pytest.approx(expected)
+
+
+def test_continuous_stiffener_has_no_sniped_end_check():
+    case = dict(SNIPED_END, stiffener_support='Continuous')
+    assert 'Sniped end plate yield' not in _panel(sx=-175, **case).get_buckling_results()['Local buckling']
