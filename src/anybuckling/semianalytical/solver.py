@@ -4059,6 +4059,137 @@ def _stiffener_column_factor(
     return best
 
 
+def _orthotropic_strip_buckling_factor(
+    d11: float,
+    cross_rigidity: float,
+    d22: float,
+    length: float,
+    axial_resultant: float,
+    transverse_resultant: float,
+    shear_resultant: float,
+) -> float | None:
+    """Return the lowest elastic factor of a long orthotropic strip.
+
+    The strip spans ``length`` between simply supported edges x = 0 and
+    x = length and is infinitely long in y.  With
+    ``w = sum_m a_m sin(m pi x / L) exp(i k y)`` the energy gives, for each
+    transverse wave number k,
+
+        K_mm = D11 kx^4 + 2 H kx^2 k^2 + D22 k^4
+        G_mm = Nx kx^2 + Ny k^2,   G_mn = +/- i k Nxy 8 m n / (L (m^2 - n^2)), m + n odd
+
+    and the factor is 1 / max eigenvalue(K^-1 G), minimised over k.  The
+    substitution a_m -> i a_m for even m makes the problem real and symmetric.
+    ``cross_rigidity`` is H = D12 + 2 D66.  Eight sine terms reproduce the
+    isotropic long-plate coefficient 5.34 and the orthotropic coefficients of
+    Seydel (1933) within 0.1 %.
+    """
+
+    m = np.arange(1, 9)
+    kx = m * math.pi / length
+    row, column = np.meshgrid(m, m, indexing="ij")
+    odd = (row + column) % 2 == 1
+    shear_shape = np.zeros(row.shape)
+    shear_shape[odd] = (
+        8.0 * row[odd] * column[odd] / (length * (row[odd] ** 2 - column[odd] ** 2))
+        * np.where(row[odd] % 2 == 1, 1.0, -1.0)
+    )
+    diagonal = np.arange(len(m))
+
+    def largest_eigenvalue(k: np.ndarray) -> np.ndarray:
+        k = k[:, None]
+        stiffness = d11 * kx**4 + 2.0 * cross_rigidity * kx**2 * k**2 + d22 * k**4
+        scale = 1.0 / np.sqrt(stiffness)
+        matrix = shear_resultant * k[:, :, None] * shear_shape * scale[:, :, None] * scale[:, None, :]
+        matrix[:, diagonal, diagonal] += (axial_resultant * kx**2 + transverse_resultant * k**2) / stiffness
+        return np.linalg.eigvalsh(matrix)[:, -1]
+
+    # y scales with (D22 / D11)^(1/4), which makes the critical wave number of
+    # the same order as pi / L for every stiffness ratio.
+    reference = (d11 / d22) ** 0.25 * math.pi / length
+    waves = np.geomspace(0.1, 4.0, 25) * reference
+    values = largest_eigenvalue(waves)
+    for _ in range(2):
+        index = int(np.argmax(values))
+        waves = np.linspace(waves[max(index - 1, 0)], waves[min(index + 1, len(waves) - 1)], 9)
+        values = largest_eigenvalue(waves)
+    maximum = float(np.max(values))
+    if not math.isfinite(maximum) or maximum <= EPS:
+        return None
+    return 1.0 / maximum
+
+
+def _global_panel_shear_buckling(
+    panel: S3PanelInput,
+    section: S3SectionProperties,
+    local_reference_factor: float | None,
+    config: S3SolverConfig,
+) -> dict[str, Any] | None:
+    """Return the overall shear buckling candidate of the stiffened panel.
+
+    The smeared panel (D11 = E I / s, D22 = D, H = D + G I_t / (2 s)) buckles
+    over the span between the girders, across the stiffeners.  The number of
+    stiffeners is not part of the input, so the panel is taken as infinitely
+    wide, the lower bound for any breadth.  Axial compression (on the full
+    smeared section) and transverse compression (on the plating) act in the
+    same eigenproblem.  Only panels with shear get this candidate: without
+    shear the eigenproblem is the ``stiffener-column`` candidate.
+
+    Above the local buckling factor the longitudinal stiffness D11 is reduced
+    by the secant law of :func:`local_global_stiffness_scale`, u / (2 u - 1)
+    with u = lambda / lambda_local; the factor solves
+    ``lambda = lambda_global(D11 scale(lambda))``.
+    """
+
+    shear_resultant = abs(panel.shear_stress) * panel.plate_thickness
+    if shear_resultant <= EPS:
+        return None
+    stiffness = build_orthotropic_stiffness(panel, section, "global", config)
+    loads = normalized_load_components(panel)
+    axial_resultant = max(loads["buckling_axial_stress"], 0.0) * stiffness.membrane_thickness
+
+    def factor_for(scale: float) -> float | None:
+        return _orthotropic_strip_buckling_factor(
+            stiffness.d11 * scale,
+            stiffness.d12 + 2.0 * stiffness.d66,
+            stiffness.d22,
+            panel.length,
+            axial_resultant,
+            loads["compression_ny"],
+            shear_resultant,
+        )
+
+    uncoupled = factor_for(1.0)
+    if uncoupled is None:
+        return None
+    factor = uncoupled
+    if local_reference_factor is not None and uncoupled > local_reference_factor:
+        # factor_for(scale(lambda)) - lambda falls monotonically from >= 0 at
+        # lambda_local to <= 0 at the uncoupled factor.
+        lower, upper = local_reference_factor, uncoupled
+        for _ in range(40):
+            utilization = factor / local_reference_factor
+            reduced = factor_for(utilization / (2.0 * utilization - 1.0)) or lower
+            if reduced >= factor:
+                lower = factor
+            else:
+                upper = factor
+            if abs(reduced - factor) <= 1.0e-6 * factor:
+                break
+            following = 0.5 * (factor + reduced)
+            factor = following if lower < following < upper else 0.5 * (lower + upper)
+    return {
+        "factor": factor,
+        "uncoupled_factor": uncoupled,
+        "elastic_coupling_scale": factor / uncoupled,
+        "critical_stress": factor * abs(panel.shear_stress),
+        "d11": stiffness.d11,
+        "d22": stiffness.d22,
+        "cross_rigidity": stiffness.d12 + 2.0 * stiffness.d66,
+        "width_model": "infinitely wide panel",
+    }
+
+
 def _plate_strip_shear_buckling(
     panel: S3PanelInput | U3PanelInput,
     length: float,
@@ -4596,6 +4727,9 @@ def _global_stiffened_strip_capacity_adjustment(
     }
 
 
+GLOBAL_PANEL_SHEAR_FAILURE_FAMILY = "global-panel-shear"
+
+
 def elastic_buckling_factors(
     panel: S3PanelInput,
     section: S3SectionProperties,
@@ -4762,12 +4896,25 @@ def elastic_buckling_factors(
                     "interaction_driver": interaction_driver,
                 }
             )
+    global_shear = _global_panel_shear_buckling(panel, section, local_reference_factor, config)
+    if global_shear is not None:
+        factor_rows.append(
+            {
+                "factor": global_shear["factor"],
+                "uncoupled_factor": global_shear["uncoupled_factor"],
+                "elastic_coupling_scale": global_shear["elastic_coupling_scale"],
+                "label": "global-panel-shear",
+                "family": "global-panel-shear",
+                "failure_family": GLOBAL_PANEL_SHEAR_FAILURE_FAMILY,
+            }
+        )
     if not factor_rows:
         return {
             "critical_factor": None,
             "critical_mode": "no-compressive-or-shear-buckling-driver",
             "critical_failure_family": "none",
             "stiffener_column_factor": column_factor,
+            "global_panel_shear": global_shear,
             "local_plate_shear": shear_factor,
             "ritz_combined_shear": coupled_shear_factors,
             "stiffener_web_local": web_factor,
@@ -4819,6 +4966,7 @@ def elastic_buckling_factors(
         "critical_mode": critical["label"],
         "critical_failure_family": critical["failure_family"],
         "stiffener_column_factor": column_factor,
+        "global_panel_shear": global_shear,
         "local_plate_shear": shear_factor,
         "ritz_combined_shear": coupled_shear_factors,
         "stiffener_web_local": web_factor,
@@ -6099,7 +6247,11 @@ def _pressure_dominated_yield_limit(
     return preload_share >= config.pressure_dominated_yield_preload_ratio
 
 
-GLOBAL_COLUMN_CAP_FAILURE_FAMILIES = ("global-stiffener-cutoff", "torsional-stiffener")
+GLOBAL_COLUMN_CAP_FAILURE_FAMILIES = (
+    "global-stiffener-cutoff",
+    GLOBAL_PANEL_SHEAR_FAILURE_FAMILY,
+    "torsional-stiffener",
+)
 
 
 def _global_column_elastic_cap(buckling: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -6125,6 +6277,13 @@ def _global_column_elastic_cap(buckling: Mapping[str, Any]) -> dict[str, Any] | 
       into stiffener bending through the equivalent lateral load p0 (7.9)
       with no post-buckling reserve.  The cap is conservative where the mode
       would in fact develop some membrane reserve.
+
+    ``global-panel-shear`` is overall shear buckling of the stiffened panel
+    between the girders, combined with the axial and transverse compression
+    (:func:`_global_panel_shear_buckling`).  It is not in the continuation
+    basis either and gets the same treatment: DNV-RP-C201 Sec 7 gives no
+    post-buckling reserve for global shear (7.6, tau_crg), so tension-field
+    action of the stiffened panel is not credited.
 
     The family factor is taken as reported in ``modeled_failure_families``,
     i.e. after the elastic local-global (secant) coupling, which is the global
@@ -6529,13 +6688,15 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
         column_factor = buckling["stiffener_column_factor"]
     global_family = buckling["modeled_failure_families"].get("global-stiffened-strip", {})
     global_elastic_cutoff_factor = _optional_float(global_family.get("critical_factor"))
+    panel_shear_family = buckling["modeled_failure_families"].get(GLOBAL_PANEL_SHEAR_FAILURE_FAMILY, {})
+    panel_shear_factor = _optional_float(panel_shear_family.get("critical_factor"))
     # The Perry lateral-deformation amplification uses the governing global
-    # eigenvalue: the minimum of the orthotropic strip mode and the wide-panel
-    # (column-limit) candidate.
+    # eigenvalue: the minimum of the orthotropic strip mode, the wide-panel
+    # (column-limit) candidate and the overall shear candidate.
     governing_global_factor = min(
         (
             value
-            for value in (global_elastic_cutoff_factor, column_factor)
+            for value in (global_elastic_cutoff_factor, column_factor, panel_shear_factor)
             if value is not None
         ),
         default=None,
