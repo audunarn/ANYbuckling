@@ -233,3 +233,44 @@ def test_b3_plates_without_a_converged_basis_are_marked_or_refused():
     assert result.valid and result.confidence == 'low'
     assert S.solve_u3_panel(beyond).invalid_reason == 'slenderness'
     assert S.solve_u3_panel(u3(3000, 600, 12, sx=60)).confidence == 'medium'
+
+
+# B5 -- unequal axial end stresses of the same sign ----------------------------------------------------------------------
+def flat_panel(sx1, sx2, sy=0.0, tau=0.0, p=0.0):
+    '''FlatStru panel 3000 x 600 x 10 with T 250 x 10 + 100 x 15, SemiAnalytical method.'''
+    from anybuckling import FlatStru
+    panel = FlatStru('Flat plate, stiffened')
+    panel.set_material(mat_yield=355, emodule=210000, material_factor=1.15, poisson=0.3)
+    panel.set_plate_geometry(spacing=600, thickness=10, span=3000)
+    panel.set_stresses(pressure=p, sigma_x1=sx1, sigma_x2=sx2, sigma_y1=sy, sigma_y2=sy, tau_xy=tau)
+    panel.set_stiffener(hw=250, tw=10, bf=100, tf=15, stf_type='T', spacing=600)
+    panel.set_fixation_parameters()
+    panel.set_buckling_parameters(calculation_method='SemiAnalytical S3/U3', buckling_acceptance='ultimate',
+                                  stiffened_plate_effective_aginst_sigy=True)
+    return panel.get_buckling_results()
+
+
+@pytest.mark.parametrize('ends', [(-170, -10), (-10, -170)])
+def test_b5_the_less_stressed_end_can_govern_the_yield_check(ends):
+    '''sy = -340: von Mises at the end with sx = -10 is larger than at the end with sx = -170 (Astra H01).'''
+    exact = math.sqrt(10 ** 2 - 10 * 340 + 340 ** 2) / 355 * 1.15
+    result = flat_panel(*ends, sy=-340)
+    assert result['ultimate UF'] >= exact * (1 - 1e-3)
+
+
+@pytest.mark.parametrize('sx1, sx2, sy, tau', [(170, 40, 60, 20), (-170, -40, -200, 0), (120, 0, 0, 60)])
+def test_b5_result_is_the_envelope_of_the_two_ends(sx1, sx2, sy, tau):
+    both = flat_panel(sx1, sx2, sy, tau)
+    ends = [flat_panel(sx, sx, sy, tau) for sx in (sx1, sx2)]
+    for key in ('ultimate UF raw', 'buckling UF raw'):
+        assert both[key] == pytest.approx(max(end[key] for end in ends), rel=1e-12)
+
+    assert flat_panel(sx2, sx1, sy, tau)['ultimate UF raw'] == both['ultimate UF raw']
+
+
+@pytest.mark.parametrize('sx1, sx2', [(100, 0), (-100, 0), (100, 1), (-100, -1)])
+def test_b5_an_almost_unloaded_end_does_not_invalidate_the_panel(sx1, sx2):
+    both, governing = flat_panel(sx1, sx2), flat_panel(sx1, sx1)
+    assert both['valid prediction'] == 1
+    assert both['ultimate UF raw'] == pytest.approx(governing['ultimate UF raw'], rel=1e-12)
+    assert both['buckling UF raw'] == pytest.approx(governing['buckling UF raw'], rel=1e-12)

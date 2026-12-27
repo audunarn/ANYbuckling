@@ -1031,36 +1031,25 @@ def _anystructure_csr_requirement(panel: S3PanelInput | U3PanelInput) -> dict[st
     return requirement
 
 
-def _anystructure_axial_design_stress(sigma_x1: float, sigma_x2: float) -> float:
-    """Return the single S3 axial stress for same-sign end stresses.
-
-    The reduced S3 input carries one axial stress.  For same-sign ends the end
-    with the larger magnitude governs.  Mixed-sign ends cannot be represented
-    by one value; :func:`_anystructure_axial_end_stresses` returns both ends so
-    that the adapters solve each end and report the envelope.  This helper
-    keeps the compression end for mixed-sign input (the first of those solves).
-    """
-
-    if sigma_x1 * sigma_x2 >= 0:
-        return sigma_x1 if abs(sigma_x1) > abs(sigma_x2) else sigma_x2
-    return max(sigma_x1, sigma_x2)
-
-
 def _anystructure_axial_end_stresses(sigma_x1: float, sigma_x2: float) -> list[tuple[str, float]]:
     """Return the S3 axial design stress(es) to solve, labelled by end.
 
-    Same-sign ends give the single governing value.  Mixed-sign ends give the
-    compression end and the tension end; neither end alone bounds the other
-    (a large tension end yields before a small compression end buckles), so
-    both are solved and the envelope is reported.
+    The reduced S3 input carries one axial stress.  Equal ends give one value.
+    Unequal ends are both solved and the envelope is reported, because neither
+    end bounds the other: the von Mises stress is largest at the end with the
+    smaller axial stress when the transverse stress has the same sign, and a
+    large tension end yields before a small compression end buckles.  The first
+    entry is the end with the larger magnitude, or the compression end when
+    the signs differ.
     """
 
-    if sigma_x1 * sigma_x2 >= 0:
-        return [("single", _anystructure_axial_design_stress(sigma_x1, sigma_x2))]
-    return [
-        ("compression-end", max(sigma_x1, sigma_x2)),
-        ("tension-end", min(sigma_x1, sigma_x2)),
-    ]
+    if sigma_x1 == sigma_x2:
+        return [("single", sigma_x1)]
+    high, low = max(sigma_x1, sigma_x2), min(sigma_x1, sigma_x2)
+    if sigma_x1 * sigma_x2 < 0:
+        return [("compression-end", high), ("tension-end", low)]
+    ends = [("more-compressed-end", high), ("less-compressed-end", low)]
+    return ends if abs(high) >= abs(low) else ends[::-1]
 
 
 def _anystructure_load_factor(all_structure: Any, name: str) -> float:
@@ -1130,10 +1119,10 @@ def anystructure_panel_inputs(
 ) -> list[tuple[str, S3PanelInput | U3PanelInput]]:
     """Return every S3/U3 input the ANYstructure adapters must solve.
 
-    One labelled input is returned for U3 panels and for S3 panels with
-    same-sign axial end stresses.  S3 panels with mixed-sign axial end
-    stresses return the compression-end and the tension-end inputs; the
-    adapters report the envelope (maximum usage factor) of both solves.
+    One labelled input is returned for U3 panels and for S3 panels with equal
+    axial end stresses.  S3 panels with unequal axial end stresses return one
+    input per end; the adapters report the envelope (maximum usage factor) of
+    both solves.  An end without any in-plane stress is left out.
     """
 
     all_structure = calc_object[0] if isinstance(calc_object, (list, tuple)) else calc_object
@@ -1163,6 +1152,10 @@ def anystructure_panel_inputs(
                 stiffener.sigma_x2 * stress_factor,
             )
         )
+        if len(axial_ends) > 1 and not any(
+            (stiffener.sigma_y1, stiffener.sigma_y2, stiffener.tau_xy)
+        ):
+            axial_ends = [end for end in axial_ends if end[1] != 0.0]
         for label, sigxd in axial_ends:
             panels.append(
                 (
@@ -1240,9 +1233,9 @@ def anystructure_panel_input(calc_object: Any, lat_press: float = 0.0) -> S3Pane
     ANYstructure optimization: kPa in, MPa on the solver input surface.
     Dimensions are taken in mm (``CalcScantlings`` exposes spacing and
     scantlings in mm and the span in m).  The AllStructure stress and pressure
-    load factors are applied.  For S3 panels with mixed-sign axial end stresses
-    this returns the compression-end input; :func:`anystructure_panel_inputs`
-    returns both ends, which the SemiAnalytical adapters solve.
+    load factors are applied.  For S3 panels with unequal axial end stresses
+    this returns the first end; :func:`anystructure_panel_inputs` returns both
+    ends, which the SemiAnalytical adapters solve.
     """
 
     panels = anystructure_panel_inputs(calc_object, lat_press)
@@ -1261,18 +1254,17 @@ def _solve_panel(panel: S3PanelInput | U3PanelInput, config: S3SolverConfig) -> 
 def _anystructure_envelope_result(
     solved_ends: Sequence[tuple[str, S3PanelInput | U3PanelInput, S3Result]],
 ) -> S3Result:
-    """Combine the per-end solves of a mixed-sign S3 input into one envelope result.
+    """Combine the per-end solves of an S3 input with unequal ends into one result.
 
     A single solve is returned unchanged.  For two ends the reported usage
     factors are the maxima over the ends; the result is valid only when every
     end is valid (fail closed), and the confidence is the lowest of the ends.
 
-    One exception: a tension end that does not collapse within
-    ``max_load_factor`` is not a failed solve.  Its ultimate usage factor is
-    below ``1 / max_load_factor``, and its elastic buckling factor is not below
-    the compression end's (the ends differ only in sigma_x, and tension adds a
-    positive semi-definite term to the stiffness), so it is entered with the
-    usage factor bound ``1 / max_load_factor``.
+    One exception: an end that does not collapse within ``max_load_factor`` is
+    not a failed solve.  Its ultimate usage factor is below
+    ``1 / max_load_factor``, so it is entered with that bound, and with its
+    elastic buckling usage factor when that is larger.  At least one end must
+    be solved.
 
     The ``buckling`` and ``buckling_strength`` diagnostics are taken from the
     end that governs the buckling usage factor; all other diagnostics come
@@ -1285,11 +1277,19 @@ def _anystructure_envelope_result(
     bounded_ends = {
         label: 1.0 / max(float(result.diagnostics.get("max_load_factor") or 0.0), EPS)
         for label, _, result in solved_ends
-        if label == "tension-end"
-        and not result.valid
+        if not result.valid
         and result.invalid_reason == "no-collapse-within-load-range"
         and float(result.diagnostics.get("max_load_factor") or 0.0) > EPS
     }
+    if len(bounded_ends) == len(solved_ends):
+        bounded_ends = {}
+    bounded_elastic = [
+        1.0 / factor
+        for label, _, result in solved_ends
+        if label in bounded_ends
+        and (factor := _optional_float((result.diagnostics.get("buckling") or {}).get("critical_factor")))
+        and factor > EPS
+    ]
     end_rows = [
         {
             "end": label,
@@ -1305,8 +1305,8 @@ def _anystructure_envelope_result(
         for label, panel, result in solved_ends
     ]
     envelope_note = (
-        "mixed-sign axial end stresses: the compression end and the tension end are solved "
-        "separately and the reported usage factors are the envelope (maximum) of both"
+        "unequal axial end stresses: both ends are solved separately and the reported "
+        "usage factors are the envelope (maximum) of both"
     )
     bound_notes = [
         f"{label} does not collapse within the load range: entered in the envelope with the "
@@ -1350,12 +1350,12 @@ def _anystructure_envelope_result(
         float(result.elastic_buckling_usage_factor)
         for _, _, result in solved_ends
         if result.elastic_buckling_usage_factor is not None
-    ]
+    ] + bounded_elastic
     confidence = min(
         (result.confidence for _, _, result in solved_ends),
         key=lambda value: _CONFIDENCE_RANK.get(value, 0),
     )
-    confidence_reasons: list[str] = ["axial-stress-envelope:mixed-sign-ends"]
+    confidence_reasons: list[str] = ["axial-stress-envelope:unequal-ends"]
     for label, _, result in solved_ends:
         confidence_reasons.extend(f"{label}:{reason}" for reason in result.confidence_reasons)
     diagnostics = dict(ultimate_result.diagnostics)
@@ -1375,7 +1375,9 @@ def _anystructure_envelope_result(
         "bound_notes": bound_notes,
     }
     return S3Result(
-        buckling_usage_factor=max(float(buckling_result.buckling_usage_factor), usage_floor),
+        buckling_usage_factor=max(
+            [float(buckling_result.buckling_usage_factor), usage_floor] + bounded_elastic
+        ),
         ultimate_usage_factor=max(float(ultimate_result.ultimate_usage_factor), usage_floor),
         valid=True,
         elastic_buckling_usage_factor=max(elastic_values) if elastic_values else None,
@@ -1394,7 +1396,7 @@ def solve_anystructure_panel(
 ) -> dict[str, Any]:
     """Return an ANYstructure-friendly SemiAnalytical result dictionary.
 
-    S3 panels with mixed-sign axial end stresses are solved at both ends and
+    S3 panels with unequal axial end stresses are solved at both ends and
     the envelope is reported (see :func:`anystructure_panel_inputs`).
     """
 
@@ -1528,7 +1530,7 @@ def _predict_anystructure_uf_core(
             return float(cached[0]), float(cached[1]), float(cached[2]), float(cached[3])
 
     if method == "buckling" and isinstance(panel, S3PanelInput):
-        # One-way filter on the first (single or compression-end) input: the
+        # One-way filter on the first (single or most stressed) input: the
         # envelope buckling usage can only be larger, so a rejection holds.
         prefilter = _s3_buckling_early_reject_vector(
             panel,
