@@ -146,10 +146,10 @@ def _interaction_factors(section, plastic, susceptible, slenderness, n, cm):
         kzz = cz * (1 + 0.6 * min(lz, 1.0) * nz)
         kyz, kzy, coefficient = kzz, 0.8 * kyy, 0.05
     if susceptible:
-        kzy = 1 - coefficient * min(lz, 1.0) / (clt - 0.25) * nz
+        twisting = 1 - coefficient * min(lz, 1.0) / (clt - 0.25) * nz
         if plastic and lz < 0.4:
-            kzy = min(0.6 + lz, kzy)
-        kzy = max(0.0, kzy)
+            twisting = min(0.6 + lz, twisting)
+        kzy = max(0.0, twisting) if section.is_i else max(kzy, twisting)
     return kyy, kyz, kzy, kzz
 
 
@@ -531,7 +531,9 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         checks['beam-column (6.61)'] = worst + kyy * moment / (Wy * f1)
     elif compression and (My_max > 0 or Mz_max > 0):
         cy, cz = equivalent_moment_factor(My1, My2, middle), equivalent_moment_factor(Mz1, Mz2, (Mz1 + Mz2) / 2)
-        kyy, kyz, kzy, kzz = _interaction_factors(s, plastic, s.is_i and not held, (slenderness['y'], slenderness['z']),
+        # A box that is slender enough for lateral-torsional buckling can also twist
+        susceptible = not held and (s.is_i or chi_lt < 1)
+        kyy, kyz, kzy, kzz = _interaction_factors(s, plastic, susceptible, (slenderness['y'], slenderness['z']),
                                                   (usage['y'], usage['z']), (cy, cz, cy))
         steps.update({'Cmy': cy, 'Cmz': cz, 'kyy': kyy, 'kyz': kyz, 'kzy': kzy, 'kzz': kzz})
         my, mz = My_max / (chi_lt * Wy * f1), Mz_max / (Wz * f1)

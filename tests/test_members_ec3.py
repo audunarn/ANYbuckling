@@ -301,6 +301,8 @@ def test_interaction_for_every_table_row(section, W, L, restrained):
     curves = {id(HEB200): 'bc', id(WELDED): 'bc', id(BOX): 'cc'}[id(s)]
     ny, nz = N / (ec3_chi(ly, curves[0]) * s.A * FY), N / (ec3_chi(lz, curves[1]) * s.A * FY)
     k = factors(s, W == 'pl', s.is_i and not restrained, ly, lz, ny, nz, .8, .4, .8)
+    if r.steps['chi LT'] < 1 and not s.is_i:          # a slender box: the larger of both tables
+        k = tuple(map(max, k, factors(s, W == 'pl', True, ly, lz, ny, nz, .8, .4, .8)))
     assert (r.steps['kyy'], r.steps['kyz'], r.steps['kzy'], r.steps['kzz']) == pytest.approx(k, rel=1e-6)
     lag_y, lag_z = r.steps['shear lag y'], r.steps['shear lag z']      # tested on their own below
     my = My[0] / (lag_y * r.steps['chi LT'] * getattr(s, f'W{W}_y') * FY)
@@ -310,6 +312,24 @@ def test_interaction_for_every_table_row(section, W, L, restrained):
         ncr = (G * 1e6 * s.It + math.pi ** 2 * E * 1e6 * s.Iw / L ** 2) * s.A / (s.Iy + s.Iz)
         nz = max(nz, N / (ec3_chi(math.sqrt(s.A * FY / ncr), 'c') * s.A * FY))
     assert r.checks['beam-column (6.62)'] == pytest.approx(nz + k[2] * my + k[3] * mz, rel=1e-6)
+
+
+def test_slender_box_uses_the_table_for_members_that_twist():
+    s = MemberSection.welded_box(.60, .15, .012, .020)
+    loads = dict(L=14.0, N=-1e5, My=(875e3, 875e3))
+    r, held = run(s, **loads), run(s, torsionally_restrained=True, **loads)
+    assert r.steps['chi LT'] < 1 and r.steps['kzy'] == pytest.approx(.981269, abs=1e-5)
+    assert r.checks['beam-column (6.62)'] == r.uf == pytest.approx(1.060411, abs=1e-4)
+    assert held.steps['kzy'] == pytest.approx(.6 * held.steps['kyy'])
+    for N in (-1e4, -5e5, -1e6, -1.5e6):              # never below the row for members that do not twist
+        for My in ((4e5, 4e5), (4e5, 3e5)):
+            one = run(s, L=14.0, N=N, My=My)
+            if one.status == 'refused':               # class 4 with much axial force
+                assert N <= -1e6
+                continue
+            assert one.steps['kzy'] >= .6 * one.steps['kyy'] * (1 - 1e-12)
+    # below a slenderness of 0.2, lateral-torsional buckling may be ignored: 6.3.2.2(4)
+    assert run(BOX, L=2.0, N=-1e5, My=(3e4, 3e4)).steps['chi LT'] == 1
 
 
 @pytest.mark.parametrize('L', [1.0, 4.0, 10.0])
