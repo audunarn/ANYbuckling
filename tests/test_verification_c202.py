@@ -501,7 +501,7 @@ def test_v11_ring_centroid_uses_leo_and_inertia_uses_lef():
     (FULL[2], dict(r=4858.41, t=23.7338, l=2423.94, L=31511.3, s=744.5, k=2.0, fy=420, endcap=False),
      (113.195, 21.7370), dict(sasd=-28.6157, smsd=89.2490, tTsd=37.9648, psd=-0.319781)),
     (PANEL[2], dict(r=3279.89, t=40.7378, l=4429.59, L=31007.1, s=448.0, k=0.7, fy=420, endcap=False),
-     (183.747, 14.5739), dict(sasd=-194.027, smsd=86.1095, tTsd=33.1072, tQsd=40.4219, psd=-0.578332)),
+     (183.747, 14.5739), dict(sasd=-194.027, smsd=-86.1095, tTsd=33.1072, tQsd=40.4219, psd=-0.578332)),
 ])
 def test_v16_exhausted_ring_fails_without_exception(domain, geo, ring, loads):
     Z = curvature(geo['r'], geo['t'], geo['l'])
@@ -620,7 +620,7 @@ def test_c25_heavy_ring_frame_stress_includes_bending(domain, a, m, x_ring):
     assert ring.b >= 7 * ring.h / math.sqrt(10 + E * ring.h / (fy * r))         # (3.5.11): fr = fy
     c = build(domain, r=r, t=t, l=l, L=34200, s=490, fy=fy, R=ring)
     c.set_stresses(sasd=a, smsd=m, psd=p, shsd=-12)
-    x_inertia = a - abs(m)                    # (3.5.5), unchanged
+    x_inertia = a + m if domain in PANEL else a - abs(m)  # (3.5.5)
     uf, _, _, shr = hand_ring_general(r, t, l, ring, p, area(ring) / (l * t), x_inertia, fy,
                                       area(STF) / (490 * t), sx_ring=x_ring)
     assert uf > 0.06 * l * t / area(ring) + 0.001                               # more than the area needs (3.5.1)
@@ -636,6 +636,28 @@ def test_c25_heavy_ring_frame_stress_includes_bending(domain, a, m, x_ring):
     alpha = area(ring) / (leo * t)
     assert data['shsd'][-1] == pytest.approx(
         p * r / t - alpha * zeta / (alpha + 1) * (p * r / t - NU * x) - 12, rel=1e-9)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Review round 1: axial stress in the ring inertia (3.5.5)
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('domain, a, m, x', [
+    (FULL[3], 50, 110, -60),                # the ring supports the compressed side; the tensile side has +160 MPa
+    (FULL[3], 50, -110, -60),
+    (PANEL[3], -75, 50, -25),               # a panel has its own signed axial stress
+    (PANEL[3], -75, -50, -125),
+    (PANEL[2], -75, 50, -25)])
+def test_r1_axial_stress_in_ring_inertia(domain, a, m, x):
+    r, t, l, L, s, stf, ring = 8500, 15, 3000, 9000, 400, Sec(120, 16, 140, 15), Sec(120, 26, 100, 18)
+    c = build(domain, r=r, t=t, l=l, L=L, s=s, S=stf, R=ring)
+    c.set_stresses(sasd=a, smsd=m, psd=0.01)
+    orthogonal = 'Orthogonally' in domain
+    ufs = hand_ring_without_external_pressure(r, t, l, L, ring, x, 0, area(stf) / (s * t) if orthogonal else 0.0)
+    key = 'Heavy ring frame' if orthogonal else 'Ring stiffened shell'
+    assert c.get_buckling_results()[key] == pytest.approx(max(ufs), rel=1e-6)
+    reference = {(50, 110): 0.684386, (-75, 50): 0.552815, (-75, -50): 1.425804}
+    if orthogonal and (a, m) in reference:
+        assert max(ufs) == pytest.approx(reference[a, m], abs=1e-6)             # independent reference values
 
 
 # ---------------------------------------------------------------------------------------------------------

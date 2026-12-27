@@ -1262,7 +1262,10 @@ class CylinderAndCurvedPlate():
 
         r0 = np.array([data_shell_buckling['parameters'][0][5], data_shell_buckling['parameters'][1][5]])
 
-        worst_ax_comp = min([sasd+smsd, sasd-smsd])
+        # sigma_x,Sd in (3.5.5): 3.5.2.4 is a requirement for axial compression and/or bending, where the ring supports
+        # the compressed side; compression is negative (2.2.1), hence |sigma_x,Sd|. The most compressed generator of a
+        # complete cylinder is used, not the tensile extreme. A curved panel has its own signed axial stress.
+        worst_ax_comp = sasd+smsd if self._geometry in self._panel_geometries else min([sasd+smsd, sasd-smsd])
 
         # Span used in (3.5.5), (3.5.7) and (3.5.8). Ring stiffeners: l. A heavy ring frame among ring stiffeners
         # uses l substituted by L_H (3.5.2, Figure 3-1 d). If L_H is not given, the true L_H lies between l and
