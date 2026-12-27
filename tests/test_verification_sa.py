@@ -1070,3 +1070,96 @@ def test_s8_diagnostics_describe_the_state_at_the_capacity(panel, step):
     result = solve(panel, initial_load_step=step)
     assert result.diagnostics['collapse_state'] in ('major-yield', 'first-yield')
     assert result.diagnostics['final_yield_utilization']['max'] == pytest.approx(1, abs=1e-6)
+
+
+# Review round 3 (specs/sa-r4.md) -------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('ratio, width, load, reference', [
+    (1128 / 800, 45, dict(sx=270, tau=75), 1.032763), (1128 / 800, 45.00001, dict(sx=270, tau=75), 1.032156),
+    (2.42545, 65, dict(sx=216, tau=36), 1.077567), (2.4199114, 110.00001, dict(sx=180, tau=10), 1.253578)])
+def test_t1_a_mode_at_the_limit_of_the_critical_modes_counts(ratio, width, load, reference):
+    '''Review: independent Fourier solution for the second mode, elastic factor about 1.01 x the lowest; was 0.92 to 0.96.'''
+    assert solve(u3(ratio * 800, 800, 800 / width, **load)).ultimate_usage_factor == pytest.approx(reference, rel=5e-3)
+
+
+def aspect_with_ratio(low, high, ratio):
+    """a / b between m = low and high at which uniform compression has the factor of m = high at ``ratio`` x that of low."""
+    from scipy.optimize import brentq
+    k = lambda m, a: (m / a + a / m) ** 2
+    return brentq(lambda a: k(high, a) / k(low, a) - ratio, low, math.sqrt(low * high))
+
+
+def jump(panel, change=1e-6):
+    factors = [solve(replace(panel, length=panel.length * f)) for f in (1 - change, 1 + change)]
+    assert all(result.valid for result in factors)
+    return factors[1].ultimate_usage_factor / factors[0].ultimate_usage_factor - 1
+
+
+@pytest.mark.parametrize('ratio', [1 + S.CRITICAL_MODE_MARGIN, 1.05])
+@pytest.mark.parametrize('low, slenderness, load, stf', [
+    (1, 85, dict(sx=180), None), (2, 60, dict(sx=200, p=0.02), None), (1, 45, dict(sx=250), None),
+    (3, 90, dict(sx=170), ('T-bar', 350, 14, 180, 20))])
+def test_t1_no_jump_where_a_second_mode_comes_in(low, slenderness, load, stf, ratio):
+    '''Closed form: factor of m half-waves proportional to (m b / a + a / (m b))^2.'''
+    size = (800 * aspect_with_ratio(low, low + 1, ratio), 800, 800 / slenderness)
+    assert abs(jump(u3(*size, **load) if stf is None else s3(*size, stf, **load))) < 1e-4
+
+
+THREE_MODES = [
+    # Two modes change place as the lowest one, two others have a ratio of about 1.04.  Mixtures with the lowest mode alone: 14.8 %.
+    u3(7.2082112 * 800, 800, 12.6008634, sx=172.2945567, sy=12.2720907, tau=108.0497838, p=0.0352297),
+    # One of two modes passes the ratio 1.01, a third one is at about 1.04.  Mixtures of two modes only: 38.6 %, 18.0 %.
+    s3(6.69381925 * 800, 800, 7.3958048, ('Flatbar', 200, 20, 0, 0), sx=142.1222487, p=0.0121361),
+    u3(8.13372502 * 800, 800, 7.7855207, sx=113.7665201, sy=-21.4982859)]
+
+
+@pytest.mark.parametrize('panel', THREE_MODES)
+def test_t1_no_jump_where_modes_change_place_and_a_third_one_is_mixed(panel):
+    assert abs(jump(panel, 1e-5)) < 1e-3
+
+
+def test_t1_usage_factor_is_continuous_along_the_aspect_ratio():
+    '''Across the tie at sqrt(2) and both limits on each side: the steepest part gets flat when it is divided (0.84 to 1.00).'''
+    factor = lambda a: solve(u3(800 * a, 800, 800 / 60, sx=220)).ultimate_usage_factor
+    grid = np.linspace(1.3, 1.53, 24)
+    while grid[1] - grid[0] > 1e-5:
+        factors = [factor(a) for a in grid]
+        changes = [abs(b / a - 1) for a, b in zip(factors, factors[1:])]
+        steepest = int(np.argmax(changes))
+        if changes[steepest] < 5e-3:
+            break
+        grid = np.linspace(grid[steepest], grid[steepest + 1], 9)
+    assert changes[steepest] < 5e-3
+
+
+@pytest.mark.parametrize('panel', THREE_MODES[:2] + [
+    u3(1160, 800, 9, sx=180, tau=30, p=.01), s3(2900, 800, 10, ('T-bar', 300, 12, 150, 20), sx=170), u3(1160, 800, 9, sx=180)])
+def test_t1_imperfections_are_near_critical_shapes_at_the_tolerance_amplitude(panel):
+    '''Largest deflection b / 200; ratio of bending energy to work of the loads (independent energy) at most 1.05 x the lowest.'''
+    solved = 0
+    for _, energy in paths(panel, auto_mode_count=False, longitudinal_modes=tuple(range(1, 11)), transverse_modes=(1, 2)):
+        plate = ~energy.global_
+        shape = energy.q0[plate].copy()
+        if isinstance(panel, S.S3PanelInput) and panel.pressure:  # the deflection by pressure is added to (1,1)
+            first = (energy.m[plate] == 1) & (energy.n[plate] == 1)
+            rigidity = E * panel.plate_thickness ** 3 / 12 / (1 - 0.3 ** 2)
+            shape[first] -= panel.pressure * 800 ** 4 / 384 / rigidity
+        x, y = np.linspace(0, 1, 1201), np.linspace(0, 1, 161)
+        deflection = np.sin(math.pi * np.outer(x, energy.m[plate])) @ (
+            shape[:, None] * np.sin(math.pi * np.outer(energy.n[plate], y)))
+        assert np.abs(deflection).max() == pytest.approx(800 / 200, rel=5e-3)
+        linear, load = energy.linear[plate], energy.load[np.ix_(plate, plate)]
+        lowest = 1 / np.linalg.eigvalsh(load / np.sqrt(np.outer(linear, linear))).max()
+        assert lowest * (1 - 1e-9) <= shape @ (linear * shape) / (shape @ load @ shape) <= 1.05 * lowest
+        solved += 1
+    assert solved >= 2
+
+
+def test_t1_mixed_imperfections_against_the_independent_follower():
+    basis = dict(auto_mode_count=False, longitudinal_modes=(1, 2, 3, 4), transverse_modes=(1, 2))
+    mixed = 0
+    for low, slenderness, load in ((1, 110, dict(sx=130, p=.004)), (1, 130, dict(sx=110, tau=15)), (2, 100, dict(sx=150))):
+        size = (800 * aspect_with_ratio(low, low + 1, 1.03), 800, 800 / slenderness)
+        for panel in (u3(*size, **load), s3(*size, ('T-bar', 300, 12, 150, 20), **load)):
+            mixed += sum(np.count_nonzero(np.abs(energy.q0[~energy.global_]) > 0.5) >= 2 for _, energy in paths(panel, **basis))
+            check_against_follower(panel, **basis)
+    assert mixed >= 10

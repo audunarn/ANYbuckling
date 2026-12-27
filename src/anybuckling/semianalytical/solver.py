@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import json
 import math
 import random
@@ -3380,11 +3381,15 @@ def _assign_family_imperfections(
     return updated
 
 
-# Elastic modes within this fraction of the lowest factor are all used as shape
-# of the plate imperfection; the highest usage factor counts.  Modes tie
-# exactly at some aspect ratios (sqrt(2), sqrt(6), ...), where round-off would
-# select one of them.  The value is a choice: a mode just above it is ignored.
+# Shapes of the plate imperfection, by the ratio r = elastic factor of a mode /
+# lowest elastic factor.  Up to 1 + CRITICAL_MODE_MARGIN the mode itself is
+# used (modes tie exactly at some aspect ratios, sqrt(2), sqrt(6), ..., where
+# round-off would select one of them).  From CRITICAL_MODE_END on it is not
+# used.  Between them its share in a mixed shape falls linearly from 1 to 0,
+# so that the usage factor does not jump when r crosses a limit.  Both values
+# are choices, not results of a derivation.
 CRITICAL_MODE_MARGIN = 0.01
+CRITICAL_MODE_END = 1.05
 # The critical mode gives the shape of the plate imperfection up to an elastic
 # factor of this many times the yield factor.  At higher factors buckling is
 # irrelevant (at yield it enlarges the imperfection by about 1 %) and the
@@ -3405,10 +3410,11 @@ def _plate_imperfection_shapes(
     the tolerance amplitude at the largest deflection.  Without shear a mode
     is one sine product.  Shear couples products of equal parity of ``m + n``,
     so the critical mode is inclined; a single product then excites it only
-    weakly and the first-yield load is overestimated.  All modes within
-    ``CRITICAL_MODE_MARGIN`` of the lowest factor are returned.  Without
-    compression and shear the fundamental shape is used, see also
-    ``CRITICAL_MODE_YIELD_RANGE``.
+    weakly and the first-yield load is overestimated.  Modes with a slightly
+    higher factor are used as well, alone or mixed (:func:`_mode_mixtures`).
+    Without compression and shear the fundamental shape is used, see also
+    ``CRITICAL_MODE_YIELD_RANGE``.  Shapes that are mirror images of another
+    one in the same problem are left out (:func:`_equivalent_deflections`).
     """
 
     count = len(modes)
@@ -3450,29 +3456,103 @@ def _plate_imperfection_shapes(
     if share <= 0.0:
         shapes = [fundamental]
     else:
-        lowest = largest / (1.0 + CRITICAL_MODE_MARGIN) * (1.0 - 1.0e-9)
-        selected = sorted((item for item in critical if item[0] >= lowest), key=lambda item: -item[0])
-        shapes = []
-        for _, shape in selected:
+        selected = []
+        for value, shape in sorted(critical, key=lambda item: -item[0]):
+            weight = _critical_mode_weight(largest / value) if value > 0.0 else 0.0
+            if weight <= 0.0:
+                break
             if coupling["coupled_terms"]:
-                x = np.linspace(0.0, 1.0, 8 * int(m.max()) + 1)
-                y = np.linspace(0.0, 1.0, 8 * int(n.max()) + 1)
-                deflection = np.sin(math.pi * np.outer(x, m)) @ (
-                    shape[:, None] * np.sin(math.pi * np.outer(n, y))
-                )
-                shape = shape / float(deflection.flat[int(np.argmax(np.abs(deflection)))])
-            if share >= 1.0 or np.array_equal(shape, fundamental):
+                shape = shape / _largest_deflection(shape, m, n)
+            selected.append((weight, shape))
+        shapes = []
+        for terms in _mode_mixtures([weight for weight, _ in selected]):
+            shape = sum(factor * selected[index][1] for index, factor in terms)
+            if len(terms) > 1:
+                shape = shape / _largest_deflection(shape, m, n, products=not coupling["coupled_terms"])
+            if share >= 1.0:
                 shapes.append(shape)
             else:
                 # The sign of an eigenvector is arbitrary: both are used.
                 shapes.append((1.0 - share) * fundamental + share * shape)
                 shapes.append((1.0 - share) * fundamental - share * shape)
-    result = []
+    images = _equivalent_deflections(panel, modes)[:, indices]
+    kept: list[np.ndarray] = []
     for shape in shapes:
+        # The sign of the imperfection is unknown.
+        for signed in (shape, -shape):
+            if not any(np.abs(images * signed - other).max(axis=1).min() <= 1.0e-9 for other in kept):
+                kept.append(signed)
+    result = []
+    for shape in kept:
         full = np.zeros(count)
         full[indices] = amplitude * shape
         result.append(full)
     return result
+
+
+def _critical_mode_weight(ratio: float) -> float:
+    """Return the largest share of a mode in the imperfection, see ``CRITICAL_MODE_END``."""
+
+    margin = 1.0 + CRITICAL_MODE_MARGIN
+    if ratio <= margin * (1.0 + 1.0e-9):
+        return 1.0
+    return max(0.0, (CRITICAL_MODE_END - ratio) / (CRITICAL_MODE_END - margin)) if CRITICAL_MODE_END > margin else 0.0
+
+
+def _mode_mixtures(weights: Sequence[float]) -> list[tuple[tuple[int, float], ...]]:
+    """Return the mixtures of critical modes, each as (mode, signed share) pairs.
+
+    ``weights`` are the largest permitted shares, one or more of them 1.  The
+    shares of a mixture add up to 1.  All extreme combinations are returned: every
+    share is zero or at its limit, except one that takes the rest.  With one
+    mode of weight 1 and another one of weight t these are mode 1 and
+    ``t mode_2 +- (1 - t) mode_1``.
+
+    With more modes, combinations of two modes alone would not do: which mode
+    is the lowest, or has weight 1, changes with the input, and a mixture with
+    it would vanish at once.  The extreme points of the set of permitted
+    shares move continuously with the weights; they only appear or vanish where
+    they coincide with another one.
+    """
+
+    count = len(weights)
+    full = [index for index in range(count) if weights[index] >= 1.0]
+    partial = [index for index in range(count) if weights[index] < 1.0]
+    mixtures: list[tuple[tuple[int, float], ...]] = [((index, 1.0),) for index in full]
+    for size in range(1, len(partial) + 1):
+        for group in itertools.combinations(partial, size):
+            rest = 1.0 - sum(weights[index] for index in group)
+            if rest <= 1.0e-9:
+                continue
+            for index in range(count):
+                if index in group or weights[index] < rest:
+                    continue
+                shares = [(item, weights[item]) for item in group] + [(index, rest)]
+                for signs in itertools.product((1.0, -1.0), repeat=size):
+                    mixtures.append(
+                        tuple((item, sign * value) for (item, value), sign in zip(shares, (*signs, 1.0)))
+                    )
+    return mixtures
+
+
+def _largest_deflection(shape: np.ndarray, m: np.ndarray, n: np.ndarray, products: bool = False) -> float:
+    """Return the deflection of largest magnitude, with its sign, of a sum of sine products.
+
+    The grid has eight points per half-wave of the shortest wave (at most 0.5 %
+    too low).  With ``products`` the shape is a sum of a few single products:
+    the grid is finer (0.05 %) and has the peaks of each product, so that the
+    value is exact for one alone.
+    """
+
+    points = 32 if products else 8
+    x = np.linspace(0.0, 1.0, points * int(m.max()) + 1)
+    y = np.linspace(0.0, 1.0, points * int(n.max()) + 1)
+    if products:
+        used = np.nonzero(shape)[0]
+        x = np.concatenate([x, *((np.arange(waves) + 0.5) / waves for waves in m[used].tolist())])
+        y = np.concatenate([y, *((np.arange(waves) + 0.5) / waves for waves in n[used].tolist())])
+    deflection = np.sin(math.pi * np.outer(x, m)) @ (shape[:, None] * np.sin(math.pi * np.outer(n, y)))
+    return float(deflection.flat[int(np.argmax(np.abs(deflection)))])
 
 
 def _with_plate_imperfection(modes: Sequence[RitzMode], imperfection: Sequence[float]) -> list[RitzMode]:
@@ -3486,52 +3566,38 @@ def _with_plate_imperfection(modes: Sequence[RitzMode], imperfection: Sequence[f
     ]
 
 
-def _opposite_imperfection_differs(
-    panel: S3PanelInput | U3PanelInput,
-    modes: Sequence[RitzMode],
-    imperfection: Sequence[float],
-) -> bool:
-    """Return whether the plate imperfection of opposite sign is another problem.
+def _equivalent_deflections(panel: S3PanelInput | U3PanelInput, modes: Sequence[RitzMode]) -> np.ndarray:
+    """Return the changes of sign, one row per case and one column per mode, that give the same problem.
 
-    ``imperfection`` is the production imperfection alone; ``modes`` give the
-    other initial deflections.  Its sign is unknown.  It is immaterial
-    when a mirror image of the panel in x or y (or both, or the reversal of
-    all deflections) has the same loads and all other deflections, and only
-    the plate imperfection reversed.  Lateral pressure acts to one side, the
+    A mirror image of the panel in x or y (or both, or the reversal of all
+    deflections) is the same problem when the loads and the deflections
+    other than the plate imperfection are the same; ``modes`` give these
+    initial deflections.  Two plate imperfections that change into each other
+    then have the same capacity.  Lateral pressure acts to one side, the
     stiffener bow of the S3 panel fixes a direction of its own, shear changes
     sign under a single mirror, and unequal ends exclude the mirror in that
     direction.
     """
 
-    imperfect = [mode for mode, value in zip(modes, imperfection) if value != 0.0]
-    if not imperfect:
-        return False
-    pressure = panel.pressure > 0.0
-    bows = [mode for mode in modes if mode.family == "global-cylindrical" and mode.imperfection != 0.0]
+    m = np.asarray([mode.m for mode in modes])
+    n = np.asarray([mode.n for mode in modes])
+    bows = np.asarray([mode.family == "global-cylindrical" and mode.imperfection != 0.0 for mode in modes])
     axial = _axial_edge_stresses(panel)
     uniform_x = panel.transverse_stress_1 == panel.transverse_stress_2
     uniform_y = axial[0] == axial[1]
-    shear = panel.shear_stress != 0.0
-
-    def signs(group: Sequence[RitzMode], mirror_x: bool, mirror_y: bool) -> set[int]:
-        return {
-            (-1) ** ((mode.m + 1) * mirror_x + (mode.n + 1) * (mirror_y and mode.n > 0))
-            for mode in group
-        }
-
-    for mirror_x, mirror_y in ((False, False), (True, False), (False, True), (True, True)):
+    signs = []
+    for mirror_x, mirror_y in ((0, 0), (1, 0), (0, 1), (1, 1)):
         if (mirror_x and not uniform_x) or (mirror_y and not uniform_y):
             continue
-        if shear and mirror_x != mirror_y:
+        if panel.shear_stress != 0.0 and mirror_x != mirror_y:
             continue
-        for reversal in (1, -1):
-            if pressure and reversal < 0:
+        mirrored = np.where(((m + 1) * mirror_x + (n + 1) * mirror_y * (n > 0)) % 2 == 0, 1.0, -1.0)
+        for reversal in (1.0, -1.0):
+            if panel.pressure > 0.0 and reversal < 0.0:
                 continue
-            plate = {reversal * sign for sign in signs(imperfect, mirror_x, mirror_y)}
-            bow = {reversal * sign for sign in signs(bows, mirror_x, mirror_y)}
-            if plate == {-1} and bow <= {1}:
-                return False
-    return True
+            if np.all(reversal * mirrored[bows] == 1.0):
+                signs.append(reversal * mirrored)
+    return np.asarray(signs)
 
 
 def _local_pressure_imperfection(panel: S3PanelInput) -> float:
@@ -7874,7 +7940,7 @@ def _solve_s3_path(
     stiffener_section, effective_width = build_effective_stiffener_section(panel, config)
     if imperfection is None:
         bare = build_ritz_modes(panel, section, config, plate_imperfection=())
-        shared["candidates"] = _imperfection_candidates(
+        shared["candidates"] = _plate_imperfection_shapes(
             panel, bare, "local", config.plate_imperfection_breadth_fraction * panel.width
         )
         imperfection = shared["candidates"][0]
@@ -8265,22 +8331,6 @@ def _solve_s3_path(
     )
 
 
-def _imperfection_candidates(
-    panel: S3PanelInput | U3PanelInput,
-    modes: Sequence[RitzMode],
-    family: str,
-    amplitude: float,
-) -> list[np.ndarray]:
-    """Return every plate imperfection whose load path has to be followed (shapes and signs)."""
-
-    candidates = []
-    for shape in _plate_imperfection_shapes(panel, modes, family, amplitude):
-        candidates.append(shape)
-        if _opposite_imperfection_differs(panel, modes, shape):
-            candidates.append(-shape)
-    return candidates
-
-
 def _imperfection_summary(
     modes: Sequence[RitzMode], imperfection: np.ndarray, candidates: Sequence[np.ndarray]
 ) -> dict[str, Any]:
@@ -8379,7 +8429,7 @@ def _solve_u3_path(
         )
 
     if imperfection is None:
-        shared["candidates"] = _imperfection_candidates(
+        shared["candidates"] = _plate_imperfection_shapes(
             panel,
             build_u3_ritz_modes(panel, config, ()),
             "plate",
