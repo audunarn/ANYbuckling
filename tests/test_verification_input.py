@@ -53,11 +53,17 @@ def test_a3_stiffener_support_reaches_the_semi_analytical_method():
     assert via_buckling != _uf(_flat())
 
 
+def _supports(panel):
+    return panel._FlatStructure.stf_end_support, panel.Stiffeners.get_puls_stf_end()
+
+
 def test_a3_support_is_kept_by_later_calls():
     expected = _uf(_flat(support='Sniped'))
+    assert expected != _uf(_flat())
     panel = _flat(support='Sniped')
     panel.set_buckling_parameters()
     panel.set_puls_parameters()
+    assert _supports(panel) == ('Sniped', 'Sniped')
     assert _uf(panel) == expected
 
     panel = _flat(puls_end='Sniped')
@@ -105,7 +111,10 @@ def _provisions(panel):
 
 @pytest.mark.parametrize('method', [SA, RP])
 def test_a4_omitted_stiffener_spacing_is_the_plate_spacing(method):
-    omitted = _results(_flat(s=800, x=145, stf_spacing=None, method=method))
+    panel = _flat(s=800, x=145, stf_spacing=None, method=method)
+    assert panel.Stiffeners.spacing == pytest.approx(800)
+    omitted = _results(panel)
+    assert panel.Stiffeners.spacing == pytest.approx(800)
     repeated = _results(_flat(s=800, x=145, method=method))
     assert omitted == repeated
 
@@ -438,3 +447,248 @@ def test_b6_no_pressure_and_yielded_plate():
     # von Mises stress above yield leaves no lateral pressure resistance (psi = 0)
     result = _results(_flat(x=400, p=0.01))
     assert result['plate lateral pressure UF'] == INF and result['plate lateral pressure OK'] is False
+
+
+# ---------------------------------------------------------------- review round 1: omitted parameters keep their value
+
+def _pressurised(method=SA, factor=2.0):
+    panel = _flat(x=120, p=0.10, method=method)
+    panel.set_buckling_parameters(load_factor_pressure=factor)
+    return panel
+
+
+def test_r1_switching_method_keeps_the_load_factors():
+    panel = _pressurised()
+    expected = _results(panel)
+    panel.set_buckling_parameters(calculation_method=RP)
+    panel.set_buckling_parameters(calculation_method=SA)
+    assert panel._FlatStructure._lat_load_factor == 2.0
+    assert _results(panel) == expected
+
+
+@pytest.mark.parametrize('name, value, attribute, stored', [
+    ('load_factor_pressure', 2.0, '_lat_load_factor', 2.0),
+    ('load_factor_stresses', 1.3, '_stress_load_factor', 1.3),
+    ('pressure_side', 'plate side', '_overpressure_side', 'plate side'),
+    ('stf_dist_between_lateral_supp', 900.0, '_stf_dist_between_lateral_supp', 900.0),
+    ('girder_dist_between_lateral_supp', 2000.0, '_girder_dist_between_lateral_supp', 2000.0),
+    ('buckling_length_factor_stf', 1.5, '_buckling_length_factor_stf', 1.5),
+    ('buckling_length_factor_girder', 1.4, '_buckling_length_factor_girder', 1.4),
+    ('panel_length_Lp', 8000.0, '_panel_length_Lp', 8000.0),
+    ('min_lat_press_adj_span', 0.02, '_min_lat_press_adj_span', 0.02),
+    ('stiffened_plate_effective_aginst_sigy', False, '_stiffened_plate_effective_aginst_sigy',
+     'All sigma y to girder'),
+    ('fabrication_method_stiffener', 'cold formed', '_fab_method_stiffener', 'cold formed'),
+    ('fabrication_method_girder', 'cold formed', '_fab_method_girder', 'cold formed'),
+])
+def test_r1_omitted_buckling_parameter_is_kept(name, value, attribute, stored):
+    panel = _flat(method=RP)
+    panel.set_buckling_parameters(**{name: value})
+    panel.set_buckling_parameters()
+    assert getattr(panel._FlatStructure, attribute) == stored
+
+
+@pytest.mark.parametrize('name, attribute', [
+    ('stf_dist_between_lateral_supp', '_stf_dist_between_lateral_supp'),
+    ('buckling_length_factor_stf', '_buckling_length_factor_stf'),
+    ('panel_length_Lp', '_panel_length_Lp'),
+    ('min_lat_press_adj_span', '_min_lat_press_adj_span'),
+])
+def test_r1_explicit_none_restores_automatic(name, attribute):
+    panel = _flat(method=RP)
+    panel.set_buckling_parameters(**{name: 1.2})
+    panel.set_buckling_parameters(**{name: None})
+    assert getattr(panel._FlatStructure, attribute) is None
+
+
+def test_r1_first_use_defaults_are_unchanged():
+    flat = _flat(method=RP)._FlatStructure
+    assert (flat._lat_load_factor, flat._stress_load_factor, flat._overpressure_side, flat._fab_method_stiffener,
+            flat._fab_method_girder, flat._panel_length_Lp) == (1, 1, 'both sides', 'welded', 'welded', None)
+
+
+def test_r1_puls_parameters_are_kept():
+    panel = _flat()
+    panel.set_puls_parameters(sp_or_up='UP', puls_boundary='GL', up_boundary='SCSC')
+    panel.set_puls_parameters()
+    plate = panel.Plate
+    assert (plate.get_puls_sp_or_up(), plate.get_puls_boundary(), plate.get_puls_up_boundary()) == \
+        ('UP', 'GL', 'SCSC')
+    panel.set_puls_parameters(sp_or_up=None)  # None: automatic, from the calculation domain
+    assert plate.get_puls_sp_or_up() == 'SP'
+
+
+def test_r1_fixation_parameters_are_kept():
+    panel = _flat()
+    panel.set_fixation_parameters(kpp=0.5, km2=20)
+    panel.set_fixation_parameters(kps=0.9)
+    plate = panel.Plate
+    assert (plate._plate_kpp, plate._stf_kps, plate._km1, plate._km2, plate._km3) == (0.5, 0.9, 12, 20, 12)
+
+
+def test_r1_flat_material_is_kept():
+    panel = _flat()
+    panel.set_material(material_factor=1.3, poisson=0.29, emodule=200000, mat_yield=300)
+    panel.set_material(mat_yield=420)
+    for obj in (panel.Plate, panel.Stiffeners):
+        assert (obj.mat_factor, obj.v, obj.E, obj.mat_yield) == (1.3, 0.29, 200000e6, 420e6)
+
+
+def test_r1_cylinder_settings_are_kept():
+    cyl = CylStru()
+    cyl.set_material(material_factor=1.3, poisson=0.29, emodule=200000, mat_yield=300)
+    cyl.set_material(mat_yield=420)
+    cyl.set_imperfection(0.01)
+    cyl.set_imperfection()
+    cyl.set_fabrication_method(stiffener='Cold formed')
+    cyl.set_fabrication_method(girder='Cold formed')
+    cyl.set_uls_or_als('ALS')
+    cyl.set_uls_or_als()
+    with pytest.warns(UserWarning):
+        cyl.set_end_cap_pressure_included_in_stress(True)
+    cyl.set_end_cap_pressure_included_in_stress()
+    cyl.set_shell_buckling_parmeters(2.0)
+    cyl.set_shell_buckling_parmeters()
+    main = cyl._CylinderMain
+    assert (main.mat_factor, main.v, main.E, main.mat_yield) == (1.3, 0.29, 200000e6, 420e6)
+    assert (main.delta0, main.fab_method_ring_stf, main.fab_method_ring_girder) == \
+        (0.01, 'Cold formed', 'Cold formed')
+    assert (main.uls_or_als, main.end_cap_pressure_included, main.ShellObj.k_factor) == ('ALS', True, 2.0)
+
+
+def test_r1_cylinder_settings_first_use_defaults():
+    cyl = CylStru()
+    cyl.set_material()
+    cyl.set_imperfection()
+    cyl.set_fabrication_method()
+    cyl.set_uls_or_als()
+    cyl.set_end_cap_pressure_included_in_stress()
+    cyl.set_shell_buckling_parmeters()
+    main = cyl._CylinderMain
+    assert (main.mat_factor, main.v, main.delta0, main.fab_method_ring_stf, main.fab_method_ring_girder,
+            main.uls_or_als, main.end_cap_pressure_included, main.ShellObj.k_factor) == \
+        (1.15, 0.3, 0.005, 'Fabricated', 'Fabricated', 'ULS', False, 1.0)
+
+
+# ---------------------------------------------------------------- review round 1: None load factors
+
+@pytest.mark.parametrize('method', [SA, RP])
+@pytest.mark.parametrize('name', ['load_factor_pressure', 'load_factor_stresses'])
+def test_r2_none_load_factor_means_one(name, method):
+    panel = _flat(x=120, p=0.10, method=method)
+    panel.set_buckling_parameters(**{name: 1.4})
+    panel.set_buckling_parameters(**{name: None})
+    result = _results(panel)
+    assert result == _results(_flat(x=120, p=0.10, method=method))
+    if method == SA:
+        assert result['available'] and result['plate lateral pressure UF'] < INF
+
+
+# ---------------------------------------------------------------- review round 1: call order
+
+def _ordered(order, domain='Flat plate, stiffened with girder', method=RP, spacing=True):
+    panel = FlatStru(domain)
+    calls = dict(
+        material=lambda: panel.set_material(355, 210000, 1.15, 0.3),
+        geometry=lambda: panel.set_plate_geometry(700, 12, 3000),
+        loads=lambda: panel.set_stresses(0.05, 80, 80, 30, 30, 10),
+        stiffener=lambda: panel.set_stiffener(250, 10, 100, 15, 'T', **({'spacing': 700} if spacing else {})),
+        girder=lambda: panel.set_girder(500, 15, 200, 25, 'T', span=9000),
+        parameters=lambda: panel.set_buckling_parameters(calculation_method=method))
+    for name in order:
+        calls[name]()
+    return panel
+
+
+ORDERS = [('stiffener', 'girder', 'geometry', 'material', 'loads', 'parameters'),
+          ('parameters', 'geometry', 'stiffener', 'girder', 'loads', 'material'),
+          ('material', 'geometry', 'stiffener', 'girder', 'parameters', 'loads'),
+          ('girder', 'loads', 'stiffener', 'material', 'parameters', 'geometry')]
+
+
+@pytest.mark.parametrize('order', ORDERS)
+@pytest.mark.parametrize('method', [SA, RP])
+@pytest.mark.parametrize('spacing', [True, False])
+def test_r3_flat_setters_work_in_any_order(order, method, spacing):
+    reference = _ordered(('material', 'geometry', 'loads', 'stiffener', 'girder', 'parameters'), method=method)
+    panel = _ordered(order, method=method, spacing=spacing)
+    assert _results(panel) == _results(reference)
+    panel.set_fixation_parameters()
+    reference.set_fixation_parameters()
+    assert panel.get_special_provisions_results() == reference.get_special_provisions_results()
+
+
+@pytest.mark.parametrize('left_out, named', [
+    ('material', 'set_material'), ('geometry', 'set_plate_geometry'), ('loads', 'set_stresses'),
+    ('stiffener', 'set_stiffener'), ('girder', 'set_girder')])
+def test_r3_missing_flat_input_is_named(left_out, named):
+    order = [n for n in ('material', 'geometry', 'loads', 'stiffener', 'girder', 'parameters') if n != left_out]
+    with pytest.raises(ValueError, match=named):
+        _ordered(order).get_buckling_results()
+
+
+def _ordered_cyl(order, domain):
+    cyl = CylStru(domain)
+
+    def stiffeners():
+        main = cyl._CylinderMain
+        if main.LongStfObj is not None:
+            cyl.set_longitudinal_stiffener(200, 12, 90, 20, 'T', 700)
+        if main.RingStfObj is not None:
+            cyl.set_ring_stiffener(200, 12, 90, 20, 'T', 700)
+        if main.RingFrameObj is not None:
+            cyl.set_ring_girder(500, 15, 200, 25, 'T', 3000)
+
+    def settings():
+        cyl.set_imperfection()
+        cyl.set_fabrication_method()
+        cyl.set_uls_or_als()
+        cyl.set_end_cap_pressure_included_in_stress()
+        cyl.set_length_between_girder(3000)
+        cyl.set_panel_spacing(700)
+        cyl.set_shell_buckling_parmeters()
+
+    calls = dict(material=lambda: cyl.set_material(355, 210000, 1.15, 0.3),
+                 geometry=lambda: cyl.set_shell_geometry(2000, 20, 3000, 18000),
+                 loads=lambda: cyl.set_forces(**LOADS), stiffeners=stiffeners, settings=settings)
+    for name in order:
+        calls[name]()
+    return cyl
+
+
+CYL_DOMAINS = ['Longitudinal Stiffened shell', 'Ring Stiffened shell', 'Orthogonally Stiffened shell']
+
+
+@pytest.mark.parametrize('domain', CYL_DOMAINS)
+def test_r3_cylinder_stiffeners_before_shell_geometry(domain):
+    cyl = _ordered_cyl(('stiffeners', 'loads', 'settings', 'material', 'geometry'), domain)
+    reference = _ordered_cyl(('material', 'geometry', 'stiffeners', 'loads', 'settings'), domain)
+    assert cyl.get_buckling_results() == reference.get_buckling_results()
+
+
+@pytest.mark.parametrize('domain, left_out, named', [
+    ('Longitudinal Stiffened shell', 'material', 'set_material'),
+    ('Longitudinal Stiffened shell', 'geometry', 'set_shell_geometry'),
+    ('Longitudinal Stiffened shell', 'loads', 'set_stresses or set_forces'),
+    ('Longitudinal Stiffened shell', 'stiffeners', 'set_longitudinal_stiffener'),
+    ('Ring Stiffened shell', 'stiffeners', 'set_ring_stiffener'),
+    ('Orthogonally Stiffened shell', 'stiffeners', 'set_ring_girder'),
+])
+def test_r3_missing_cylinder_input_is_named(domain, left_out, named):
+    order = [n for n in ('material', 'geometry', 'stiffeners', 'loads', 'settings') if n != left_out]
+    with pytest.raises(ValueError, match=named):
+        _ordered_cyl(order, domain).get_buckling_results()
+
+
+# ---------------------------------------------------------------- review round 1: stiffener section .t in mm
+
+@pytest.mark.parametrize('order', [('material', 'geometry', 'stiffeners', 'loads', 'settings'),
+                                   ('stiffeners', 'material', 'geometry', 'loads', 'settings')])
+def test_r4_cylinder_stiffener_plate_thickness_is_in_mm(order):
+    for domain in CYL_DOMAINS:
+        cyl = _ordered_cyl(order, domain)
+        cyl.get_buckling_results()
+        main = cyl._CylinderMain
+        for obj in (main.LongStfObj, main.RingStfObj, main.RingFrameObj):
+            if obj is not None:
+                assert obj.t == pytest.approx(20)
