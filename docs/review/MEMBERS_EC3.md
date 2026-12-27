@@ -1,0 +1,66 @@
+# Member buckling to EN 1993-1-1:2005 — scope and verification
+
+`anybuckling.members.check_ec3` checks one uniform steel member (beam, column or beam-column). It is separate from
+the plate and shell checks in the rest of the package. A stiffener or girder that is attached to plating is not such a
+member; use DNV-RP-C201 for that.
+
+The text used is a print of BS EN 1993-1-1:2005 with the corrigenda of February 2006 and March 2009. Every equation and
+table value in the code was compared with the page image, not with extracted text. Amendment A1:2014, EN 1993-1-1:2022
+and the national annexes were not available. The defaults are the recommended values; national values are entered with
+`NationalValues`.
+
+## Clauses
+
+The last column is the printed page number of the standard.
+
+| Subject | Clause, table, equation | Page |
+|---|---|---|
+| Limits: thickness, yield strength, E and G | 1.1.2, Table 3.1, 3.2.6 | 10, 26, 28 |
+| Section class | 5.5.2, Table 5.2 | 40, 42-44 |
+| Axial force | 6.2.4 (6.9)-(6.10) | 49 |
+| Bending | 6.2.5 (6.12)-(6.14) | 50 |
+| Shear limit | 6.2.6 (6.17), (6.18), (6.22); 6.2.8; 6.2.10 | 50-51, 53, 56 |
+| Combined, class 1 and 2 | 6.2.9.1 (6.36)-(6.41) | 54-55 |
+| Combined, class 3 | 6.2.9.2 (6.42) | 55 |
+| Flexural buckling | 6.3.1.1-6.3.1.3 (6.46), (6.47), (6.49), (6.50); Tables 6.1, 6.2 | 56-59 |
+| Torsional and torsional-flexural buckling | 6.3.1.4 (6.52), (6.53) | 60 |
+| Lateral-torsional buckling, general | 6.3.2.1 (6.54), (6.55); 6.3.2.2 (6.56); Tables 6.3, 6.4 | 60-61 |
+| Lateral-torsional buckling, rolled or equivalent welded | 6.3.2.3 (6.57), (6.58); Tables 6.5, 6.6 | 62-63 |
+| Bending and axial compression | 6.3.3 (6.61), (6.62) | 64-65 |
+| Interaction factors, method 2 | Annex B, Tables B.1-B.3 | 79-80 |
+
+## Covered, and refused
+
+Covered: rolled and welded doubly symmetric I-sections, round tubes and welded boxes, with axial force, end moments
+about both axes and a uniform load along z; T-sections with axial force only.
+
+Refused with a reason and without a usage factor: class 4 sections; T-sections in bending; yield strength above
+460 MPa; plates below 3 mm; buckling lengths outside 0.5 to 1.0 times the length (sway, supports between the ends);
+shear above half the plastic resistance; webs that need a shear buckling check; rolled sections outside Table 6.2.
+
+The input cannot describe concentrated loads, tapered members, holes or joints. They are not covered.
+
+## Choices where the standard leaves room
+
+* The class follows the ratio of the axial force to the largest moment. Flanges count as uniformly compressed. So do
+  the webs of a box that is also bent about z.
+* The largest My and Mz are combined in the section check, also when they occur at different places.
+* The critical moment is calculated by an energy method for the actual moment diagram and load height, not with
+  tabulated factors.
+* For an I-section, the first term of (6.62) uses the more severe of buckling about z and torsional buckling.
+* Annex B has no row for round tubes. The factors for rectangular hollow sections are used, and the result says so.
+* Tension gives no credit in the lateral-torsional check.
+
+## Verification
+
+* `tests/test_members_sections_critical.py`: section constants against published values and finite differences;
+  critical loads against a finite-element eigenvalue.
+* `tests/test_members_ec3.py`: every curve, class limit, interaction factor and refusal, with separate arithmetic.
+* `docs/review/checks/verify_members_ec3.py`: a second-order plastic column model with residual stresses and a bow of
+  L/1000. 324 cases, of which 36 are refused as class 4. For members that fail by buckling, the usage
+  factor at the failure load of the model lies between 0.98 and 1.58, so the standard is mostly on the safe side.
+* Equations (6.36) to (6.40) give no reduction of the plastic moment for a small axial force. The exact plastic moment
+  is up to 6 % lower (rectangular box, N/Npl = 0.24). This is a property of the standard, and the code follows it.
+
+Not verified: the lateral-torsional buckling **resistance** against a non-linear shell model. Only its critical
+moments are verified independently.
