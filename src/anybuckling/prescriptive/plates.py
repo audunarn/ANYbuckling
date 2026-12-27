@@ -2445,10 +2445,7 @@ class AllStructure():
         fkx = Cxs*fy
         sxsd_compression = max(sxsd, 0)
         CxG = math.sqrt(max(0, 1-math.pow(sxsd_compression/fkx, 2))) if fkx > 0 else 0
-        if 4-math.pow(Lg/l,2) != 0:
-            CyG_tens = 1 if Lg > 2*l else Lg/(l*math.sqrt(4-math.pow(Lg/l,2)))
-        else:
-            CyG_tens = 1
+        CyG_tens = 1     # eq. (8.21); eq. (7.16) for compression also tends to 1 at zero stress
         CyG_comp  = 0 if l*alphap == 0 else stf_pl_data['Cys_comp']
         CyG = min([1,CyG_tens]) if sy1sd<0 else min([1, CyG_comp])
         CtG = math.sqrt(1-3*math.pow(tsd/fy,2)) if tsd<fy/math.sqrt(3) else 0

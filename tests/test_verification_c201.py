@@ -265,3 +265,27 @@ def test_shear_reduced_sniped_stiffener_in_tension():
     uf = _stiffener_uf(s=s, t=t, l=l, sx=sx, p=p, stf=(hw, tw, b, tf, 'T'), pressure_side='plate side',
                        stiffener_support='Sniped', stf_dist_between_lateral_supp=300)[0]
     assert uf == pytest.approx(expected, rel=1e-6)
+
+
+def test_shear_reduced_sniped_girder_in_tension():
+    s, t, l, lg, hw, tw, b, tf, sy, p = 350, 30, 4000, 3000, 750, 25, 200, 24, -73.0, 0.4748154074
+    shear_ratio = p * l * lg / 2 / ((hw + tf) * tw * FY / (GAMMA_M * math.sqrt(3)))
+    assert 0.5 < shear_ratio < 1
+    n = sy * (l * t + hw * tw + b * tf)                                                 # eq. (8.1)
+    area, zp, w_plate, w_flange = _reduced_section(0.4 * lg, t, hw, tw * (1 - shear_ratio), b, tf)  # W, le <= 0.4 LG
+    area += (l - 0.4 * lg) * t                                  # N_Rd with le = l: C_xG = C_yG = 1, eq. (8.21)
+    expected = _sniped_tension_usage(n, p * l, lg, (area, zp, w_plate, w_flange))
+    uf = _panel(GIRDER, s=s, t=t, l=l, sy=sy, p=p, stf=(150, 12, 90, 12, 'T'), gir=(hw, tw, b, tf, 'T'), lg=lg,
+                pressure_side='plate side', girder_support='Sniped',
+                girder_dist_between_lateral_supp=500).get_buckling_results()['Girder']['Overpressure plate side']
+    assert uf == pytest.approx(expected, rel=1e-6)
+
+
+# Review round 1, item 5 - girder shorter than 2 l: no jump where the girder force changes sign
+@pytest.mark.parametrize('support', ['Continuous', 'Sniped'])
+def test_short_girder_is_continuous_at_zero_axial_force(support):
+    case = dict(domain=GIRDER, s=450, t=25, l=4000, lg=2500, sx=300.0, p=0.04, pressure_side='plate side',
+                girder_support=support)
+    results = [_panel(sy=sy, **case).get_buckling_results()['Girder'] for sy in (-1e-4, 0.0)]
+    for side in ('Overpressure plate side', 'Overpressure girder side'):
+        assert results[0][side] == pytest.approx(results[1][side], rel=1e-5, abs=1e-6)
