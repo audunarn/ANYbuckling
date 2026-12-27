@@ -43,8 +43,9 @@ thin to hold the compression flange in place; rolled sections outside Table 6.2;
 bending about z when z is the strong axis; a load height outside the section; moments about both axes when one of them
 has a small part of opposite sign over a short length.
 
-Input that is malformed raises `MemberInputError`, and so does a yield strength outside 100 to 2000 MPa. So do sections outside the range in which the section constants are
-verified (the constructors say which), members shorter than 0.01 m or longer than 1000 m, buckling lengths outside 0.01 to 1000 m, and forces above 1e12.
+Input that is malformed raises `MemberInputError`. So do a yield strength outside 100 to 2000 MPa, sections outside the
+range in which the section constants are verified (the constructors say which), members shorter than 0.01 m or longer
+than 1000 m, buckling lengths outside 0.01 to 1000 m, and forces above 1e12.
 Loads below 1e-30 count as zero.
 
 The input cannot describe concentrated loads, loads that twist the member, tapered members, holes or joints. They are
@@ -75,8 +76,9 @@ not covered, and neither is the web at supports and other points where a force i
   moments about both axes, Cm is 1.0.
 * Shear lag in I-sections and boxes uses the lower of the factors for hogging and sagging in Table 3.1, for both
   flanges. Each part of the member in which the moment keeps its sign is checked with its own largest moment and its
-  own length. A part whose moment is below 1e-6 of the largest one is ignored,
-  and a diagram that comes within 1e-12 of zero counts as reaching it. The length is not extended beyond an end,
+  own length. A part whose moment is below 1e-6 of the largest one is ignored
+  (owner decision, 2026-12-27: such a small change of sign is rounding in an analysis), and a diagram that comes within
+  1e-12 of zero counts as reaching it. The length is not extended beyond an end,
   because the neighbouring span is unknown. The factor is 1.0 when half the flange width is at most 1/50 of that length.
   The whole section is then reduced by the factor, also for the axial force, and by its square for bending of an
   I-section about z. This increases the usage factor at least as much as an exact reduction of the flanges, and most of
