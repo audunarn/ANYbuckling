@@ -64,6 +64,14 @@ not include it, so check it in addition to them. With lateral pressure and
 `material_factor != 1` the UFs are the larger of `raw UF * gamma_M` and the UF
 solved with `fy / gamma_M`, because the pressure is held fixed in the solve.
 
+Sniped stiffeners (`set_puls_parameters(stiffener_end='Sniped')`): the axial
+force enters through the plate alone, and its eccentricity bends the stiffener.
+By default transverse stress and shear are also multiplied by total area / plate
+area in the ultimate UF, as PULS does. This is a PULS convention without a
+mechanical derivation; `set_puls_parameters(sniped_stress_convention='mechanical')`
+uses the applied stresses. `'sniped stress convention'` in the result tells which
+one was used. The elastic buckling UF always uses the applied stresses.
+
 ### Input handling
 
 - `set_stiffener(spacing=...)` can be omitted; the plate spacing is used. A

@@ -52,6 +52,7 @@ SUPPORTED_IN_PLANE_SUPPORTS = {
 }
 SUPPORTED_STIFFENER_TYPES = {"T-bar", "L-bulb", "Angle", "Flatbar"}
 SUPPORTED_STIFFENER_BOUNDARIES = {"Cont", "Sniped"}
+SNIPED_STRESS_CONVENTIONS = ("puls", "mechanical")
 PRESSURE_SIDE_SIGNS = {"plate": (1.0,), "stiffener": (-1.0,), "both": (1.0, -1.0)}
 SUPPORTED_ROTATIONAL_SUPPORTS = {"SS", "CL", "FS", ""}
 # Rotational support codes are recognised but the U3 Ritz basis is simply
@@ -280,6 +281,10 @@ class S3SolverConfig:
     s3_major_yield_reserve_factor: float = 1.0
     yield_utilization_limit: float = 1.0
     pressure_yield_limit: float = 1.0
+    # Sniped stiffeners: "puls" multiplies the transverse and shear stress by
+    # A / A_plate in the ultimate capacity, as PULS does; "mechanical" uses the
+    # applied stresses.  See ``_ultimate_load_panel``.
+    sniped_stress_convention: str = "puls"
     max_load_factor: float = 100.0
     # Load-factor step; the continuation also limits every step relative to the
     # local elastic factor and the current load, see ``_next_load_step``.
@@ -1098,6 +1103,17 @@ def _anystructure_overpressure_side(all_structure: Any) -> str | None:
     return text or None
 
 
+def anystructure_solver_config(calc_object: Any, config: S3SolverConfig | None = None) -> S3SolverConfig:
+    """Return the config with the sniped stress convention set on the structure, if any."""
+
+    config = config or S3SolverConfig()
+    all_structure = calc_object[0] if isinstance(calc_object, (list, tuple)) else calc_object
+    convention = getattr(
+        getattr(all_structure, "Plate", None), "_puls_sniped_stress_convention", None
+    )
+    return config if convention is None else replace(config, sniped_stress_convention=convention)
+
+
 def anystructure_adapter_diagnostics(calc_object: Any, lat_press: float = 0.0) -> dict[str, Any]:
     """Return the load-factor / pressure-side record of the ANYstructure adapter.
 
@@ -1419,7 +1435,7 @@ def solve_anystructure_panel(
     the envelope is reported (see :func:`anystructure_panel_inputs`).
     """
 
-    config = config or S3SolverConfig()
+    config = anystructure_solver_config(calc_object, config)
     all_structure = calc_object[0] if isinstance(calc_object, (list, tuple)) else calc_object
     material_factor = _anystructure_material_factor(all_structure)
     acceptance_limit = None if material_factor is None else 1.0 / material_factor
@@ -1531,7 +1547,7 @@ def _predict_anystructure_uf_core(
         return float("inf"), float("inf"), 0.0, acceptance_limit
     panel = panels[0][1]
 
-    fast_config = _anystructure_fast_solver_config(config)
+    fast_config = _anystructure_fast_solver_config(anystructure_solver_config(calc_object, config))
     method = _selected_anystructure_method(calc_object, selected_method)
     cache_key = None
     if cache is not None:
@@ -1724,6 +1740,7 @@ def _anystructure_optimization_cache_key(
         bool(config.auto_mode_count),
         _hashable_float(config.global_stiffened_strip_capacity_factor),
         _hashable_float(config.s3_shear_buckling_capacity_factor),
+        config.sniped_stress_convention,
     )
 
 
@@ -2696,6 +2713,8 @@ def collect_s3_validation_reasons(panel: S3PanelInput, config: S3SolverConfig) -
         reasons.append("unsupported-stiffener-boundary")
     if panel.pressure_side not in PRESSURE_SIDE_SIGNS:
         reasons.append("unsupported-pressure-side")
+    if config.sniped_stress_convention not in SNIPED_STRESS_CONVENTIONS:
+        reasons.append("unsupported-sniped-stress-convention")
     if panel.in_plane_support not in SUPPORTED_IN_PLANE_SUPPORTS:
         reasons.append("unsupported-in-plane-support")
     if panel.width > EPS:
@@ -7007,6 +7026,37 @@ def _slender_plate_downgrades(panel: S3PanelInput | U3PanelInput) -> list[str]:
     return []
 
 
+def _ultimate_load_panel(
+    panel: S3PanelInput,
+    section: S3SectionProperties,
+    config: S3SolverConfig,
+) -> tuple[S3PanelInput, float]:
+    """Return the panel with the stresses of the ultimate load path, and their factor.
+
+    With the convention "puls" the transverse and shear stress of a sniped
+    panel are multiplied by total area / plate area, as PULS does.  This has
+    no mechanical derivation: only the axial force has to pass through the
+    plate alone, and equilibrium at the snipe already gives that.  The axial
+    stress and the pressure are not multiplied, and neither is any stress in
+    the elastic buckling factors, because PULS does not do it there.
+    """
+
+    if panel.stiffener_boundary != "Sniped" or config.sniped_stress_convention != "puls":
+        return panel, 1.0
+    factor = section.area / max(panel.width * panel.plate_thickness, EPS)
+    if panel.transverse_stress_1 == panel.transverse_stress_2 == panel.shear_stress == 0.0:
+        return panel, factor
+    return (
+        replace(
+            panel,
+            transverse_stress_1=factor * panel.transverse_stress_1,
+            transverse_stress_2=factor * panel.transverse_stress_2,
+            shear_stress=factor * panel.shear_stress,
+        ),
+        factor,
+    )
+
+
 def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) -> S3Result:
     """Solve the reduced S3 load path and return usage-factor diagnostics.
 
@@ -7017,22 +7067,23 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
 
     def reaches_yield(result: S3Result, capacity: float) -> bool:
         section = build_section_properties(panel)
-        modes = build_ritz_modes(panel, section, config)
-        if not _opposite_imperfection_differs(panel, modes):
+        path_panel, _ = _ultimate_load_panel(panel, section, config)
+        modes = build_ritz_modes(path_panel, section, config)
+        if not _opposite_imperfection_differs(path_panel, modes):
             return False
-        if _exceeds(_short_side_slenderness(panel), OPPOSITE_SIGN_PATH_SLENDERNESS):
+        if _exceeds(_short_side_slenderness(path_panel), OPPOSITE_SIGN_PATH_SLENDERNESS):
             return True
         scale = local_global_stiffness_scale(
-            panel, modes, [0.0 for _ in modes], capacity, config
+            path_panel, modes, [0.0 for _ in modes], capacity, config
         )["scale"]
-        modes = build_ritz_modes(panel, section, config, scale, -1.0)
-        runtime = _build_ritz_runtime(panel, modes, config)
-        amplitudes = _state_at_load(panel, modes, capacity, config, runtime)
+        modes = build_ritz_modes(path_panel, section, config, scale, -1.0)
+        runtime = _build_ritz_runtime(path_panel, modes, config)
+        amplitudes = _state_at_load(path_panel, modes, capacity, config, runtime)
         if amplitudes is None:
             return True
-        stiffener_section, _ = build_effective_stiffener_section(panel, config)
+        stiffener_section, _ = build_effective_stiffener_section(path_panel, config)
         ratio = yield_utilization(
-            panel,
+            path_panel,
             section,
             stiffener_section,
             modes,
@@ -7084,6 +7135,8 @@ def _solve_s3_path(
         )
 
     section = build_section_properties(panel)
+    applied_panel = panel
+    panel, inplane_stress_factor = _ultimate_load_panel(panel, section, config)
     stiffener_section, effective_width = build_effective_stiffener_section(panel, config)
     modes = build_ritz_modes(panel, section, config, imperfection_sign=imperfection_sign)
     runtime = _build_ritz_runtime(panel, modes, config)
@@ -7105,7 +7158,7 @@ def _solve_s3_path(
                     "iterations": pressure_iterations,
                 },
             ),
-            panel,
+            applied_panel,
             config,
             "S3",
             solve_s3_panel,
@@ -7165,7 +7218,7 @@ def _solve_s3_path(
                     "pressure_iterations": pressure_iterations,
                 },
             ),
-            panel,
+            applied_panel,
             config,
             "S3",
             solve_s3_panel,
@@ -7173,7 +7226,18 @@ def _solve_s3_path(
         )
 
     buckling = elastic_buckling_factors(panel, section, modes, config, stiffener_section)
-    buckling_factor = buckling["critical_factor"]
+    applied_buckling = (
+        buckling
+        if panel is applied_panel
+        else elastic_buckling_factors(
+            applied_panel,
+            section,
+            build_ritz_modes(applied_panel, section, config, imperfection_sign=imperfection_sign),
+            config,
+            stiffener_section,
+        )
+    )
+    buckling_factor = applied_buckling["critical_factor"]
     elastic_buckling_usage = None if buckling_factor is None else 1.0 / max(buckling_factor, EPS)
     column_family = buckling["modeled_failure_families"].get("global-stiffener-cutoff", {})
     column_factor = _optional_float(column_family.get("critical_factor"))
@@ -7289,7 +7353,7 @@ def _solve_s3_path(
                             "continuation": continuation,
                         },
                     ),
-                    panel,
+                    applied_panel,
                     config,
                     "S3",
                     solve_s3_panel,
@@ -7546,7 +7610,7 @@ def _solve_s3_path(
                     "yield_utilization": final_yield,
                 },
             ),
-            panel,
+            applied_panel,
             config,
             "S3",
             solve_s3_panel,
@@ -7629,6 +7693,19 @@ def _solve_s3_path(
         "ultimate_included": include_ultimate_in_buckling_strength,
         "notes": ultimate_notes,
     }
+    sniped_convention = None
+    notes = _notes()
+    if panel.stiffener_boundary == "Sniped":
+        sniped_convention = {
+            "convention": config.sniped_stress_convention,
+            "ultimate_transverse_and_shear_stress_factor": inplane_stress_factor,
+        }
+        notes.append(
+            "sniped stiffener, PULS convention: transverse and shear stress are multiplied by total area / "
+            f"plate area = {inplane_stress_factor:.4g} in the ultimate capacity (no mechanical derivation)"
+            if config.sniped_stress_convention == "puls"
+            else "sniped stiffener, mechanical convention: transverse and shear stress as applied"
+        )
     diagnostics = {
         "collapse_state": collapse_state,
         "capacity_factor": reported_ultimate_capacity_factor,
@@ -7636,6 +7713,7 @@ def _solve_s3_path(
         "yield_capacity_factor": yield_capacity_factor,
         "governing_global_factor": governing_global_factor,
         "sniped_column_force": column_force,
+        "sniped_stress_convention": sniped_convention,
         "plate_imperfection_sign": imperfection_sign,
         "s3_major_yield_utilization_limit": s3_major_yield_limit,
         "s3_major_yield_reserve_factor": config.s3_major_yield_reserve_factor,
@@ -7645,7 +7723,7 @@ def _solve_s3_path(
         "global_elastic_cutoff_factor": global_elastic_cutoff_factor,
         "global_column_elastic_cap": global_column_cap,
         "continuation_stability_loss": stability_loss,
-        "buckling": buckling,
+        "buckling": applied_buckling,
         "pressure_preload_yield_utilization": pressure_yield,
         "pressure_preload_response": pressure_preload_response,
         "final_yield_utilization": final_yield,
@@ -7655,7 +7733,7 @@ def _solve_s3_path(
         "section": asdict(section),
         "stiffener_section": asdict(stiffener_section),
         "effective_stiffener_plate_width": effective_width,
-        "load_components": normalized_load_components(panel),
+        "load_components": normalized_load_components(applied_panel),
         "support_model": SUPPORTED_IN_PLANE_SUPPORTS[panel.in_plane_support],
         "support_notes": _support_model_notes(panel),
         "local_global_coupling": local_global_coupling,
@@ -7670,6 +7748,7 @@ def _solve_s3_path(
         "yield_capacity_factor": yield_capacity_factor,
         "governing_global_factor": governing_global_factor,
         "sniped_column_force": column_force,
+        "sniped_stress_convention": sniped_convention,
         "plate_imperfection_sign": imperfection_sign,
         "global_elastic_cutoff_factor": global_elastic_cutoff_factor,
         "global_column_elastic_cap": global_column_cap,
@@ -7689,9 +7768,9 @@ def _solve_s3_path(
             valid=True,
             invalid_reason=None,
             diagnostics=diagnostics,
-            covered_domain_notes=_notes(),
+            covered_domain_notes=notes,
         ),
-        panel,
+        applied_panel,
         config,
         "S3",
         solve_s3_panel,

@@ -633,3 +633,70 @@ def test_r10_solver_config_takes_keywords_only():
     with pytest.raises(TypeError):
         S.S3SolverConfig((1, 2, 3))
     assert S.S3SolverConfig(longitudinal_modes=(1, 2)).longitudinal_modes == (1, 2)
+
+
+STOCKY = dict(geometry=(2400, 600, 25), stf=('T-bar', 250, 14, 120, 20))
+
+
+@pytest.mark.parametrize('load, plate_stress', [(dict(tau=100), 100 * 3 ** 0.5), (dict(sy=-150), 150),
+                                                (dict(sy=-150, tau=60), math.sqrt(150 ** 2 + 3 * 60 ** 2))])
+def test_r11_sniped_transverse_and_shear_stress_follow_the_puls_convention(load, plate_stress):
+    '''Owner decision 2026-12-27: like PULS, times A / A_plate in the ultimate usage factor (stocky plate: yield).'''
+    panel = s3(*STOCKY['geometry'], STOCKY['stf'], sx=0, end='Sniped', **load)
+    factor = section(panel).area / section(panel).plate
+    assert factor == pytest.approx(1 + (250 * 14 + 120 * 20) / (600 * 25))
+    puls, mechanical = solve(panel), solve(panel, sniped_stress_convention='mechanical')
+    # the initial deflection of the plate adds a little to the uniform stress state
+    assert 1 - 1e-3 <= puls.ultimate_usage_factor / (factor * plate_stress / 355) <= 1.01
+    assert 1 - 1e-3 <= mechanical.ultimate_usage_factor / (plate_stress / 355) <= 1.01
+    assert puls.elastic_buckling_usage_factor == mechanical.elastic_buckling_usage_factor  # not in PULS either
+    for result, name in ((puls, 'puls'), (mechanical, 'mechanical')):
+        assert result.diagnostics['sniped_stress_convention']['convention'] == name
+        assert any(f'{name} convention' in note.lower() for note in result.covered_domain_notes)
+
+
+def test_r11_axial_stress_pressure_and_continuous_panels_are_not_scaled():
+    for panel in (s3(*STOCKY['geometry'], STOCKY['stf'], sx=-150, p=0.05, end='Sniped'),
+                  s3(*STOCKY['geometry'], STOCKY['stf'], sx=100, sy=60, tau=70, p=0.05)):
+        assert (solve(panel).ultimate_usage_factor
+                == solve(panel, sniped_stress_convention='mechanical').ultimate_usage_factor)
+
+
+def test_r11_unknown_convention_is_refused():
+    result = solve(s3(*STOCKY['geometry'], STOCKY['stf'], sx=100, end='Sniped'), sniped_stress_convention='x')
+    assert not result.valid and result.invalid_reason == 'unsupported-sniped-stress-convention'
+
+
+def test_r11_convention_is_set_through_the_puls_parameters():
+    from anybuckling import FlatStru
+    panel = FlatStru('Flat plate, stiffened')
+    panel.set_material(mat_yield=355, emodule=210000, material_factor=1.15, poisson=0.3)
+    panel.set_plate_geometry(spacing=600, thickness=25, span=2400)
+    panel.set_stresses(pressure=0.02, sigma_x1=0, sigma_x2=0, sigma_y1=0, sigma_y2=0, tau_xy=100)
+    panel.set_stiffener(hw=250, tw=14, bf=120, tf=20, stf_type='T', spacing=600)
+    panel.set_fixation_parameters()
+    panel.set_buckling_parameters(calculation_method='SemiAnalytical S3/U3', buckling_acceptance='ultimate')
+
+    def usage():
+        result = panel.get_buckling_results()
+        cache = {}
+        vector = S.predict_anystructure_uf_with_acceptance(panel._FlatStructure, 20, selected_method='ultimate',
+                                                           cache=cache)
+        assert vector[1] == pytest.approx(result['ultimate UF raw'], rel=1e-9)
+        return result['sniped stress convention'], result['ultimate UF raw'], result['ultimate UF']
+
+    panel.set_puls_parameters(stiffener_end='Continuous')
+    assert usage()[0] is None
+    panel.set_puls_parameters(stiffener_end='Sniped')
+    puls = usage()
+    assert puls[0] == 'puls'
+    panel.set_puls_parameters(sniped_stress_convention='mechanical')
+    mechanical = usage()
+    assert mechanical[0] == 'mechanical'
+    assert puls[1] > 1.2 * mechanical[1] and puls[2] > 1.2 * mechanical[2]
+    panel.set_puls_parameters(puls_boundary='Int')  # omitted: kept
+    assert usage() == mechanical
+    panel.set_puls_parameters(sniped_stress_convention=None)  # explicit None: default
+    assert usage() == puls
+    with pytest.raises(AssertionError):
+        panel.set_puls_parameters(sniped_stress_convention='other')
