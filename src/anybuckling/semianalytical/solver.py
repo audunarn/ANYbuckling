@@ -6522,25 +6522,33 @@ def _stable_branch(
 
     field = path.runtime.membrane
     rate = path.rate(critical, segment.direction)
-    if field is None or rate is None or float(rate[-1]) <= 0.0:
+    if rate is None or float(rate[-1]) <= 0.0:
         return None
     fall = path.eigenvalue_rate(critical, rate) / float(rate[-1])
     if fall >= 0.0:
         return None
     v = critical.vector
     shape = v * path.size
-    gradients = _coupling_gradients(field, (critical.y + path.offset) * path.size)
-    shape_gradients = _coupling_gradients(field, shape)
-    linear, square = 2.0 * gradients @ shape, shape_gradients @ shape
-    energy_linear, energy_square = _energy_product(field, linear), _energy_product(field, square)
-    cubic = float(linear @ energy_square)
-    load_vector = path.size * (2.0 * gradients.T @ energy_square + 2.0 * shape_gradients.T @ energy_linear)
+    if field is None:
+        q = critical.y * path.size
+        cubic = float(np.sum(path.runtime.nonlinear * q * shape**3))
+        load_vector = 3.0 * path.size * path.runtime.nonlinear * q * shape**2
+        own_energy = 0.25 * float(np.sum(path.runtime.nonlinear * shape**4))
+    else:
+        gradients = _coupling_gradients(field, (critical.y + path.offset) * path.size)
+        shape_gradients = _coupling_gradients(field, shape)
+        linear, square = 2.0 * gradients @ shape, shape_gradients @ shape
+        energy_linear, energy_square = _energy_product(field, linear), _energy_product(field, square)
+        cubic = float(linear @ energy_square)
+        load_vector = path.size * (2.0 * gradients.T @ energy_square + 2.0 * shape_gradients.T @ energy_linear)
+        own_energy = 0.5 * float(square @ energy_square)
+    # The other shapes follow the deflection in ``v`` and lower its energy; a single mode has none.
     values, vectors = np.linalg.eigh(critical.tangent)
-    if len(values) < 2 or values[1] <= 0.0:
+    if np.any(values[1:] <= 0.0):
         return None
     parts = (vectors.T @ load_vector)[1:]
     second = -vectors[:, 1:] @ (parts / values[1:])
-    quartic = 0.5 * float(square @ energy_square) - 0.5 * float(np.sum(parts * parts / values[1:]))
+    quartic = own_energy - 0.5 * float(np.sum(parts * parts / values[1:]))
     if quartic <= 0.0:
         return None
     primary = rate[:-1] / float(rate[-1])

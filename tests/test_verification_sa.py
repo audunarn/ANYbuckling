@@ -1219,3 +1219,21 @@ def test_t2_derivative_of_the_tangent_stiffness():
         plus, minus = [path.equations(y + s * change[:-1], load + s * change[-1])[1] for s in (h, -h)]
         rate = path.tangent_rate(path.state(y, load, None, None), change)
         assert np.abs((plus - minus) / 2 / h - rate).max() <= 1e-6 * np.abs(rate).max()
+
+
+def one_mode_usage_factor(slenderness, stress):
+    '''Exact post-buckling of square buckles without imperfection: stress s, excess d = s - s_cr, first yield at
+    s^2 + 3 s d + 3 d^2 = fy^2 (review).'''
+    critical = 4 * math.pi ** 2 * E / 12 / (1 - 0.3 ** 2) / slenderness ** 2
+    s = max(np.roots([7, -9 * critical, 3 * critical ** 2 - 355 ** 2]).real)
+    return stress / s
+
+
+@pytest.mark.parametrize('waves, slenderness', [(1, 80), (2, 80), (3, 80), (1, 120), (1, 60)])
+def test_t3_a_perfect_plate_with_one_mode_follows_the_stable_branch(waves, slenderness):
+    panel = u3(800 * waves, 800, 800 / slenderness, sx=160)
+    result = solve(panel, auto_mode_count=False, longitudinal_modes=(waves,), transverse_modes=(1,),
+                   plate_imperfection_breadth_fraction=0.0)
+    assert result.ultimate_usage_factor == pytest.approx(one_mode_usage_factor(slenderness, 160), rel=1e-5)
+    if (waves, slenderness) == (1, 80):
+        assert result.ultimate_usage_factor == pytest.approx(0.763245, rel=1e-6)
