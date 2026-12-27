@@ -868,10 +868,13 @@ class CylinderAndCurvedPlate():
         # sigma_h,Sd = pSd*r/te (4.2.4) at each radius plus the user's additional hoop stress (stress input only).
         additional_shsd = self._cone_additional_hoop_stress()
 
+        # The stresses (4.2.1)-(4.2.7) use the design pressure, so they are found at every radius before the loop below
+        # replaces the pressure by the equivalent cylinder's membrane stresses.
+        stress_states = [self.conical_stress_state(radius) for radius in radii]
+
         envelope = None
         try:
-            for radius in radii:
-                stress_state = self.conical_stress_state(radius)
+            for radius, stress_state in zip(radii, stress_states):
                 self._geometry = 1
                 self._sasd = stress_state['sasd']
                 self._smsd = stress_state['smsd']

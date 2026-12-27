@@ -194,6 +194,31 @@ def column_data(c):
 
 
 # ---------------------------------------------------------------------------------------------------------
+# V01: the design pressure acts at every station of a cone (4.2.2), (4.2.4), 4.3.1
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('N, p', [(-178.822589, -0.30), (0.0, -0.30), (-5000.0, -0.10), (3000.0, 0.8)])
+def test_v01_cone_pressure_acts_at_every_station(N, p):
+    c = build(CONE)
+    c.set_conical_forces(Nsd=N, psd=p)
+    res = c.get_buckling_results()
+
+    cos_a = 4500 / math.hypot(4500, 1500)
+    te = 20 * cos_a
+    fe = cylinder_fe((1500 + 3000) / (2 * cos_a), 20, 4500 / cos_a)             # (4.3.1), (4.3.2)
+    ufs = []
+    for i in range(101):
+        r = 1500 + 15 * i
+        a = p * r / (2 * te) + N * 1000 / (2 * math.pi * r * te)                # (4.2.2)
+        ufs.append(strength(355, fe, a, 0, p * r / te, 0).uf)                   # (4.2.4)
+    assert res['Unstiffened conical shell'] == pytest.approx(max(ufs), rel=1e-9)
+    detail = res['Unstiffened conical shell detailed']
+    assert detail['governing radius'] == pytest.approx(1.5 + 0.015 * ufs.index(max(ufs)))
+    if N == -178.822589:
+        assert max(ufs) == pytest.approx(1.567033, abs=1e-6)                    # independent reference value
+    assert c._CylinderMain.psd == pytest.approx(p * 1e6)                        # the input is not changed
+
+
+# ---------------------------------------------------------------------------------------------------------
 # V20: unit of the pressure in the force conversion
 # ---------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize('unit', ['m', None])
