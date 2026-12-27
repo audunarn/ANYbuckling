@@ -72,6 +72,15 @@ mechanical derivation; `set_puls_parameters(sniped_stress_convention='mechanical
 uses the applied stresses. `'sniped stress convention'` in the result tells which
 one was used. The elastic buckling UF always uses the applied stresses.
 
+The torsional buckling strength of stiffeners (RP-C201 sec. 7.5.2) uses
+`beta = 1.0`. The standard also allows eq. (7.35), which gives a higher strength,
+"for stocky plates", without defining them. Choose it with
+`set_buckling_parameters(torsional_buckling_beta='eq. 7.35 (stocky plates)')`; it
+is not used when the spacing is larger than the span. Versions up to 0.1.3 always
+used (7.35). `results['Local buckling']['Torsional buckling beta']` states which
+one was used, or `'not calculated'` if the shear capacity of the stiffener is
+exceeded; optimising runs do not give it.
+
 With sniped stiffeners (`stiffener_support='Sniped'`) the RP-C201 result also
 holds `results['Local buckling']['Sniped end plate yield']`: where a sniped
 stiffener ends, the plate alone carries the axial force, so the von Mises stress

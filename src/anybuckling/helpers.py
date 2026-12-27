@@ -60,6 +60,10 @@ SUPPORT_TYPES = (
     "Sniped",
 )
 
+# beta in the torsional buckling strength of stiffeners, DNV-RP-C201 sec. 7.5.2
+STOCKY_PLATE_BETA = "eq. 7.35 (stocky plates)"
+TORSIONAL_BUCKLING_BETA = ("1.0", STOCKY_PLATE_BETA)
+
 FABRICATION_METHODS = (
     "Fabricated",
     "Cold formed",

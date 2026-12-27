@@ -352,6 +352,9 @@ class FlatStru():
         With sniped stiffeners 'Local buckling' also holds 'Sniped end plate yield': the plate alone where the\n
         stiffener ends (von Mises with N_Sd / (s t), against fy / gamma_M). It is a separate check, not part of\n
         any usage factor above, so it has to be checked in addition to them.\n
+        For a stiffened plate 'Local buckling' also holds 'Torsional buckling beta': the beta used for the\n
+        torsional buckling strength of the stiffener (see set_buckling_parameters), or 'not calculated' if its\n
+        shear capacity is exceeded.\n
         SemiAnalytical returns a method result dictionary with buckling/ultimate UF,\n
         raw UF, validity, and selected UF fields.\n
         Raw UFs are the solver values with the nominal yield stress. 'buckling UF' and 'ultimate UF' are the raw\n
@@ -591,13 +594,14 @@ class FlatStru():
                                 load_factor_stresses: float = KEEP,
                                 load_factor_pressure: float = KEEP,
                                 fabrication_method_stiffener: str = KEEP,
-                                fabrication_method_girder: str = KEEP):
+                                fabrication_method_girder: str = KEEP,
+                                torsional_buckling_beta: str = KEEP):
         '''
         Various buckling realted parameters are set here. For details, see\n
         DNV-RP-C201 Buckling strength of plated structures.\n
         An omitted parameter keeps its value from an earlier call. First use: stiffened plate effective against
         sigma y, lengths and length factors automatic (None), both supports 'Continuous', pressure on 'both sides',
-        load factors 1.0 and 'welded' fabrication. An explicit None restores automatic lengths and factors, and
+        load factors 1.0, 'welded' fabrication and torsional buckling beta '1.0'. An explicit None restores automatic lengths and factors, and
         means 1.0 for a load factor.
 
         :param calculation_method: 'DNV-RP-C201 - prescriptive' or 'SemiAnalytical S3/U3'
@@ -633,6 +637,11 @@ class FlatStru():
         :type fabrication_method_stiffener: str
         :param fabrication_method_girder: flat girder fabrication method, 'welded' or 'cold formed'
         :type fabrication_method_girder: str
+        :param torsional_buckling_beta: beta in the torsional buckling strength of stiffeners, DNV-RP-C201
+                                        sec. 7.5.2: '1.0', or 'eq. 7.35 (stocky plates)', which gives a higher
+                                        strength and is only allowed for stocky plates (the standard does not
+                                        define stocky) with spacing not larger than the span
+        :type torsional_buckling_beta: str
         :return:
         :rtype:
         '''
@@ -655,7 +664,8 @@ class FlatStru():
         for value, choices, label in (
                 (pressure_side, api_helpers.FLAT_PRESSURE_SIDES, 'pressure_side'),
                 (fabrication_method_stiffener, api_helpers.FLAT_FABRICATION_METHODS, 'fabrication_method_stiffener'),
-                (fabrication_method_girder, api_helpers.FLAT_FABRICATION_METHODS, 'fabrication_method_girder')):
+                (fabrication_method_girder, api_helpers.FLAT_FABRICATION_METHODS, 'fabrication_method_girder'),
+                (torsional_buckling_beta, api_helpers.TORSIONAL_BUCKLING_BETA, 'torsional_buckling_beta')):
             if value is not KEEP:
                 api_helpers.assert_choice(value, choices, label)
         sigy_mapper = {True: 'Stf. pl. effective against sigma y', False:'All sigma y to girder'}
@@ -680,6 +690,7 @@ class FlatStru():
                 ('_lat_load_factor', load_factor_pressure),
                 ('_fab_method_stiffener', fabrication_method_stiffener),
                 ('_fab_method_girder', fabrication_method_girder),
+                ('_torsional_buckling_beta', torsional_buckling_beta),
                 ('_min_lat_press_adj_span', min_lat_press_adj_span),
                 ('_buckling_length_factor_stf', buckling_length_factor_stf),
                 ('_buckling_length_factor_girder', buckling_length_factor_girder),
