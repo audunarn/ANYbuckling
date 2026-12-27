@@ -209,3 +209,23 @@ def test_lateral_pressure_without_resistance_fails(domain, stresses):
 def test_no_lateral_pressure_and_no_resistance_keeps_zero_usage():
     data = _panel(UNSTIFFENED, s=800, t=12, l=2400, sx=400.0)._FlatStructure.unstiffened_plate_buckling()
     assert data['UF Pnt. 5  Lateral loaded plates'] == 0
+
+
+# Review round 1, item 1 - yield at the panel edges with the signed membrane stresses. Sec. 6.8 gives the
+# stress for the buckling check only; a tensile end may still yield.
+def _von_mises_usage(sx, sy, tau=0.0):
+    return math.sqrt(sx ** 2 + sy ** 2 - sx * sy + 3 * tau ** 2) * GAMMA_M / FY
+
+
+@pytest.mark.parametrize('domain', [UNSTIFFENED, STIFFENED, GIRDER])
+@pytest.mark.parametrize('sx, sy1, sy2, tau', [
+    ((280, 280), 1, -310, 0),          # tensile y end with compressive x
+    ((280, 280), -310, 1, 0),
+    ((200, -300), 100, 100, 0),        # tensile x edge with compressive y
+    ((100, 100), 320, 100, 40),        # compression everywhere, the peak is above the sec. 6.8 stress
+])
+def test_plate_usage_covers_membrane_yield_at_every_edge(domain, sx, sy1, sy2, tau):
+    panel = _panel(domain, s=300, t=25, l=600, p=0.05, stf=(150, 12, 90, 12, 'T'))
+    panel.set_stresses(pressure=0.05, sigma_x1=sx[0], sigma_x2=sx[1], sigma_y1=sy1, sigma_y2=sy2, tau_xy=tau)
+    expected = max(_von_mises_usage(x, y, tau) for x in sx for y in (sy1, sy2))
+    assert panel.get_buckling_results()['Plate']['Plate buckling'] >= expected - 1e-9

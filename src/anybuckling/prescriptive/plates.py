@@ -1671,6 +1671,7 @@ class AllStructure():
 
         unstf_pl = self.unstiffened_plate_buckling(optimizing = optimizing)
         up_buckling = max([unstf_pl['UF Pnt. 5  Lateral loaded plates'], unstf_pl['UF sjsd'],
+                           unstf_pl['UF membrane yield'],
                            max([unstf_pl['UF Longitudinal stress'],  unstf_pl['UF transverse stresses'],
                                 unstf_pl['UF Shear stresses'], unstf_pl['UF Combined stresses']])
                            if all([self._Girder is None, self._Stiffener is None]) else 0])
@@ -1793,6 +1794,12 @@ class AllStructure():
 
         uf_sjsd = sjsd/fy*gammaM
         unstf_pl_data['UF sjsd'] = uf_sjsd
+
+        # Membrane yield, sigma_j,Sd <= f_y/gamma_M, with the signed stresses at the panel edges. sysd of
+        # sec. 6.8 is a stress for the buckling check and can hide a tensile (or higher compressive) end.
+        unstf_pl_data['UF membrane yield'] = max(
+            math.sqrt(sx**2 + sy**2 - sx*sy + 3*tsd**2) for sx in (sig_x1, sig_x2) for sy in (sig_y1, sig_y2)
+        )/fy*gammaM
 
         #psi_x =max([0,(1-math.pow(sjsd/fy,2))/math.sqrt(1-3/4*math.pow(sysd/fy,2)-3*math.pow(tsd/fy,2))])
         psi_x =max([0,(1-math.pow(sjsd/fy,2))/math.sqrt(1-3/4*math.pow(sysd/fy,2)-3*math.pow(tsd/fy,2))]) \
