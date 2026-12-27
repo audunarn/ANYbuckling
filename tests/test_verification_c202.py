@@ -321,6 +321,24 @@ def test_v03_compression_cancelled_by_bending_uses_the_limit_of_3_2_2():
 
 
 # ---------------------------------------------------------------------------------------------------------
+# V05: compression at or above the Euler stress
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('m', [30, 0])
+@pytest.mark.parametrize('domain', FULL)
+def test_v05_compression_above_euler_stress_fails(domain, m):
+    c = build(domain, r=1000, t=16, l=2500, L=100000)
+    n = math.floor(2 * math.pi * 1000 / 500) if domain in (FULL[1], FULL[3]) else 0
+    A, I = column_section(1000, 16, STF, n)
+    fE = math.pi ** 2 * E * I / (100000 ** 2 * A)
+    assert 90 < fE < 104
+    c.set_stresses(sasd=-1.01 * fE, smsd=m)
+    res = c.get_buckling_results()
+    assert res['Column stability UF'] == math.inf
+    assert res['Column stability check'] is False
+    assert not accepted(c)
+
+
+# ---------------------------------------------------------------------------------------------------------
 # V06: rings are not axial members of the column section
 # ---------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize('domain', [FULL[2], FULL[3]])

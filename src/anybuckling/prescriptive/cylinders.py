@@ -1761,7 +1761,11 @@ class CylinderAndCurvedPlate():
 
         sa0sd = -sasd if sasd<0 else 0
 
-        if fakd*fkcd == 0:
+        if sa0sd >= fE:
+            # At or above the Euler stress the bending magnification in (3.8.2) has no stable solution.
+            stab_uf = math.inf
+            stab_chk = False
+        elif fakd*fkcd == 0:
             stab_uf = 0
             stab_chk = False
         else:
