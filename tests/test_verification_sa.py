@@ -709,3 +709,27 @@ def test_r1_the_load_path_does_not_jump_to_another_buckled_shape():
     assert max(factors) <= min(factors) * 1.002
     # 23 x 13 half-waves of both parities give 0.6137
     assert factors[1] == pytest.approx(0.6137, rel=5e-3)
+
+
+# Review round 2 (specs/sa-r3.md) -------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('stf', [('T-bar', 250, 10, 100, 15), ('Angle', 300, 11, 100, 16), ('Flatbar', 180, 14, 0, 0),
+                                 ('L-bulb', 240, 10, 40, 22)])
+@pytest.mark.parametrize('end', ['Cont', 'Sniped'])
+def test_s7_torsional_stress_is_the_warping_stress_of_the_rotating_stiffener(stf, end):
+    '''The stiffener turns about its root by phi0 sin(k x); under load phi0 r / (1 - r) more.  Bending the free edge of the
+    flange sideways, E (distance from the stiffener centroid) times the second difference of its lateral position.'''
+    for scale in (1, 0.001, 10):
+        panel = scale_size(s3(3000, 600, 14, stf, sx=140, end=end), scale)
+        torsion = S._stiffener_torsional_deformation_stress(
+            panel, S.build_section_properties(panel), 40.0, S.S3SolverConfig())
+        length = panel.length * (0.7 if end == 'Cont' else 1)
+        web, flange = panel.stiffener_height, 0 if stf[0] == 'Flatbar' else panel.flange_thickness
+        ratio = 40.0 / torsion['reference_stress']
+        assert ratio < 1
+        x = np.linspace(0.499, 0.501, 3) * length
+        lateral = (web + flange / 2) * 1e-4 * length / web * ratio / (1 - ratio) * np.sin(math.pi * x / length)
+        curvature = (2 * lateral[1] - lateral[0] - lateral[2]) / (x[1] - x[0]) ** 2
+        edge = {'T-bar': panel.flange_width / 2, 'Flatbar': panel.web_thickness / 2}.get(stf[0]) or (
+            panel.flange_width - (web * panel.web_thickness ** 2 + flange * panel.flange_width ** 2)
+            / 2 / (web * panel.web_thickness + flange * panel.flange_width))
+        assert torsion['stress'] == pytest.approx(E * edge * curvature, rel=1e-4)

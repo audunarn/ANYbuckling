@@ -4716,7 +4716,17 @@ def _stiffener_torsional_buckling(
     panel: S3PanelInput,
     config: S3SolverConfig | None = None,
 ) -> dict[str, float] | None:
-    """Return a reduced open-profile tripping/torsional stress candidate.
+    """Return the tripping candidate under the applied axial compression."""
+
+    compression = max(panel.axial_stress, 0.0)
+    if compression <= EPS:
+        return None
+    reference = _stiffener_torsional_reference(panel, config or S3SolverConfig())
+    return {"factor": reference["critical_stress"] / compression, **reference}
+
+
+def _stiffener_torsional_reference(panel: S3PanelInput, config: S3SolverConfig) -> dict[str, float]:
+    """Return a reduced open-profile tripping/torsional reference stress.
 
     DNV-CG-0128 uses a torsional reference stress based on St. Venant torsion,
     polar inertia, sectorial inertia, the stiffener span, and attachment
@@ -4724,11 +4734,6 @@ def _stiffener_torsional_buckling(
     gross-section estimate about the web root with an explicit restraint
     factor.  It is exposed as an approximate candidate in diagnostics.
     """
-
-    config = config or S3SolverConfig()
-    compression = max(panel.axial_stress, 0.0)
-    if compression <= EPS:
-        return None
 
     web_height = panel.stiffener_height
     web_thickness = panel.web_thickness
@@ -4757,7 +4762,6 @@ def _stiffener_torsional_buckling(
         + panel.elastic_modulus * sectorial_inertia * wave_number**2
     ) / polar_inertia
     return {
-        "factor": critical_stress / compression,
         "critical_stress": critical_stress,
         "torsion_constant": torsion_constant,
         "polar_inertia": polar_inertia,
@@ -6094,23 +6098,31 @@ def _stiffener_torsional_deformation_stress(
 ) -> dict[str, float]:
     """Return the SI-only torsional deformation stress used in stiffener yield.
 
-    Public stiffener interaction rules add a stress amplification term for
-    stiffener-induced failure when the axial stress approaches the torsional
-    reference stress.  This reduced pass uses the existing gross-section
-    torsional reference stress and one half-wave along the supported span.
+    The stiffener rotates about its connection with the plate by
+    ``phi0 sin(k x)`` initially and by ``phi0 r / (1 - r) sin(k x)`` more under
+    load, ``r`` being the axial stress over the torsional reference stress.
+    The flange, at the distance ``z_f`` from the plate, follows sideways and
+    bends in its own plane: ``E y_w z_f phi''`` at its free edge (warping
+    stress, sectorial coordinate ``y_w z_f``).  This is the stress
+    ``sigma_w = E y_w (t_f / 2 + h_w) Phi_0 (m pi / l)^2 (1 / (1 - r) - 1)`` of
+    DNV-CG-0128 and IACS CSR, with ``Phi_0 = 1e-4 l / (m h_w)``.
     """
 
     axial_compression = max(effective_axial_stress, 0.0)
-    torsional = _stiffener_torsional_buckling(panel, config)
-    if axial_compression <= EPS or torsional is None:
+    if axial_compression <= EPS:
         return {
             "stress": 0.0,
             "edge_distance": 0.0,
+            "flange_distance": 0.0,
+            "half_waves": 1,
             "imperfection_rotation": 0.0,
             "reference_stress": 0.0,
             "stress_ratio": 0.0,
         }
 
+    # Also without applied axial compression: the buckled plating sheds
+    # compression into the stiffener.
+    torsional = _stiffener_torsional_reference(panel, config)
     reference_stress = torsional["critical_stress"]
     stress_ratio = min(axial_compression / max(reference_stress, EPS), 1.0 - 1.0e-6)
     edge_distance = _stiffener_torsional_edge_distance(panel, stiffener_section)
@@ -6123,9 +6135,12 @@ def _stiffener_torsional_deformation_stress(
         * 1.0e-4
     )
     wave_number = half_waves * math.pi / max(effective_length, EPS)
+    flange_thickness = 0.0 if panel.stiffener_type == "Flatbar" else panel.flange_thickness
+    flange_distance = panel.stiffener_height + 0.5 * flange_thickness
     stress = (
         panel.elastic_modulus
         * edge_distance
+        * flange_distance
         * imperfection_rotation
         * wave_number**2
         * (1.0 / max(1.0 - stress_ratio, EPS) - 1.0)
@@ -6133,6 +6148,8 @@ def _stiffener_torsional_deformation_stress(
     return {
         "stress": stress,
         "edge_distance": edge_distance,
+        "flange_distance": flange_distance,
+        "half_waves": half_waves,
         "imperfection_rotation": imperfection_rotation,
         "reference_stress": reference_stress,
         "stress_ratio": stress_ratio,
