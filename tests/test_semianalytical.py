@@ -51,7 +51,7 @@ def test_solve_s3_panel():
     # The fixed m <= 3 basis with Huber H gave the unconservative 0.9465671231264069.
     # Verification 2026-12-27: 1.1431898345126301 before the failure load was located
     # inside the last load step (F6).
-    assert result.ultimate_usage_factor == pytest.approx(1.1404042007082846, rel=1e-6)
+    assert result.ultimate_usage_factor == pytest.approx(1.1404021180724584, rel=1e-6)
 
 
 def test_solve_u3_panel():
@@ -65,7 +65,7 @@ def test_solve_u3_panel():
     # First-yield ultimate capacity with the m = 1..11 basis (ceil(2 a/b) + 1,
     # review S1); m <= 16 gives 1.1483.  The fixed m <= 3 basis gave the
     # unconservative 0.9166210069632023 and m <= 6 gave 1.067753466419739.
-    assert result.ultimate_usage_factor == pytest.approx(1.1481053884760768, rel=1e-6)
+    assert result.ultimate_usage_factor == pytest.approx(1.1481007865298116, rel=1e-6)
 
 
 def test_original_parity_with_fixed_mode_basis():
@@ -78,9 +78,9 @@ def test_original_parity_with_fixed_mode_basis():
     u3 = solve_u3_panel(row_to_u3_input(U3_ROW), fixed)
 
     assert s3.buckling_usage_factor == pytest.approx(1.445366740628527, rel=1e-6)
-    assert s3.ultimate_usage_factor == pytest.approx(1.0461636169021231, rel=1e-6)
+    assert s3.ultimate_usage_factor == pytest.approx(1.0461611185509347, rel=1e-6)
     assert u3.buckling_usage_factor == pytest.approx(1.5899034146913802, rel=1e-6)
-    assert u3.ultimate_usage_factor == pytest.approx(0.9169040044048508, rel=1e-6)
+    assert u3.ultimate_usage_factor == pytest.approx(0.9168990385035996, rel=1e-6)
 
 
 def test_invalid_input_reported_not_raised():

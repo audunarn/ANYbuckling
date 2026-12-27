@@ -26,6 +26,7 @@ import random
 import statistics
 from dataclasses import asdict, dataclass, field, replace
 from collections import OrderedDict
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, MutableMapping, Sequence
 
@@ -399,12 +400,18 @@ class MembraneField:
     coupling: np.ndarray
     imperfection_offset: np.ndarray
     energy_matrix: np.ndarray
-    energy_coupling: np.ndarray
-    sigma_x_grid: np.ndarray
-    sigma_y_grid: np.ndarray
-    tau_grid: np.ndarray
+    # Harmonic numbers p, q, parity (True for cos*cos) and the stations of the
+    # stress check, which form a rectangular grid: x repeats, y runs fastest.
+    p_counts: np.ndarray
+    q_counts: np.ndarray
+    is_cos_cos: np.ndarray
+    sigma_x_factors: np.ndarray
+    sigma_y_factors: np.ndarray
+    tau_factors: np.ndarray
     grid_x_fractions: np.ndarray
     grid_y_fractions: np.ndarray
+    x_shapes: tuple[np.ndarray, np.ndarray]
+    y_shapes: tuple[np.ndarray, np.ndarray]
     edge_mean_axial_factors: np.ndarray
     # Sparse copies for the Python (non-numba) path: C as rows (h, i) x j,
     # C flattened as (i, j) x h, and E.  C and E are about 1 % non-zero, so
@@ -412,6 +419,42 @@ class MembraneField:
     coupling_rows: Any = None
     coupling_flat_transposed: Any = None
     energy_sparse: Any = None
+
+    @cached_property
+    def energy_coupling(self) -> np.ndarray:
+        """Return sum_k E_hk C_kij (only the dense kernels need it)."""
+
+        return np.tensordot(self.energy_matrix, self.coupling, axes=1)
+
+    @cached_property
+    def _sigma_shape(self) -> np.ndarray:
+        x_cos, _ = self.x_shapes
+        y_cos, y_sin = self.y_shapes
+        p, q = self.p_counts, self.q_counts
+        shape = np.where(self.is_cos_cos, y_cos[:, q], y_sin[:, q])
+        return (x_cos[:, None, p] * shape[None, :, :]).reshape(-1, len(p))
+
+    @cached_property
+    def sigma_x_grid(self) -> np.ndarray:
+        """Return sigma_x per unit harmonic amplitude at the stations."""
+
+        return self._sigma_shape * self.sigma_x_factors
+
+    @cached_property
+    def sigma_y_grid(self) -> np.ndarray:
+        """Return sigma_y per unit harmonic amplitude at the stations."""
+
+        return self._sigma_shape * self.sigma_y_factors
+
+    @cached_property
+    def tau_grid(self) -> np.ndarray:
+        """Return tau per unit harmonic amplitude at the stations."""
+
+        _, x_sin = self.x_shapes
+        y_cos, y_sin = self.y_shapes
+        p, q = self.p_counts, self.q_counts
+        shape = np.where(self.is_cos_cos, y_sin[:, q], -y_cos[:, q])
+        return (x_sin[:, None, p] * shape[None, :, :]).reshape(-1, len(p)) * self.tau_factors
 
 
 @dataclass(frozen=True)
@@ -426,6 +469,9 @@ class RitzRuntime:
     geometric_coupling: dict[str, Any]
     global_centerline_d2x: np.ndarray
     membrane: MembraneField | None = None
+    # (amplitudes, load factor, tangent) of the last converged Newton solution,
+    # reused by the stability checks of the same state.
+    converged_state: list[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -2997,10 +3043,24 @@ def build_membrane_field(
     keys = [
         (int(code // 2 // base), int(code // 2 % base), int(code % 2)) for code in codes
     ]
+    # Every (harmonic, i, j) entry has exactly one contribution, and the
+    # diagonal entries of a mode appear once.
+    i, j, values = first[kept], second[kept], coefficients[kept]
+    off = i != j
+    entry_h = np.concatenate([harmonic, harmonic[off]])
+    entry_i = np.concatenate([i, j[off]])
+    entry_j = np.concatenate([j, i[off]])
+    values = np.concatenate([values, values[off]])
     coupling = np.zeros((len(keys), count, count))
-    # Every (harmonic, i, j) entry has exactly one contribution.
-    coupling[harmonic, first[kept], second[kept]] = coefficients[kept]
-    coupling[harmonic, second[kept], first[kept]] = coefficients[kept]
+    coupling[entry_h, entry_i, entry_j] = values
+    order = np.lexsort((entry_j, entry_i, entry_h))
+    coupling_rows = _sorted_csr(
+        (entry_h * count + entry_i)[order], entry_j[order], values[order], (len(keys) * count, count)
+    )
+    order = np.lexsort((entry_h, entry_j, entry_i))
+    coupling_flat_transposed = _sorted_csr(
+        (entry_i * count + entry_j)[order], entry_h[order], values[order], (count * count, len(keys))
+    )
     p_waves = np.asarray([key[0] * math.pi / length for key in keys])
     q_waves = np.asarray([key[1] * math.pi / width for key in keys])
     wave_sq = p_waves**2 + q_waves**2
@@ -3014,68 +3074,80 @@ def build_membrane_field(
         elastic_modulus,
         poisson_ratio,
     )
-    energy_sparse = sparse.csr_matrix(energy_matrix)
-    energy_coupling = np.asarray(
-        energy_sparse @ coupling.reshape(len(keys), -1)
-    ).reshape(coupling.shape)
-
-    imperfection_array = np.asarray(imperfection, dtype=float)
-    if imperfection_array.shape != (count,):
-        imperfection_array = np.zeros(count, dtype=float)
-    imperfection_offset = (coupling @ imperfection_array) @ imperfection_array
 
     x_fractions = _stress_grid_fractions(grid_fractions, max(key[0] for key in keys))
     y_fractions = _stress_grid_fractions(grid_fractions, max(key[1] for key in keys))
     grid_x = np.repeat(x_fractions, len(y_fractions))
     grid_y = np.tile(y_fractions, len(x_fractions))
-    p_counts = np.asarray([key[0] for key in keys], dtype=float)
-    q_counts = np.asarray([key[1] for key in keys], dtype=float)
-    x_index = np.repeat(np.arange(len(x_fractions)), len(y_fractions))
-    y_index = np.tile(np.arange(len(y_fractions)), len(x_fractions))
-    cos_px = np.cos(math.pi * np.outer(x_fractions, p_counts))[x_index]
-    sin_px = np.sin(math.pi * np.outer(x_fractions, p_counts))[x_index]
-    cos_qy = np.cos(math.pi * np.outer(y_fractions, q_counts))[y_index]
-    sin_qy = np.sin(math.pi * np.outer(y_fractions, q_counts))[y_index]
-    sigma_shape = cos_px * np.where(is_cos_cos, cos_qy, sin_qy)
-    tau_shape = sin_px * np.where(is_cos_cos, sin_qy, -cos_qy)
+    p_counts = np.asarray([key[0] for key in keys], dtype=np.int64)
+    q_counts = np.asarray([key[1] for key in keys], dtype=np.int64)
+    x_phase = math.pi * np.outer(x_fractions, np.arange(p_counts.max() + 1))
+    y_phase = math.pi * np.outer(y_fractions, np.arange(q_counts.max() + 1))
     # Compression-positive stress factors: the tension-convention solution
     # sigma_x = F_yy concentrates compression at the supported edges; flipping
     # all three components preserves the von Mises stress while matching the
     # panel input sign convention.  The cos*sin tau picks up the opposite sign
-    # from the y derivative of its shape, absorbed into tau_shape above.
-    sigma_x_grid = sigma_shape * (elastic_modulus * q_waves**2 * inverse_biharmonic)
-    sigma_y_grid = sigma_shape * (elastic_modulus * p_waves**2 * inverse_biharmonic)
-    tau_grid = tau_shape * (elastic_modulus * p_waves * q_waves * inverse_biharmonic)
+    # from the y derivative of its shape, see ``MembraneField.tau_grid``.
+    sigma_x_factors = elastic_modulus * q_waves**2 * inverse_biharmonic
+    sigma_y_factors = elastic_modulus * p_waves**2 * inverse_biharmonic
+    tau_factors = elastic_modulus * p_waves * q_waves * inverse_biharmonic
     # Averaging sigma_x2 along a junction line y = const keeps only the p = 0
     # cos*cos harmonics; the cos*sin harmonics vanish identically at both
     # junction lines (sin(0) = sin(q pi) = 0).  Rows are the two long edges
     # y = 0 and y = b, where the redistribution sheds plate load into the
     # stiffeners.
-    p_zero = (p_counts == 0.0) & is_cos_cos
-    edge_factor = elastic_modulus * q_waves**2 * inverse_biharmonic
+    p_zero = (p_counts == 0) & is_cos_cos
+    edge_factor = sigma_x_factors
     edge_mean_axial_factors = np.vstack(
         [
             np.where(p_zero, edge_factor, 0.0),
             np.where(p_zero, edge_factor * np.cos(math.pi * q_counts), 0.0),
         ]
     )
-    return MembraneField(
+    field = MembraneField(
         elastic_modulus=elastic_modulus,
         thickness=thickness,
         coupling=coupling,
-        imperfection_offset=imperfection_offset,
+        imperfection_offset=np.zeros(len(keys)),
         energy_matrix=energy_matrix,
-        energy_coupling=energy_coupling,
-        sigma_x_grid=sigma_x_grid,
-        sigma_y_grid=sigma_y_grid,
-        tau_grid=tau_grid,
-        grid_x_fractions=grid_x,
-        grid_y_fractions=grid_y,
+        p_counts=p_counts,
+        q_counts=q_counts,
+        is_cos_cos=is_cos_cos,
+        sigma_x_factors=sigma_x_factors,
+        sigma_y_factors=sigma_y_factors,
+        tau_factors=tau_factors,
+        grid_x_fractions=np.repeat(x_fractions, len(y_fractions)),
+        grid_y_fractions=np.tile(y_fractions, len(x_fractions)),
+        x_shapes=(np.cos(x_phase), np.sin(x_phase)),
+        y_shapes=(np.cos(y_phase), np.sin(y_phase)),
         edge_mean_axial_factors=edge_mean_axial_factors,
-        coupling_rows=sparse.csr_matrix(coupling.reshape(-1, count)),
-        coupling_flat_transposed=sparse.csr_matrix(coupling.reshape(coupling.shape[0], -1).T),
-        energy_sparse=energy_sparse,
+        coupling_rows=coupling_rows,
+        coupling_flat_transposed=coupling_flat_transposed,
+        energy_sparse=sparse.csr_matrix(energy_matrix),
     )
+    return _with_imperfection_offset(field, imperfection)
+
+
+def _with_imperfection_offset(field: MembraneField, imperfection: Sequence[float]) -> MembraneField:
+    """Return the field for another initial deflection; the rest is shared."""
+
+    initial = np.asarray(imperfection, dtype=float)
+    if initial.shape != (field.coupling.shape[1],):
+        initial = np.zeros(field.coupling.shape[1], dtype=float)
+    return replace(field, imperfection_offset=_coupling_gradients(field, initial) @ initial)
+
+
+def _sorted_csr(
+    rows: np.ndarray,
+    columns: np.ndarray,
+    values: np.ndarray,
+    shape: tuple[int, int],
+) -> Any:
+    """Return a CSR matrix from entries sorted by row and column, without duplicates."""
+
+    pointers = np.zeros(shape[0] + 1, dtype=np.int32)
+    pointers[1:] = np.cumsum(np.bincount(rows, minlength=shape[0]))
+    return sparse.csr_matrix((values, columns.astype(np.int32), pointers), shape=shape)
 
 
 @njit(cache=True)
@@ -3158,33 +3230,6 @@ def _membrane_tangent_kernel(
                 value += amplitudes[harmonic] * energy_coupling[harmonic, i, j]
             tangent[i, j] += 2.0 * value
     return tangent
-
-
-@njit(cache=True)
-def _membrane_stress_components_kernel(
-    sigma_x_grid: np.ndarray,
-    sigma_y_grid: np.ndarray,
-    tau_grid: np.ndarray,
-    amplitudes: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    points = sigma_x_grid.shape[0]
-    harmonics = amplitudes.shape[0]
-    sigma_x = np.zeros(points, dtype=np.float64)
-    sigma_y = np.zeros(points, dtype=np.float64)
-    tau = np.zeros(points, dtype=np.float64)
-    for point in range(points):
-        sx = 0.0
-        sy = 0.0
-        txy = 0.0
-        for harmonic in range(harmonics):
-            amplitude = amplitudes[harmonic]
-            sx += sigma_x_grid[point, harmonic] * amplitude
-            sy += sigma_y_grid[point, harmonic] * amplitude
-            txy += tau_grid[point, harmonic] * amplitude
-        sigma_x[point] = sx
-        sigma_y[point] = sy
-        tau[point] = txy
-    return sigma_x, sigma_y, tau
 
 
 @njit(cache=True)
@@ -3299,19 +3344,30 @@ def _membrane_stress_components(
     field: MembraneField,
     amplitudes: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return compression-positive second-order stresses at the field grid."""
+    """Return compression-positive second-order stresses at the field grid.
 
-    if not NUMBA_AVAILABLE:
-        return (
-            field.sigma_x_grid @ amplitudes,
-            field.sigma_y_grid @ amplitudes,
-            field.tau_grid @ amplitudes,
-        )
-    return _membrane_stress_components_kernel(
-        field.sigma_x_grid,
-        field.sigma_y_grid,
-        field.tau_grid,
-        amplitudes,
+    Same sums as the ``sigma_x_grid``, ``sigma_y_grid`` and ``tau_grid``
+    products, summed first over y and then over x.
+    """
+
+    x_cos, x_sin = field.x_shapes
+    y_cos, y_sin = field.y_shapes
+    p, q, cos_cos = field.p_counts, field.q_counts, field.is_cos_cos
+    shape = (2, x_cos.shape[1], y_cos.shape[1])
+    kind = np.where(cos_cos, 0, 1)
+
+    def by_parity(factors: np.ndarray) -> np.ndarray:
+        table = np.zeros(shape)
+        table[kind, p, q] = factors * amplitudes
+        return table
+
+    sigma_x = by_parity(field.sigma_x_factors)
+    sigma_y = by_parity(field.sigma_y_factors)
+    tau = by_parity(field.tau_factors)
+    return (
+        (x_cos @ (sigma_x[0] @ y_cos.T + sigma_x[1] @ y_sin.T)).ravel(),
+        (x_cos @ (sigma_y[0] @ y_cos.T + sigma_y[1] @ y_sin.T)).ravel(),
+        (x_sin @ (tau[0] @ y_sin.T - tau[1] @ y_cos.T)).ravel(),
     )
 
 
@@ -3972,8 +4028,8 @@ def _cached_membrane_field(
     """Return :func:`build_membrane_field`, reusing the last few identical builds.
 
     The field depends only on the mode shapes (m, n, kx, ky), the imperfection
-    amplitudes, the panel geometry, the elastic constants and the grid -- not
-    on the mode stiffnesses.  The continuation rebuilds its runtime when the
+    amplitudes (one vector), the panel geometry, the elastic constants and the
+    grid -- not on the mode stiffnesses.  The continuation rebuilds its runtime when the
     local-global coupling scale changes the stiffnesses, so the identical
     field was rebuilt several times per solve.  The key holds every input
     exactly; any difference builds a new field.
@@ -3985,13 +4041,13 @@ def _cached_membrane_field(
         float(width),
         float(thickness),
         float(elastic_modulus),
-        tuple(float(value) for value in imperfection),
         tuple(float(value) for value in grid_fractions),
         float(poisson_ratio),
     )
     if key in _MEMBRANE_FIELD_CACHE:
         _MEMBRANE_FIELD_CACHE.move_to_end(key)
-        return _MEMBRANE_FIELD_CACHE[key]
+        field = _MEMBRANE_FIELD_CACHE[key]
+        return None if field is None else _with_imperfection_offset(field, imperfection)
     field = build_membrane_field(
         modes,
         length,
@@ -4282,19 +4338,25 @@ def _global_panel_shear_buckling(
         return None
     factor = uncoupled
     if local_reference_factor is not None and uncoupled > local_reference_factor:
-        # factor_for(scale(lambda)) - lambda falls monotonically from >= 0 at
-        # lambda_local to <= 0 at the uncoupled factor.
+        # excess = factor_for(scale(lambda)) - lambda falls monotonically from
+        # >= 0 at lambda_local to <= 0 at the uncoupled factor: secant steps
+        # inside the bracket.
         lower, upper = local_reference_factor, uncoupled
+        previous: tuple[float, float] | None = None
         for _ in range(40):
             utilization = factor / local_reference_factor
-            reduced = factor_for(utilization / (2.0 * utilization - 1.0)) or lower
-            if reduced >= factor:
+            excess = (factor_for(utilization / (2.0 * utilization - 1.0)) or lower) - factor
+            if excess >= 0.0:
                 lower = factor
             else:
                 upper = factor
-            if abs(reduced - factor) <= 1.0e-6 * factor:
+            if abs(excess) <= 1.0e-6 * factor:
                 break
-            following = 0.5 * (factor + reduced)
+            if previous is None or excess == previous[1]:
+                following = factor + 0.5 * excess
+            else:
+                following = factor - excess * (factor - previous[0]) / (excess - previous[1])
+            previous = (factor, excess)
             factor = following if lower < following < upper else 0.5 * (lower + upper)
     return {
         "factor": factor,
@@ -5356,6 +5418,8 @@ def _solve_equilibrium_amplitudes_python(
             1.0,
         )
         if float(np.max(np.abs(residual))) <= config.newton_tolerance * scale:
+            if membrane is not None:
+                runtime.converged_state[:] = [q, load_factor, tangent_linear + membrane_tangent]
             return q.tolist(), True, iteration
 
         if membrane is not None:
@@ -5660,6 +5724,12 @@ def _continuation_tangent(
     """Return the equilibrium tangent stiffness at a converged continuation state."""
 
     q = np.asarray(amplitudes, dtype=float)
+    if (
+        runtime.converged_state
+        and runtime.converged_state[1] == load_factor
+        and np.array_equal(runtime.converged_state[0], q)
+    ):
+        return runtime.converged_state[2]
     tangent = runtime.linear - load_factor * runtime.geometric
     if runtime.membrane is not None:
         total_deflection = q + runtime.imperfection
