@@ -728,30 +728,19 @@ class CylinderAndCurvedPlate():
 
                 tsd.append(self._tTsd/1e6 + self._tQsd/1e6)
 
-            elif idx == 'Ring Stiffeners':
-                rf = parameters[0][4]
+            else:
+                # Ring stiffeners and heavy ring frames
+                alpha, _, _, zeta, rf = parameters[0 if idx == 'Ring Stiffeners' else 1][:5]
                 # (2.2.9) midway between rings plus the user's additional hoop stress (as for 'Unstiffened')
-                shsd_ring = ((self._psd / 1e6) * r / t) - parameters[0][0] * parameters[0][3] / (parameters[0][0] + 1) * \
+                shsd_ring = ((self._psd / 1e6) * r / t) - alpha * zeta / (alpha + 1) * \
                             ((self._psd / 1e6) * r / t - 0.3 * sxsd[0])
-                shsd.append(np.nan if stucture_objects['Ring Stiffeners'] == None else shsd_ring + self._shsd/1e6)
-                # (2.2.15) at both bending extremes of a full circumference, the larger magnitude is used
+                shsd.append(shsd_ring + self._shsd/1e6)
+                # (2.2.15) at both bending extremes of a full circumference, the larger magnitude is used. The clause
+                # has only pSd*r/t and sigma_x; the additional hoop stress of the shell is not part of it.
                 sx_ring = [sxsd[0]] if self._geometry in self._panel_geometries else \
                     [sxsd[0], self._sasd/1e6 + abs(self._smsd/1e6)]
-                shRsd.append(max([((self._psd/1e6)*r/t-0.3*sx)*(1/(1+self._ring_stress_alpha(obj, parameters[0][0])))*(r/rf)
+                shRsd.append(max([((self._psd/1e6)*r/t-0.3*sx)*(1/(1+self._ring_stress_alpha(obj, alpha)))*(r/rf)
                                   for sx in sx_ring], key=abs))
-                if self._geometry > 4:
-                    sxsd.append(sxsd[0])
-                    tsd.append(tsd[0])
-                else:
-                    sxsd.append(np.nan)
-                    tsd.append(np.nan)
-
-            else:
-                rf = parameters[1][4]
-                shsd.append(((self._psd/1e6)*r/t)-parameters[1][0]*parameters[1][3]/(parameters[1][0]+1)*
-                            ((self._psd/1e6)*r/t-0.3*self._sasd/1e6))
-                shRsd.append(((self._psd/1e6)*r/t-0.3*self._sasd/1e6)*
-                             (1/(1+self._ring_stress_alpha(obj, parameters[1][0])))*(r/rf))
                 if self._geometry > 4:
                     sxsd.append(sxsd[0])
                     tsd.append(tsd[0])

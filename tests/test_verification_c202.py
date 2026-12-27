@@ -444,14 +444,15 @@ def test_v14_effective_width_uses_the_selected_route():
 # ---------------------------------------------------------------------------------------------------------
 # V09: ring stress of longitudinally stiffened shells (2.2.5). V11: centroid with leo (Figure 1-2)
 # ---------------------------------------------------------------------------------------------------------
-def hand_ring_general(r, t, l, ring, p, alpha, sx, fr, As_st=0.0):
+def hand_ring_general(r, t, l, ring, p, alpha, sx, fr, As_st=0.0, sx_ring=None):
     '''3.5.2.2 with (3.5.5) and (3.5.8), no shear: utilisation of the moment of inertia, r0, zt, ring stress.'''
     z, _ = with_plate(ring, t, ring_leo(r, t, l))                               # Figure 1-2, point A
     r0, rf = r + t / 2 - z, r - t / 2 - ring.h - ring.tf
     zt = r0 - rf
     lef = min(l, 1.56 * math.sqrt(r * t) / (1 + 12 * t / r))                    # (3.5.3), (3.5.4)
     _, I = with_plate(ring, t, lef)
-    shr = (p * r / t - NU * sx) / (1 + alpha) * r / rf                          # (2.2.15)
+    sx_ring = sx if sx_ring is None else sx_ring                                # the governing extreme may differ
+    shr = (p * r / t - NU * sx_ring) / (1 + alpha) * r / rf                          # (2.2.15)
     Ix = abs(sx) * t * (1 + As_st) * r0 ** 4 / (500 * E * l)
     Ih = -p * r * r0 ** 2 * l / (3 * E) * (1.5 + 3 * E * zt * 0.005 * r / (r0 ** 2 * (fr / 2 - abs(shr))))
     return (Ix + Ih) / I, r0, zt, shr
@@ -604,6 +605,37 @@ def test_c19_exhausted_shell_has_no_column_capacity(domain, loads, uf):
     assert data['Column stability UF'] == uf
     assert data['Column stability check'] is (uf == 0)
     assert not accepted(c)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# C25: sigma_x in (2.2.15) and (2.2.9) is axial plus bending stress (2.2.1), also for a heavy ring frame
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('domain, a, m, x_ring', [
+    (FULL[3], -20, 90, 70), (FULL[3], -20, -90, 70),                            # complete circumference: a + |m|
+    (PANEL[3], -20, 90, 70), (PANEL[3], -20, -90, -110),                        # a panel has its own signed stress
+    (FULL[3], 20, 0, 20)])                                                      # no bending: as before
+def test_c25_heavy_ring_frame_stress_includes_bending(domain, a, m, x_ring):
+    r, t, l, fy, p = 2500, 35, 3800, 355, -1.4
+    ring = Sec(370, 20, 265, 26)
+    assert ring.b >= 7 * ring.h / math.sqrt(10 + E * ring.h / (fy * r))         # (3.5.11): fr = fy
+    c = build(domain, r=r, t=t, l=l, L=34200, s=490, fy=fy, R=ring)
+    c.set_stresses(sasd=a, smsd=m, psd=p, shsd=-12)
+    x_inertia = a - abs(m)                    # (3.5.5), unchanged
+    uf, _, _, shr = hand_ring_general(r, t, l, ring, p, area(ring) / (l * t), x_inertia, fy,
+                                      area(STF) / (490 * t), sx_ring=x_ring)
+    assert uf > 0.06 * l * t / area(ring) + 0.001                               # more than the area needs (3.5.1)
+    data = c._CylinderMain.shell_buckling()
+    assert data['shRsd'][1] == pytest.approx(shr, rel=1e-9)                     # no additional hoop stress in (2.2.15)
+    assert abs(shr) < fy / 2
+    assert c.get_buckling_results()['Heavy ring frame'] == pytest.approx(uf, rel=1e-6)
+
+    # shell midway between frames (2.2.9), at the stress of the shell check, plus the additional hoop stress
+    x = a + m if domain in PANEL else a - abs(m)
+    b, leo = l / (1.56 * math.sqrt(r * t)), ring_leo(r, t, l)
+    zeta = max(0, 2 * (math.sinh(b) * math.cos(b) + math.cosh(b) * math.sin(b)) / (math.sinh(2 * b) + math.sin(2 * b)))
+    alpha = area(ring) / (leo * t)
+    assert data['shsd'][-1] == pytest.approx(
+        p * r / t - alpha * zeta / (alpha + 1) * (p * r / t - NU * x) - 12, rel=1e-9)
 
 
 # ---------------------------------------------------------------------------------------------------------
