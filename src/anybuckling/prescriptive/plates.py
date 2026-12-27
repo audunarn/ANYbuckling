@@ -1811,10 +1811,12 @@ class AllStructure():
             else:
                 Psd_max_press = -1
 
-        if Psd_max_press == 0:
-            uf_lat_load_pl_press = 0
+        if Psd_max_press <= 0:
+            # The in-plane stresses leave no resistance to lateral pressure (psi_x, psi_y exhausted): a plate
+            # with pressure fails. Without pressure the value is unchanged (0, or 9 when no real psi exists).
+            uf_lat_load_pl_press = math.inf if psd != 0 else (9 if Psd_max_press < 0 else 0)
         else:
-            uf_lat_load_pl_press = 9 if Psd_max_press < 0 else abs(psd/Psd_max_press)
+            uf_lat_load_pl_press = abs(psd/Psd_max_press)
 
         unstf_pl_data['UF Pnt. 5  Lateral loaded plates'] = uf_lat_load_pl_press
         #6.2 & 6.6 Longitudinal stress

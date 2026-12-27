@@ -193,3 +193,19 @@ def test_buckling_length_is_limited_to_half_the_span(p):
 def test_mixed_sign_transverse_stress_keeps_three_quarters_of_the_compression(sy1, sy2):
     structure = _panel(UNSTIFFENED, s=800, t=10, l=1600, sy=sy1, sy2=sy2)._FlatStructure
     assert structure.unstiffened_plate_buckling()['sysd'] == pytest.approx(7.5)
+
+
+# Item 4 - sec. 5: no resistance to lateral pressure left by the in-plane stresses is a failure, not UF 0
+@pytest.mark.parametrize('stresses', [dict(sx=400.0),        # von Mises stress above f_y: psi_x = psi_y = 0
+                                      dict(sy=420.0)])       # no real psi: sigma_y alone above 2 f_y / sqrt(3)
+@pytest.mark.parametrize('domain', [UNSTIFFENED, STIFFENED])
+def test_lateral_pressure_without_resistance_fails(domain, stresses):
+    panel = _panel(domain, s=800, t=12, l=2400, p=0.05, **stresses)
+    data = panel._FlatStructure.unstiffened_plate_buckling()
+    assert data['UF Pnt. 5  Lateral loaded plates'] == math.inf
+    assert panel.get_buckling_results()['Plate']['Plate buckling'] == math.inf
+
+
+def test_no_lateral_pressure_and_no_resistance_keeps_zero_usage():
+    data = _panel(UNSTIFFENED, s=800, t=12, l=2400, sx=400.0)._FlatStructure.unstiffened_plate_buckling()
+    assert data['UF Pnt. 5  Lateral loaded plates'] == 0
