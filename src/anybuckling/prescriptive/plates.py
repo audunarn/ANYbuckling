@@ -2056,8 +2056,10 @@ class AllStructure():
         Weff = 0.0001 if zt == 0 else Iy/zt
         Co= 0 if kc*E*t*s == 0 else Weff*fy*mc/(kc*E*math.pow(t,2)*s)
         # p0 = 0 when sigma_y is not compressive anywhere along the panel (eq. 7.9 with sigma_y1,Sd <= 0, eq. 7.10)
-        # sy1sd <= 0 also for the tensile side of a sigma_y of mixed sign
-        Po = 0 if sy1sd <= 0 else (0.6+0.4*shear_ratio_trans)*Co*sy1sd \
+        # p0 belongs to the panel, not to the side being evaluated: sigma_y1,Sd of eq. (7.9) is the larger of the end
+        # stresses, also in the evaluation of the tensile side (neglected for method 2, as sigma_y,Sd itself)
+        sy1sd_p0 = 0 if self.get_method() == 2 else max(sig_y1, sig_y2)
+        Po = 0 if sy1sd_p0 <= 0 else (0.6+0.4*shear_ratio_trans)*Co*sy1sd_p0 \
             if shear_ratio_trans >-1.5 else 0
         stf_pl_data['C0'] = Co
         stf_pl_data['p0'] = Po
@@ -2545,17 +2547,20 @@ class AllStructure():
         Q = 0 if alphaG-0.2<0 else min([1, alphaG-0.2])
         C_for_tsd_trg = Q*(7-5*math.pow(s/l,2))*math.pow((tsd-tcrg)/tcrl,2)
         C = C_for_tsd_trg if tsd>tcrg else 0
-        p0lim = 0.02*(t+As/s)/l*(sxsd+C*tsd)
+        # The load in (8.3) comes from the compression in the x-direction. With end stresses of opposite sign that is
+        # the compressive end, also when sxsd is the tensile side of the evaluation.
+        sxsd_p0 = max(sig_x1, sig_x2) if sig_x1*sig_x2 < 0 else sxsd
+        p0lim = 0.02*(t+As/s)/l*(sxsd_p0+C*tsd)
         p0calc = 0 if s*self._Girder.hw*Lg*E*l==0 else 0.4*(t+As/s)/(self._Girder.hw*(1-s/Lg))*fy/E*math.pow(Lg/l,2)\
-                                                       *(sxsd+C*tsd)
+                                                       *(sxsd_p0+C*tsd)
         p0_compression = max([p0lim,p0calc])
         p0_tension = 0 if s*Lg*self._Girder.hw*E*l==0 else 0.4*(t+As/s)/(self._Girder.hw*(1-s/Lg))*fy/E\
                                                           *math.pow(Lg/l,2)*(C*tsd)  # eq. (8.7)
-        p0 = p0_tension if sxsd<0 else p0_compression
+        p0 = p0_tension if sxsd_p0<0 else p0_compression
         girder_data['C'] = C
         girder_data['p0'] = p0
 
-        qSd_pressure = (psd+p0_tension)*l if sxsd<0 else (psd+p0_compression)*l
+        qSd_pressure = (psd+p0)*l
         qsd_oppsite = p0*l if psd<p0 else 0
         qSd_plate_side = qsd_oppsite if self._overpressure_side == 'stiffener side' else qSd_pressure
         qSd_girder_side = qsd_oppsite if self._overpressure_side == 'plate side' else qSd_pressure

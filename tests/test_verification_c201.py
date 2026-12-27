@@ -388,3 +388,42 @@ def test_girder_at_half_shear_resistance_is_not_reduced():
     p = _pressure_at_half_shear(l * lg / 2, (hw + tf) * tw, lambda q: data(q)['UF shear force'])
     assert data(p)['UF Simplified plate side'] == pytest.approx(
         data(p * (1 - 1e-9))['UF Simplified plate side'], rel=1e-6)
+
+
+# Review round 3, item 1 - (7.10): p0 = 0 only if sigma_y is in tension along the whole panel, and (8.3): the
+# girder p0 comes from the compression in the x-direction, also in the evaluation of the tensile side.
+def test_tensile_side_keeps_the_equivalent_pressure_of_the_transverse_compression():
+    s, t, l, hw, tw, b, tf, sx, p = 500, 24, 4000, 400, 12, 90, 15, -165.0, 0.2175
+    l1 = min(l / 4, s / 2)
+    sysd = min(0.75 * -80.0, -80.0 + 160.0 * l1 / l)                              # sec. 6.8, tensile end
+    c_ys = min(1.0, 0.5 * (math.sqrt(4 - 3 * (sysd / FY) ** 2) + sysd / FY))      # eq. (7.15)
+    area, zp, w_plate, w_flange = _reduced_section(s * c_ys, t, hw, tw, b, tf)    # C_xs = 1
+    _, zp_full, w_full, _ = _reduced_section(s, t, hw, tw, b, tf)
+    inertia_full = w_full * zp_full
+    k_c = 2 * (1 + math.sqrt(1 + 10.9 * inertia_full / (t ** 3 * s)))
+    c_0 = w_flange * FY * 8.9 / (k_c * E * t ** 2 * s)                            # eq. (7.11), sniped
+    p0 = (0.6 + 0.4 * -1.0) * c_0 * 80.0                                          # eq. (7.9), psi = -1
+    assert p0 == pytest.approx(0.018158, rel=1e-3) and p > p0
+    n_rd = area * FY / GAMMA_M
+    axial = sx * (s * t + hw * tw + b * tf) / n_rd                                # negative: tension
+    moment = (p + p0) * s * l ** 2 / 8 - axial * n_rd * zp
+    expected = max(axial + moment / (w_flange * FY / GAMMA_M), -axial + moment / (w_plate * FY / GAMMA_M))
+    assert expected == pytest.approx(1.007572, rel=1e-5)
+    panel = _panel(s=s, t=t, l=l, sx=sx, sy=80, sy2=-80, p=p, stf=(hw, tw, b, tf, 'T'),
+                   pressure_side='stiffener side', stiffener_support='Sniped', stf_dist_between_lateral_supp=300)
+    result = panel.get_buckling_results()['Stiffener']['Overpressure stiffener side']
+    assert result == pytest.approx(expected, rel=1e-6)
+
+
+def test_tensile_x_side_of_the_girder_keeps_the_equivalent_pressure_of_the_compression():
+    s, t, l, lg = 700, 12, 3000, 9000
+    structure = _panel(GIRDER, s=s, t=t, l=l, lg=lg, p=0.08, stf=(200, 10, 90, 14, 'L'))._FlatStructure
+    structure.Plate.sigma_x1, structure.Plate.sigma_x2 = 100, -150
+    data = structure.unstiffened_plate_buckling()
+    stiffened = structure.stiffened_panel(unstf_pl_data=data)
+    tensile_side = dict(data, **data['member sigma_x'][1])
+    result = structure.girder(unstf_pl_data=tensile_side, stf_pl_data=stiffened)
+    per_length = t + (200 * 10 + 90 * 14) / s
+    p0 = max(0.02 * per_length / l * 100,
+             0.4 * per_length / (700 * (1 - s / lg)) * FY / E * (lg / l) ** 2 * 100)          # eq. (8.3)
+    assert result['p0'] == pytest.approx(p0)
