@@ -1222,6 +1222,16 @@ def test_t2_derivative_of_the_tangent_stiffness():
         assert np.abs((plus - minus) / 2 / h - rate).max() <= 1e-6 * np.abs(rate).max()
 
 
+def test_t2_a_load_limit_next_to_a_near_fold_is_passed():
+    '''PULS row 2475, imperfection 11: the smallest eigenvalue is 1e-5 just below the load limit; was non-convergence.'''
+    panel = s3(7600, 930, 5, ('T-bar', 450, 12, 200, 50), sx=160, sy=-300, sy2=-220, tau=190, p=.09)
+    config, shared = S.S3SolverConfig(), {}
+    assert S._solve_s3_path(panel, config, shared, None, None).valid
+    result = S._solve_s3_path(panel, config, shared, shared['candidates'][11], 0.1953271441692494)
+    # None: the path goes on at the limit.  The fold itself (depth 1e-7) comes and goes with the last digits of the shape.
+    assert result is None or result.ultimate_usage_factor == pytest.approx(5.1196, rel=1e-4)
+
+
 def one_mode_usage_factor(slenderness, stress):
     '''Exact post-buckling of square buckles without imperfection: stress s, excess d = s - s_cr, first yield at
     s^2 + 3 s d + 3 d^2 = fy^2 (review).'''

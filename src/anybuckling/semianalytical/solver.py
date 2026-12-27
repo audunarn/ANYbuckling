@@ -6422,8 +6422,9 @@ def _follow_load_path(
                     # The critical point is beyond the end of this part of the path.
                     segment = _segment_to_load(path, segment, barrier)
                     if segment is None:
-                        result.kind = "non-convergence"
-                        return result
+                        result.rejected += 1
+                        arc *= 0.5
+                        continue
                 else:
                     value = yield_ratio(path.amplitudes(critical), critical.load)
                     if value >= limit:
@@ -6446,8 +6447,9 @@ def _follow_load_path(
             elif segment.end.load > barrier:
                 segment = _segment_to_load(path, segment, barrier)
                 if segment is None:
-                    result.kind = "non-convergence"
-                    return result
+                    result.rejected += 1
+                    arc *= 0.5
+                    continue
             if arc >= 0.5 * allowed * speed:
                 arc = None
             else:
@@ -6498,7 +6500,8 @@ def _critical_point(
     """Return the first point of the segment at which the tangent stiffness is singular.
 
     At a limit point the load is stationary; at a bifurcation the load still
-    grows.  None when the point is not isolated (shorter step needed).
+    grows.  None when the point is not isolated, or when there is none and only
+    the interpolated state half-way is unstable (shorter step needed).
     """
 
     low, high = 0.0, segment.length
@@ -6552,6 +6555,8 @@ def _critical_point(
             low, good = middle, state
         if abs(state.lowest) <= 1.0e-7 or high - low <= 1.0e-9 * segment.length:
             break
+    if bad is None and not segment.end.negative:
+        return None
     state = good or bad
     return (state, "bifurcation") if state is not None else None
 
