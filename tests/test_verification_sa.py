@@ -609,3 +609,20 @@ def test_r7_sniped_moments_are_continuous_through_zero_axial_force():
     factors = [solve(s3(4000, 800, 14, ('Flatbar', 130, 10, 0, 0), sx=sx, tau=70, p=0.01, end='Sniped')
                      ).ultimate_usage_factor for sx in (-1e-3, 0, 1e-3)]
     assert max(factors) <= min(factors) * 1.001
+
+
+@pytest.mark.parametrize('sx', [-150, 150])
+def test_r9_flange_outstand_of_a_sniped_stiffener_uses_the_end_section_stress(sx):
+    panel = s3(3000, 700, 14, ('Angle', 400, 16, 300, 7), sx=sx, end='Sniped')
+    sec_ = section(panel)
+    force = sx * sec_.area
+    stress = force / sec_.area - force * sec_.z * (sec_.top - 3.5) / sec_.inertia
+    critical = 0.425 * math.pi ** 2 * E / (12 * (1 - 0.3 ** 2)) * (7 / 300) ** 2
+    result = S.solve_s3_panel(panel)
+    families = result.diagnostics['buckling']['modeled_failure_families']
+    if sx < 0:
+        assert (stress, critical) == pytest.approx((61.056, 43.918), abs=0.02)
+        assert result.elastic_buckling_usage_factor >= stress / critical * (1 - 1e-6) >= 1.39
+        assert families['flange-local']['critical_factor'] == pytest.approx(critical / stress, rel=1e-6)
+    else:
+        assert stress < 0 and 'flange-local' not in families  # the eccentricity stretches the flange

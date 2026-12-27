@@ -4843,6 +4843,28 @@ def _global_stiffened_strip_capacity_adjustment(
 GLOBAL_PANEL_SHEAR_FAILURE_FAMILY = "global-panel-shear"
 
 
+def _elastic_flange_stress(
+    panel: S3PanelInput,
+    section: S3SectionProperties,
+    stiffener_section: S3SectionProperties,
+) -> float:
+    """Return the axial stress at mid-thickness of the flange, compression positive.
+
+    The axial stress of a continuous stiffener is uniform.  At the end of a
+    sniped one the force enters at the plate mid-plane, and its eccentricity
+    turns axial tension into compression of the flange.
+    """
+
+    if panel.stiffener_boundary != "Sniped":
+        return panel.axial_stress
+    force = panel.axial_stress * section.area
+    moment = force * stiffener_section.centroid_from_plate_midplane
+    flange_distance = stiffener_section.top_distance - 0.5 * panel.flange_thickness
+    return force / max(stiffener_section.area, EPS) - moment * flange_distance / max(
+        stiffener_section.inertia_x, EPS
+    )
+
+
 def elastic_buckling_factors(
     panel: S3PanelInput,
     section: S3SectionProperties,
@@ -4947,10 +4969,11 @@ def elastic_buckling_factors(
             }
         )
     flange_critical_stress = _flange_outstand_critical_stress(panel)
-    if flange_critical_stress is not None and panel.axial_stress > EPS:
+    flange_stress = _elastic_flange_stress(panel, section, stiffener_section)
+    if flange_critical_stress is not None and flange_stress > EPS:
         factor_rows.append(
             {
-                "factor": flange_critical_stress / panel.axial_stress,
+                "factor": flange_critical_stress / flange_stress,
                 "label": "stiffener-flange-outstand",
                 "family": "stiffener-flange",
                 "failure_family": "flange-local",
