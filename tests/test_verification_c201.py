@@ -272,8 +272,8 @@ def test_shear_reduced_sniped_girder_in_tension():
     shear_ratio = p * l * lg / 2 / ((hw + tf) * tw * FY / (GAMMA_M * math.sqrt(3)))
     assert 0.5 < shear_ratio < 1
     n = sy * (l * t + hw * tw + b * tf)                                                 # eq. (8.1)
-    area, zp, w_plate, w_flange = _reduced_section(0.4 * lg, t, hw, tw * (1 - shear_ratio), b, tf)  # W, le <= 0.4 LG
-    area += (l - 0.4 * lg) * t                                  # N_Rd with le = l: C_xG = C_yG = 1, eq. (8.21)
+    _, _, w_plate, w_flange = _reduced_section(0.4 * lg, t, hw, tw * (1 - shear_ratio), b, tf)   # W only, 8.4.2
+    area, zp, _, _ = _reduced_section(l, t, hw, tw * (1 - shear_ratio), b, tf)      # le = l: C_xG = C_yG = 1, (8.21)
     expected = _sniped_tension_usage(n, p * l, lg, (area, zp, w_plate, w_flange))
     uf = _panel(GIRDER, s=s, t=t, l=l, sy=sy, p=p, stf=(150, 12, 90, 12, 'T'), gir=(hw, tw, b, tf, 'T'), lg=lg,
                 pressure_side='plate side', girder_support='Sniped',

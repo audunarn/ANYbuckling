@@ -2501,13 +2501,16 @@ class AllStructure():
             WeG = 0.0001 if zt_W == 0 else Iy_W/zt_W
             Wep = 0.0001 if zp_W == 0 else Iy_W/zp_W
             AeG = Ag+eff_width_other_calc*t
-            zp_axis, zt_axis = zp_W, zt_W
+            zp_axis, zt_axis = zp, zt
         else:
             red_param = red_prop()
             WeG = red_param['WeG']
             Wep = red_param['Wep']
             AeG = red_param['Atot']
-            zp_axis, zt_axis = red_param['zp'], red_param['zt']
+            # 8.4.2 limits le to 0.3/0.4 LG only for the section moduli, so z* keeps the axis of the le section.
+            zp_axis = self._Girder.get_cross_section_centroid_with_effective_plate(
+                le / 1000, reduced_tw=red_param['tw']) * 1000 - t / 2
+            zt_axis = (t / 2 + self._Girder.hw + self._Girder.tf) - zp_axis
 
         # #from: 7.7.3  Resistance parameters for stiffeners
         Wmin = min([WeG, Wep])
@@ -2609,7 +2612,7 @@ class AllStructure():
         #7.7.2 Simple supported girder (sniped girders)
         if self._girder_end_support != 'Continuous':
             u = 0
-            zstar = zp_axis     # neutral axis of the section that gives W_eG and W_ep
+            zstar = zp_axis     # neutral axis of the effective (shear reduced) section, 7.7 and 8.4
             girder_data['UF Cont. plate side'] = 0
             girder_data['UF Cont. girder side'] = 0
 
