@@ -445,3 +445,33 @@ def test_early_return_of_the_optimiser_uses_the_result_keys(member, key, kwargs)
     assert optimising[member][key] == pytest.approx(ordinary[member][key])
     for name in ('Stiffener', 'Girder'):
         assert set(optimising[name]) == set(ordinary[name])
+
+
+# Owner decision 2026-12-27 (a): continuous member in tension, z* = 0 (7.7.1: 'always allowed')
+def _continuous_tension_usage(axial_ratio, m1, m2, flange_support, flange_midspan, flange_tension, plate):
+    '''Elastic usage of the support and mid-span sections, load on the plate side, z* = 0: the support
+    moment m1 compresses the flange, the mid-span moment m2 puts it in tension.'''
+    axial = abs(axial_ratio)
+    support = max(-axial + m1 / flange_support, axial + m1 / plate)
+    midspan = max(axial + m2 / flange_tension, -axial + m2 / plate)
+    return max(support, midspan)
+
+
+@pytest.mark.parametrize('sx, p', [(-100.0, 0.1405), (-20.0, 0.1405), (-200.0, 0.02)])
+def test_tension_continuous_stiffener_uses_z_star_zero(sx, p):
+    s, l = 800, 5000
+    sec = _section(s, 12, 400, 12, 90, 15)
+    w_flange, w_plate = sec['w_flange'] * FY / GAMMA_M, sec['w_plate'] * FY / GAMMA_M
+    expected = _continuous_tension_usage(sx * T400_GROSS_AREA / (sec['area'] * FY / GAMMA_M), p * s * l ** 2 / 12,
+                                         p * s * l ** 2 / 24, w_flange, w_flange, w_flange, w_plate)
+    uf = _stiffener_uf(sx=sx, p=p, pressure_side='plate side', stf_dist_between_lateral_supp=500, **T400)[0]
+    assert uf == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize('sy', [-20.0, -100.0])
+def test_tension_continuous_girder_uses_z_star_zero(sy):
+    data = _girder_data(sy=sy, **GIRDER_CASE)
+    q, span = data['qSd plate side'], data['LG']
+    expected = _continuous_tension_usage(data['NySd'] / data['NRd'], q * span ** 2 / 12, q * span ** 2 / 24,
+                                         data['Ms1Rd'], data['Ms2Rd'], data['MstRd'], data['MpRd'])
+    assert data['UF Cont. plate side'] == pytest.approx(expected, rel=1e-9)
