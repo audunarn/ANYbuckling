@@ -5426,7 +5426,7 @@ GLOBAL_STABILITY_FAMILIES = ("global", "global-cylindrical")
 # accuracy of the first-yield load.
 LOAD_STEP_ELASTIC_FRACTION = 0.2
 LOAD_STEP_GROWTH_FRACTION = 0.1
-FAILURE_LOAD_TOLERANCE = 1.0e-8
+FAILURE_LOAD_TOLERANCE = 1.0e-10
 
 
 def _path_reference(
@@ -5881,11 +5881,14 @@ class _LoadPath:
         load: float,
         direction: np.ndarray | None = None,
         with_tangent: bool = True,
+        polish: int = 0,
     ) -> tuple[np.ndarray, float, np.ndarray, np.ndarray] | None:
         """Newton from ``(y, load)`` at constant load, or in the plane normal to ``direction``.
 
-        The tangent stiffness is kept while the steps shrink quickly.
+        The tangent stiffness is kept while the steps shrink quickly.  Up to
+        ``polish`` more steps follow as long as they reduce the residual.
         """
+
 
         y = np.array(y, dtype=float)
         residual, tangent, load_gradient, magnitude = self.equations(y, load)
@@ -5896,6 +5899,20 @@ class _LoadPath:
             if not math.isfinite(magnitude):
                 return None
             if float(np.abs(residual).max()) <= self.config.newton_tolerance * magnitude:
+                for _ in range(polish):
+                    if inverse is None:
+                        try:
+                            inverse = np.linalg.inv(
+                                tangent if direction is None else _bordered(tangent, load_gradient, direction)
+                            )
+                        except np.linalg.LinAlgError:
+                            break
+                    better = y - inverse[: len(y), : len(y)] @ residual
+                    change = 0.0 if direction is None else float(inverse[-1, :-1] @ residual)
+                    trial = self.equations(better, load - change, False)
+                    if not float(np.abs(trial[0]).max()) < float(np.abs(residual).max()):
+                        break
+                    y, load, residual, load_gradient, current = better, load - change, trial[0], trial[2], False
                 if not current and with_tangent:
                     _, tangent, load_gradient, _ = self.equations(y, load)
                 return y, load, tangent, load_gradient
@@ -6114,7 +6131,9 @@ def _follow_load_path(
         """Return the load between the start of the segment and ``high_load`` at which yield is reached."""
 
         def amplitudes_at(load: float) -> np.ndarray | None:
-            found = path.solve(segment.point(segment.at_load(load))[:-1], load, None, False)
+            # Closer than on the path: the yield load is located to FAILURE_LOAD_TOLERANCE.
+            guess = segment.point(segment.at_load(load))[:-1]
+            found = path.solve(guess, load, None, False, polish=2)
             return None if found is None else found[0] * path.size
 
         def evaluate(load: float) -> float:
