@@ -81,8 +81,14 @@ class MemberSection:
 
     @classmethod
     def welded_i(cls, h, b, tw, tf):
-        '''Welded I-section with equal flanges. The welds are not included in the constants.'''
-        return cls._i_section('welded I', h, b, tw, tf, 0.0)
+        '''
+        Welded I-section with equal flanges. The welds are not included in the constants. The torsion constant is
+        verified for flanges that project at least 0.5 tf from the web, and a web at least as deep as tf.
+        '''
+        section = cls._i_section('welded I', h, b, tw, tf, 0.0)
+        if (section.b - section.tw) / 2 < 0.5 * section.tf * (1 - 1e-12) or section.h < 3 * section.tf * (1 - 1e-12):
+            raise MemberInputError('The proportions are outside the verified range of the torsion constant')
+        return section
 
     @classmethod
     def _i_section(cls, kind, h, b, tw, tf, r):
@@ -137,18 +143,20 @@ class MemberSection:
 
     @classmethod
     def tee(cls, web_height, web_thickness, flange_width, flange_thickness):
-        '''T-section from two rectangles, as the T-bar in ANYfem. The web height does not include the flange.'''
+        '''
+        T-section from two rectangles, as the T-bar in ANYfem. The web height does not include the flange. The torsion
+        constant is verified for webs up to 2 flange thicknesses thick and at least as deep as thick, and flanges that
+        project at least 0.5 flange thickness from the web.
+        '''
         hw, tw = _dimension(web_height, 'web_height'), _dimension(web_thickness, 'web_thickness')
         b, tf = _dimension(flange_width, 'flange_width'), _dimension(flange_thickness, 'flange_thickness')
-        if tw > b:
-            raise MemberInputError('The web must not be thicker than the flange width')
+        if tw > 2 * tf * (1 + 1e-12) or hw < tw * (1 - 1e-12) or (b - tw) / 2 < 0.5 * tf * (1 - 1e-12):
+            raise MemberInputError('The proportions are outside the verified range of the torsion constant')
         web, flange = hw * tw, b * tf
         zc = (web * hw / 2 + flange * (hw + tf / 2)) / (web + flange)     # from the web tip
         Iy = tw * hw ** 3 / 12 + web * (zc - hw / 2) ** 2 + b * tf ** 3 / 12 + flange * (hw + tf / 2 - zc) ** 2
         Iz = (hw * tw ** 3 + tf * b ** 3) / 12
         It = (hw * tw ** 3 + b * tf ** 3) / 3 - 0.210 * tf ** 4 - 0.105 * tw ** 4      # with the loss at the free ends
-        if It <= 0:
-            raise MemberInputError('The plates of the T-section are too short for their thickness')
         return cls('T', hw + tf, b, tw, tf, 0.0, A=web + flange, Iy=Iy, Iz=Iz, It=It,
                    Iw=(b * tf) ** 3 / 144 + (hw * tw) ** 3 / 36, Wel_y=Iy / max(zc, hw + tf - zc), Wel_z=2 * Iz / b,
                    Wpl_y=None, Wpl_z=None, z_shear_centre=hw + tf / 2 - zc)

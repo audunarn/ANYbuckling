@@ -24,6 +24,7 @@ G = E / (2 * (1 + 0.3))
 IMPERFECTION = {'a0': 0.13, 'a': 0.21, 'b': 0.34, 'c': 0.49, 'd': 0.76}     # Tables 6.1 and 6.3
 GENERAL, ROLLED = 'general', 'rolled'
 _CLOSE = 1e-12                  # rounding of a ratio only
+_SMALLEST = 1e-30               # smaller loads count as zero
 _LARGEST = 1e12                 # N, Nm or N/m: far above any member, and safe to square
 
 
@@ -259,15 +260,27 @@ def _largest(start, end, q, length):
     return low, max(map(abs, values))
 
 
-def _shear_lag(half_width, start, end, q, length):
+def _web_share(width, thickness, depth, modulus, inertia, area, plastic, n):
     '''
-    Factor on the flange area for shear lag: EN 1993-1-5 Table 3.1 for hogging, which is the lower one, with (3.5).
-    The effective length is the part of the member around the largest moment in which the moment does not change sign.
-    What follows beyond an end is unknown, and could only make it longer.
+    Part of the bending resistance that does not come from the two flanges width x thickness. The web is counted less
+    when it also carries the axial force n = N/Npl: with n above its share of the area, the flanges are alone.
+    '''
+    if plastic:
+        flanges = width * thickness * (depth - thickness) / modulus
+    else:
+        flanges = (width * thickness ** 3 / 6 + width * thickness * (depth - thickness) ** 2 / 2) / inertia
+    return (1 - flanges) * max(0.0, 1 - n / (1 - 2 * width * thickness / area))
+
+
+def _moment_with_shear_lag(half_width, web_share, start, end, q, length):
+    '''
+    Largest moment, increased for shear lag in the flanges: EN 1993-1-5 Table 3.1 for hogging, which is the lower one,
+    with (3.5). Each part of the member in which the moment keeps its sign has its own effective length and its own
+    largest moment. What follows beyond an end is unknown, and could only make the part longer.
     '''
     large, load = _largest(start, end, q, length)[1], q * length ** 2
     if large == 0:
-        return 1.0
+        return 0.0
     # moment / large = a x^2 + b x + c, with x from 0 to 1
     a, c, last = -load / 2 / large, start / large, end / large
     b = last - c - a
@@ -281,13 +294,19 @@ def _shear_lag(half_width, start, end, q, length):
         if root >= 0:
             half = -(b + math.copysign(math.sqrt(root), b)) / 2
             zeros = [half / a] + ([c / half] if half != 0 else [])
-    parts = [min([1.0] + [z for z in zeros if z > x]) - max([0.0] + [z for z in zeros if z < x])
-             for x, value in peaks if abs(value) >= 1 - 1e-9]
-    k = half_width / (min(parts) * length)
-    if k <= 0.02:
-        return 1.0
-    beta = 1 / (1 + 6 * (k - 1 / (2500 * k)) + 1.6 * k ** 2) if k <= 0.7 else 1 / (8.6 * k)
-    return max(beta, beta ** k)
+    result = 1.0
+    for x, value in peaks:
+        part = min([1.0] + [z for z in zeros if z > x]) - max([0.0] + [z for z in zeros if z < x])
+        if value == 0 or part <= 0:
+            continue
+        k, beta = half_width / (part * length), 1.0
+        if k > 0.7:
+            beta = 1 / (8.6 * k)
+        elif k > 0.02:
+            beta = 1 / (1 + 6 * (k - 1 / (2500 * k)) + 1.6 * k ** 2)
+        beta = max(beta, beta ** min(k, 1.0))
+        result = max(result, abs(value) / (web_share + beta * (1 - web_share)))
+    return result * large
 
 
 def _shear_refusals(section, fy, f, Vy, Vz):
@@ -344,9 +363,10 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     if not isinstance(national, NationalValues):
         raise MemberInputError('national must be NationalValues')
     s, fy, L = section, number(fy, 'fy [Pa]', 100e6, 2000e6), number(length, 'length [m]', 0.01, 1000.0)
-    lengths = {axis: number(value, f'buckling_length_{axis} [m]', 0.005, 1000.0)
+    lengths = {axis: number(value, f'buckling_length_{axis} [m]', 0.01, 1000.0)
                for axis, value in (('y', buckling_length_y), ('z', buckling_length_z), ('t', buckling_length_t))}
     N, qz, (My1, My2), (Mz1, Mz2) = number(N, 'N [N]', -_LARGEST, _LARGEST), number(qz, 'qz [N/m]', -_LARGEST, _LARGEST), _pair(My, 'My'), _pair(Mz, 'Mz')
+    N, qz, My1, My2, Mz1, Mz2 = (0.0 if abs(v) < _SMALLEST else v for v in (N, qz, My1, My2, Mz1, Mz2))
     held = flag(torsionally_restrained, 'torsionally_restrained')
     flag(s460, 's460')
     flag(thick_box_welds, 'thick_box_welds')
@@ -388,10 +408,10 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         refusals.append('The section is class 4 somewhere along the member, for a web usually where My is smallest: '
                         'local buckling reduces the resistance (5.5.2)')
     planes = []                                             # web depth, web thickness, area of webs and of one flange
-    if My_max > 0 and (s.is_i or s.kind == 'welded box'):
+    if (compression or My_max > 0) and (s.is_i or s.kind == 'welded box'):
         hw = s.h - 2 * s.tf
         planes.append((hw, s.tw, (1 if s.is_i else 2) * hw * s.tw, s.b * s.tf))
-    if Mz_max > 0 and s.kind == 'welded box':
+    if (compression or Mz_max > 0) and s.kind == 'welded box':
         hw = s.b - 2 * s.tw
         planes.append((hw, s.tf, 2 * hw * s.tf, s.h * s.tw))
     for hw, tw, webs, flange in planes:
@@ -408,12 +428,16 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     plastic = section_class <= 2 and s.Wpl_y is not None
     Wy, Wz = (s.Wpl_y, s.Wpl_z) if plastic else (s.Wel_y, s.Wel_z)
     f1 = fy / national.gamma_M1
-    # 6.2.2.3: shear lag reduces the flange area. Reducing the whole section modulus instead is on the safe side
+    # 6.2.2.3: shear lag reduces the area of the flanges, and with it the resistance to bending. It is written here as an
+    # equivalent increase of the largest moment
     if s.is_i or s.kind == 'welded box':
-        lag_y = _shear_lag(s.b / 2, My1, My2, qz, L)
-        lag_z = _shear_lag(s.h / 2, Mz1, Mz2, 0.0, L) if s.kind == 'welded box' else 1.0
-        steps['shear lag y'], steps['shear lag z'] = lag_y, lag_z
-        My_max, Mz_max = My_max / lag_y, Mz_max / lag_z
+        n, moments = abs(N) * national.gamma_M0 / (s.A * fy), (My_max, Mz_max)
+        web = _web_share(s.b, s.tf, s.h, s.Wpl_y, s.Iy, s.A, plastic, n)
+        My_max = _moment_with_shear_lag(s.b / 2, web, My1, My2, qz, L)
+        if s.kind == 'welded box':
+            web = _web_share(s.h, s.tw, s.b, s.Wpl_z, s.Iz, s.A, plastic, n)
+            Mz_max = _moment_with_shear_lag(s.h / 2, web, Mz1, Mz2, 0.0, L)
+        steps['shear lag y'], steps['shear lag z'] = (old / new if new else 1.0 for old, new in zip(moments, (My_max, Mz_max)))
     checks = {'cross-section': _cross_section_factor(s, plastic, fy / national.gamma_M0, abs(N), My_max, Mz_max)}
 
     # 6.3.1: axial compression

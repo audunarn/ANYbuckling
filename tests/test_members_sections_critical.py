@@ -5,7 +5,7 @@ import pytest
 
 from anybuckling.members import MemberInputError, MemberSection
 from anybuckling.members import critical
-from member_reference import box_torsion_constant_fd, eigen_factor, torsion_constant_fd
+from member_reference import box_torsion_constant_fd, eigen_factor, plate_torsion_constant_fd, torsion_constant_fd
 
 E, G = 210e9, 81e9
 MM = 1e-3
@@ -69,6 +69,31 @@ def test_rolled_torsion_constant_over_its_whole_range(b, h):
 
 def test_reviewed_torsion_constant_of_a_very_stocky_section():
     assert MemberSection.rolled_i(.064, .054, .018, .016, .002).It < 2.3699e-7
+
+
+@pytest.mark.parametrize('tw', [.25, .5, 1, 1.5])
+@pytest.mark.parametrize('outstand', [.5, 1, 3])
+def test_torsion_constant_of_plates_is_on_the_safe_side(tw, outstand):
+    '''In units of the flange thickness. The junction is not included, so stocky sections are well below.'''
+    b = tw + 2 * outstand
+    for hw in (1, 2, 6):
+        reference = plate_torsion_constant_fd([(b / 2, 0, 1), (tw / 2, 1, 1 + hw), (b / 2, 1 + hw, 2 + hw)], 1 / 16)
+        assert .6 * reference < MemberSection.welded_i((hw + 2) / 100, b / 100, tw / 100, .01).It * 1e8 < reference
+    for tw_, hw in ((tw, tw), (tw, 5), (2, 2)):
+        b = tw_ + 2 * outstand
+        reference = plate_torsion_constant_fd([(tw_ / 2, 0, hw), (b / 2, hw, hw + 1)], 1 / 16)
+        assert .7 * reference < MemberSection.tee(hw / 100, tw_ / 100, b / 100, .01).It * 1e8 < reference
+    if outstand == 3 and tw <= .5:
+        assert MemberSection.tee(.05, tw / 100, b / 100, .01).It * 1e8 > .95 * plate_torsion_constant_fd([(tw / 2, 0, 5), ((tw + 6) / 2, 5, 6)], 1 / 16)
+
+
+@pytest.mark.parametrize('make', [
+    lambda: MemberSection.welded_i(.045, .009, .006, .020), lambda: MemberSection.welded_i(.045, .0159, .006, .010),
+    lambda: MemberSection.welded_i(.0299, .1, .006, .010), lambda: MemberSection.tee(.08, .020, .060, .005),
+    lambda: MemberSection.tee(.08, .010, .0199, .010), lambda: MemberSection.tee(.0099, .010, .06, .010)])
+def test_stocky_plates_outside_the_verified_range_are_refused(make):
+    with pytest.raises(MemberInputError):
+        make()
 
 
 def test_closed_torsion_constant_is_on_the_safe_side():

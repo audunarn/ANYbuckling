@@ -256,7 +256,7 @@ def test_beam_column_by_hand():
     ly, lz = (math.sqrt(A * 355 * L ** 2 / (math.pi ** 2 * E * i)) for i in (5696.18e4, 2003.37e4))
     ny, nz = 5e5 / (ec3_chi(ly, 'b') * A * 355), 5e5 / (ec3_chi(lz, 'c') * A * 355)
     llt = math.sqrt(Wy * 355 / (1e6 * m_cr(HEB200, 4, lambda x: 1e6 * (1 - x / 4000)) / 1))
-    my, mz = 80e6 / (lag(.1, 4.0) * ec3_chi(llt, 'a') * Wy * 355), 10e6 / (Wz * 355)
+    my, mz = 80e6 / (effective(HEB200, lag(.1, 4.0), 'y', True, 5e5 / (A * 355)) * ec3_chi(llt, 'a') * Wy * 355), 10e6 / (Wz * 355)
     # psi = 0: every Cm = 0.6; slenderness z above 1, so the limits of kzy and kzz govern
     kyy, kzz, kzy = .6 * (1 + (ly - .2) * ny), .6 * (1 + 1.4 * nz), 1 - .1 / .35 * nz
     assert (r.steps['kyy'], r.steps['kyz'], r.steps['kzy'], r.steps['kzz']) == pytest.approx((kyy, .6 * kzz, kzy, kzz), rel=1e-4)
@@ -360,26 +360,63 @@ def lag(b0, Le):
     (dict(My=(-2e3, 1e4)), 2 / 1.2), (dict(qz=-1e4, load_height=0.0), 2.0),
     (dict(qz=1e4, My=(-1e4 / 3, -1e4 / 3), load_height=0.0), 2 * (.5 - math.sqrt(1 / 12))),
     (dict(qz=1e4, My=(-3e3, -3e3), load_height=0.0), 2 * (.5 - math.sqrt(.25 - .15))),
-    (dict(qz=1e4, My=(-2e3, -2e3), load_height=0.0), 4 * math.sqrt(.25 - .1))])
+    (dict(qz=1e4, My=(-1e2, -1e2), load_height=0.0), 4 * math.sqrt(.25 - .005))])
 def test_shear_lag_of_the_flanges(loads, Le):
     '''2 m long. The part of the member around the largest moment without a zero; what follows beyond an end is unknown.'''
     r = run(HEB200, L=2.0, **loads)
-    assert r.steps['shear lag y'] == pytest.approx(lag(.1, Le), rel=1e-9)
-    assert r.checks['cross-section'] == pytest.approx(r.steps['shear lag y'] ** -1 * largest(loads, 2.0) / (642.547e-6 * FY), rel=1e-4)
-
-
-def largest(loads, L):
     a, b = loads.get('My', (0, 0))
-    return max(abs(a + (b - a) * x + loads.get('qz', 0) * L ** 2 * x * (1 - x) / 2) for x in (i / 1000 for i in range(1001)))
+    largest = max(abs(a + (b - a) * x + loads.get('qz', 0) * 4 * x * (1 - x) / 2) for x in (i / 1000 for i in range(1001)))
+    assert r.steps['shear lag y'] == pytest.approx(effective(HEB200, lag(.1, Le)), rel=1e-6)
+    assert r.checks['cross-section'] == pytest.approx(largest / (r.steps['shear lag y'] * 642.547e-6 * FY), rel=1e-4)
+
+
+def effective(s, factor, axis='y', plastic=True, x=0.0):
+    '''W_eff / W with the area of both flanges times ``factor``. x is N/Npl: that much of the web is not counted.'''
+    if axis == 'y':
+        b, t, h, W, I, a = s.b, s.tf, s.h, s.Wpl_y, s.Iy, 1 - 2 * s.b * s.tf / s.A
+    else:
+        b, t, h, W, I, a = s.h, s.tw, s.b, s.Wpl_z, s.Iz, 1 - 2 * s.h * s.tw / s.A
+    flange = b * t * (h - t) / W if plastic else (b * t ** 3 / 6 + b * t * (h - t) ** 2 / 2) / I
+    web = (1 - flange) * max(0.0, 1 - x / a)
+    return web + factor * (1 - web)
+
+
+def test_shear_lag_where_the_ends_govern_over_a_larger_moment_at_the_middle():
+    '''3000 Nm at the middle and 2000 Nm at the ends, with zeros 0.225 m from the ends.'''
+    zero = 2 * (.5 - math.sqrt(.25 - .1))
+    ends, middle = 2e3 / effective(HEB200, lag(.1, zero)), 3e3 / effective(HEB200, lag(.1, 2 - 2 * zero))
+    assert ends > middle
+    r = run(HEB200, L=2.0, qz=1e4, My=(-2e3, -2e3), load_height=0.0)
+    assert r.checks['cross-section'] == pytest.approx(ends / (642.547e-6 * FY), rel=1e-4)
 
 
 def test_shear_lag_of_a_box_in_both_planes():
     r = run(BOX, L=2.0, My=(1e4, 0), Mz=(0, 1e4))
-    assert (r.steps['shear lag y'], r.steps['shear lag z']) == pytest.approx((lag(.1, 2.0), lag(.15, 2.0)))
+    assert (r.steps['shear lag y'], r.steps['shear lag z']) == pytest.approx(
+        (effective(BOX, lag(.1, 2.0)), effective(BOX, lag(.15, 2.0), 'z')))
 
 
 def test_reviewed_case_of_shear_lag():
     assert run(MemberSection.welded_i(.30, .30, .033, .0225), L=4.05, qz=-417189, load_height=0.0, torsionally_restrained=True).uf > 1.0001
+
+
+def test_shear_lag_at_the_smaller_moment():
+    '''The smaller moment is close to a zero, so its flanges carry less. The result for the section is 1.048433.'''
+    s = MemberSection.welded_i(.16, .60, .011, .027)
+    r = run(s, L=.66, buckling_length_y=.33, buckling_length_z=.33, buckling_length_t=.33, N=-8536000, My=(45900, -29400),
+            torsionally_restrained=True)
+    assert r.uf >= 1.048433
+    zero, x = .66 * 459 / 753, 8536000 / (s.A * FY)
+    both = [45900 / effective(s, lag(.3, zero), 'y', False, x), 29400 / effective(s, lag(.3, .66 - zero), 'y', False, x)]
+    assert max(both) == both[1] or both[1] > 45900
+    assert r.steps['shear lag y'] == pytest.approx(45900 / max(both))
+
+
+def test_vanishing_end_moment_does_not_change_the_result():
+    '''The hogging part next to the end is then very short, but the web alone carries its moment.'''
+    reference = run(HEB200, L=2.0, qz=-1e4, load_height=0.0).uf
+    for m in (1e-20, 1e-3, 1.0, 10.0):
+        assert run(HEB200, L=2.0, qz=-1e4, load_height=0.0, My=(m, 0)).uf == pytest.approx(reference, rel=2e-3)
 
 
 def test_reviewed_case_of_shear_lag_next_to_a_shorter_span():
@@ -393,12 +430,20 @@ def test_vanishing_uniform_load():
     for q in (5e-324, 1e-300, -1e-160):
         r = run(s, L=.5, My=(100, 100), qz=q, load_height=0.0)
         assert r.uf == pytest.approx(run(s, L=.5, My=(100, 100)).uf, rel=1e-9)
+        assert run(s, L=math.sqrt(12), qz=q, load_height=0.0, torsionally_restrained=True).uf < 1e-100
 
 
 def test_box_web_check_in_both_planes():
     box = MemberSection.welded_box(.400, .419, .160, .003)
     turned = MemberSection.welded_box(.419, .400, .003, .160)
     for r in (run(box, L=6.0, Mz=(4e6, 4e6), torsionally_restrained=True), run(turned, L=6.0, My=(4e6, 4e6), torsionally_restrained=True)):
+        assert r.status == 'refused' and any('(8.1)' in reason for reason in r.refusals)
+
+
+def test_flange_under_axial_compression_also_needs_the_web():
+    s = MemberSection.welded_i(.226, .80, .004, .060)
+    for My in ((0, 0), (1, 1)):
+        r = run(s, L=3.0, fy=460e6, N=-30e6, My=My, torsionally_restrained=True)
         assert r.status == 'refused' and any('(8.1)' in reason for reason in r.refusals)
 
 
@@ -427,23 +472,27 @@ def test_cross_section_with_axial_force_by_hand():
     r = run(HEB200, L=.5, N=.5 * npl, My=(1e5, 1e5))
     reduced = mpl * .5 / (1 - .5 * .231569)
     # load factor u with M/u = MN(N/u): linear, so u = n + M (1 - a/2)/Mpl
-    assert r.checks['cross-section'] == pytest.approx(.5 + .5 * 1e8 / (lag(.1, .5) * reduced), rel=1e-4)
+    assert r.checks['cross-section'] == pytest.approx(.5 + .5 * 1e8 / (effective(HEB200, lag(.1, .5), 'y', True, .5) * reduced), rel=1e-4)
     assert run(HEB200, L=.5, N=.5 * npl).checks['cross-section'] == pytest.approx(.5, rel=1e-4)
 
 
 def test_cross_section_factor_scales_with_the_load():
     for section in (HEB200, WELDED, TUBE, BOX):
-        one = run(section, L=1.0, N=2e5, My=(2e4, 1e4), Mz=(5e3, 0)).checks['cross-section']
-        two = run(section, L=1.0, N=4e5, My=(4e4, 2e4), Mz=(1e4, 0)).checks['cross-section']
-        assert two == pytest.approx(2 * one, rel=1e-9)
+        for L in (1.0, 20.0):
+            one = run(section, L=L, N=2e5, My=(2e4, 1e4), Mz=(5e3, 0)).checks['cross-section']
+            two = run(section, L=L, N=4e5, My=(4e4, 2e4), Mz=(1e4, 0)).checks['cross-section']
+            if L == 20.0:           # no shear lag
+                assert two == pytest.approx(2 * one, rel=1e-9)
+            else:                   # the axial force also leaves less of the web for the moment
+                assert 2 * one * (1 - 1e-9) <= two < 2.02 * one
 
 
 def test_partial_factors():
-    r0 = run(HEB200, N=-5e5, My=(8e4, 0))
-    r1 = run(HEB200, N=-5e5, My=(8e4, 0), national=NationalValues(gamma_M1=1.1))
+    r0 = run(HEB200, L=6.0, N=-5e5, My=(8e4, 0))
+    r1 = run(HEB200, L=6.0, N=-5e5, My=(8e4, 0), national=NationalValues(gamma_M1=1.1))
     assert r1.checks['flexural buckling z'] == pytest.approx(1.1 * r0.checks['flexural buckling z'])
     assert r1.checks['cross-section'] == r0.checks['cross-section']
-    r2 = run(HEB200, N=-5e5, My=(8e4, 0), national=NationalValues(gamma_M0=1.1))
+    r2 = run(HEB200, L=6.0, N=-5e5, My=(8e4, 0), national=NationalValues(gamma_M0=1.1))
     assert r2.checks['cross-section'] == pytest.approx(1.1 * r0.checks['cross-section'])
 
 
@@ -504,7 +553,7 @@ def test_outside_the_scope_is_refused_without_a_number(section, change, word):
     dict(fy=355), dict(fy=0.0), dict(fy=float('nan')), dict(fy=None), dict(L=0.0), dict(L=-4.0), dict(L=float('inf')),
     dict(buckling_length_y=None), dict(buckling_length_z=0.0), dict(N=float('nan')), dict(N='1'), dict(N=True),
     dict(My=1e5), dict(My=(1e5,)), dict(My=(1e5, None)), dict(Mz=(float('inf'), 0)), dict(My='12'),
-    dict(qz=-1e3), dict(L=4000.0), dict(L=1e82), dict(L=1e-200), dict(buckling_length_z=1e-300), dict(L=1000.0, buckling_length_z=1001.0), dict(N=-1e200), dict(My=(1e200, 0)), dict(qz=1e200, load_height=0.0), dict(ltb_method='best'), dict(torsionally_restrained='no'),
+    dict(qz=-1e3), dict(L=4000.0), dict(L=1e82), dict(L=1e-200), dict(buckling_length_z=1e-300), dict(L=1000.0, buckling_length_z=1001.0), dict(L=.01, buckling_length_z=.005), dict(N=-1e200), dict(My=(1e200, 0)), dict(qz=1e200, load_height=0.0), dict(ltb_method='best'), dict(torsionally_restrained='no'),
     dict(national=None), dict(s460=True), dict(s460=1), dict(thick_box_welds=0),
 ])
 def test_invalid_input_raises(change):

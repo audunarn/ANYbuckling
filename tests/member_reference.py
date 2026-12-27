@@ -78,6 +78,30 @@ def torsion_constant_fd(h, b, tw, tf, r, d):
     return 8 * d ** 2 * (phi * np.where(I == 0, .5, 1) * np.where(J == 0, .5, 1)).sum()
 
 
+def plate_torsion_constant_fd(plates, d):
+    '''Section of stacked rectangles (half width, z0, z1) from the bottom up, symmetric about y = 0. Two grids, extrapolated.'''
+    def solve(d):
+        ny, nz = round(max(p[0] for p in plates) / d), round(plates[-1][2] / d)
+        Y, Z = np.meshgrid(np.arange(ny + 1) * d, np.arange(nz + 1) * d, indexing='ij')
+        inside = np.zeros(Y.shape, bool)
+        for w, low, high in plates:
+            inside |= (Y < w - 1e-9) & (Z > low + 1e-9) & (Z < high - 1e-9)
+        for below, above in zip(plates, plates[1:]):
+            inside |= (abs(Z - above[1]) < 1e-9) & (Y < min(below[0], above[0]) - 1e-9)
+        index, (I, J) = -np.ones(inside.shape, int), np.nonzero(inside)
+        n = len(I)
+        index[inside] = np.arange(n)
+        rows, columns, values = [np.arange(n)], [np.arange(n)], [np.full(n, 4.0)]
+        for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            k = index[abs(I + di), J + dj]
+            rows.append(np.arange(n)[k >= 0])
+            columns.append(k[k >= 0])
+            values.append(np.full((k >= 0).sum(), -1.0))
+        matrix = sp.csc_matrix((np.concatenate(values), (np.concatenate(rows), np.concatenate(columns))), (n, n))
+        return 4 * d ** 2 * (spl.spsolve(matrix, np.full(n, 2 * d ** 2)) * np.where(I == 0, .5, 1)).sum()
+    return (4 * solve(d / 2) - solve(d)) / 3
+
+
 def box_torsion_constant_fd(h, b, tw, tf, d):
     '''Cell-centred grid on a quarter of the section. The hole is a region in which the stress function is constant.'''
     ny, nz = round(b / 2 / d), round(h / 2 / d)
