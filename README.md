@@ -57,6 +57,34 @@ Domains: `'Flat plate, unstiffened'`, `'Flat plate, stiffened'` and
 `'SemiAnalytical S3/U3'` to run the same panel through the
 semi-analytical solver.
 
+The SemiAnalytical result also holds `'plate lateral pressure UF'` and
+`'plate lateral pressure OK'`: plate bending between stiffeners under lateral
+pressure (DNV-RP-C201 clause 5). Like PULS, the buckling and ultimate UFs do
+not include it, so check it in addition to them. With lateral pressure and
+`material_factor != 1` the UFs are the larger of `raw UF * gamma_M` and the UF
+solved with `fy / gamma_M`, because the pressure is held fixed in the solve.
+
+### Input handling
+
+- `set_stiffener(spacing=...)` can be omitted; the plate spacing is used. A
+  different value is replaced by the plate spacing, with a `UserWarning`.
+- An option omitted in a later call keeps its earlier value (first use: the
+  default): all of `set_buckling_parameters`, `set_puls_parameters`,
+  `set_fixation_parameters`, `set_material` and the `CylStru` settings. A new
+  geometry, section or load call still defines that complete set.
+- Input is set through the setters; changing the internal objects directly is
+  not supported and may not be picked up.
+- An explicit `spacing` in `set_ring_stiffener` / `set_ring_girder` that differs
+  from `distance_between_rings` gives a `UserWarning`; the latter is used.
+- Section setters may be called before geometry, material and loads. Evaluation
+  raises `ValueError` naming the setters that are still missing.
+- Flat bars (`stf_type='FB'`) have no flange; `bf` and `tf` are ignored.
+- Force loads on a `CylStru` are converted with the current geometry, also if
+  it changes after the loads were set.
+- Setters raise `ValueError` for non-finite numbers and physically invalid
+  values. Flat-panel pressure is positive; choose the loaded side with
+  `pressure_side`.
+
 ### Cylinder (DNV-RP-C202)
 
 ```python
