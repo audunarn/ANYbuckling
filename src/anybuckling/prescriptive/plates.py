@@ -11,6 +11,8 @@ import itertools
 import math
 import numpy as np
 
+from anybuckling.helpers import STOCKY_PLATE_BETA
+
 def _tension_section_usage(axial_ratio, moment, flange_compression_resistance, flange_tension_resistance,
                            plate_resistance):
     '''Usage of one section of eq. (7.50)-(7.64) when the axial force is tensile (u not included).
@@ -1418,6 +1420,8 @@ class AllStructure():
             self._overpressure_side = main_dict['pressure side'][0] # either 'stiffener side', 'plate side', 'both sides'
             self._fab_method_stiffener = main_dict['fabrication method stiffener'][0]#'welded'
             self._fab_method_girder = main_dict['fabrication method girder'][0]#'welded'
+            # files saved before this choice existed get the main rule of the standard
+            self._torsional_buckling_beta = main_dict.get('torsional buckling beta', ['1.0'])[0]
             self._calculation_domain = main_dict['calculation domain'][0]
             self._need_recalc = True
         else: # setting default values
@@ -1431,6 +1435,7 @@ class AllStructure():
             self._overpressure_side = 'both sides'
             self._fab_method_stiffener = 'welded'
             self._fab_method_girder = 'welded'
+            self._torsional_buckling_beta = '1.0'
             self._need_recalc = True
             self._mat_yield = None
             self._lat_load_factor = 1
@@ -1631,6 +1636,7 @@ class AllStructure():
         main_dict['pressure side'] = [self._overpressure_side, '']  # either 'stiffener', 'plate', 'both'
         main_dict['fabrication method stiffener'] = [self._fab_method_stiffener, '']
         main_dict['fabrication method girder'] = [self._fab_method_girder, '']
+        main_dict['torsional buckling beta'] = [self._torsional_buckling_beta, '']
         main_dict['calculation domain']= [self._calculation_domain, '']
 
         return {'main dict': main_dict, 'Plate': self._Plate.get_structure_prop(),
@@ -1663,6 +1669,7 @@ class AllStructure():
         self._overpressure_side = main_dict['pressure side'][0] # either 'stiffener', 'plate', 'both'
         self._fab_method_stiffener = main_dict['fabrication method stiffener'][0]#'welded'
         self._fab_method_girder = main_dict['fabrication method girder'][0]#'welded'
+        self._torsional_buckling_beta = main_dict.get('torsional buckling beta', ['1.0'])[0]
 
         self._Plate.set_main_properties(prop_dict['Plate'])
 
@@ -1746,6 +1753,10 @@ class AllStructure():
         if sniped_end_ufs and not optimizing:
             local_buckling['Sniped end plate yield'] = max(sniped_end_ufs)
 
+        if self._Stiffener is not None and not optimizing:
+            local_buckling['Torsional buckling beta'] = \
+                STOCKY_PLATE_BETA if self._uses_stocky_plate_beta() else '1.0'
+
         return {'Plate': {'Plate buckling': up_buckling},
                 'Stiffener': {'Overpressure plate side': stf_buckling_pl_side,
                                                     'Overpressure stiffener side': stf_buckling_stf_side, 
@@ -1755,6 +1766,14 @@ class AllStructure():
                            'Overpressure girder side': girder_buckling_girder_side,
                            'Shear capacity': girder_shear_capacity},
                 'Local buckling': 0 if optimizing else local_buckling}
+
+    def _uses_stocky_plate_beta(self):
+        '''
+        beta in the torsional buckling strength of stiffeners, sec. 7.5.2, is 1.0. For stocky plates, which the
+        standard does not define, eq. (7.35) may be used instead for s <= l. That is a choice of the user.
+        '''
+        return self._torsional_buckling_beta == STOCKY_PLATE_BETA and \
+            self._Plate.spacing <= self._Plate.span * 1000 * (1 + 1e-9)
 
     def unstiffened_plate_buckling(self, optimizing = False):
 
@@ -2181,7 +2200,7 @@ class AllStructure():
         C = 0 if self._Stiffener.tw == 0 else (self._Stiffener.hw / s) * math.pow(t / self._Stiffener.tw, 3) * \
                                               math.sqrt((1 - eta)) # e 7.36, checked ok
 
-        beta = (3*C+0.2)/(C+0.2) # eq 7.35
+        beta = (3*C+0.2)/(C+0.2) if self._uses_stocky_plate_beta() else 1.0 # sec 7.5.2, eq 7.35
         It = self._Stiffener.get_torsional_moment_venant(efficient_flange=False)
         Ipo = self._Stiffener.get_polar_moment()
         Iz = self._Stiffener.get_Iz_moment_of_inertia()
