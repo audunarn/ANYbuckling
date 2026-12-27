@@ -1716,6 +1716,7 @@ class AllStructure():
         # no end stresses change sign). All quantities derived from a stress stay within its evaluation; the
         # largest usage factor of each result is reported.
         stiffener_ufs, girder_ufs, sniped_end_ufs = [], [], []
+        beta_used = 'not calculated'
         # the check that stopped an optimising run early, under the key of the ordinary result
         result_keys = {'UF Shear force': 'Shear capacity', 'UF shear force': 'Shear capacity',
                        'UF Plate resistance': 'Resistance between stiffeners'}
@@ -1726,6 +1727,7 @@ class AllStructure():
                 if all([optimizing, type(stf_pla) == list]):
                     return_dummy['Stiffener'][result_keys[stf_pla[0]]] = stf_pla[1]
                     return return_dummy
+                beta_used = stf_pla.get('torsional buckling beta', beta_used)
                 if 'UF sniped end plate' in stf_pla:
                     sniped_end_ufs.append(stf_pla['UF sniped end plate'])
                 continuous = self._stf_end_support == 'Continuous'
@@ -1754,8 +1756,7 @@ class AllStructure():
             local_buckling['Sniped end plate yield'] = max(sniped_end_ufs)
 
         if self._Stiffener is not None and not optimizing:
-            local_buckling['Torsional buckling beta'] = \
-                STOCKY_PLATE_BETA if self._uses_stocky_plate_beta() else '1.0'
+            local_buckling['Torsional buckling beta'] = beta_used
 
         return {'Plate': {'Plate buckling': up_buckling},
                 'Stiffener': {'Overpressure plate side': stf_buckling_pl_side,
@@ -1773,7 +1774,7 @@ class AllStructure():
         standard does not define, eq. (7.35) may be used instead for s <= l. That is a choice of the user.
         '''
         return self._torsional_buckling_beta == STOCKY_PLATE_BETA and \
-            self._Plate.spacing <= self._Plate.span * 1000 * (1 + 1e-9)
+            self._Plate.spacing <= self._Plate.span * 1000 * (1 + 1e-9)     # the span is stored in m
 
     def unstiffened_plate_buckling(self, optimizing = False):
 
@@ -2200,7 +2201,9 @@ class AllStructure():
         C = 0 if self._Stiffener.tw == 0 else (self._Stiffener.hw / s) * math.pow(t / self._Stiffener.tw, 3) * \
                                               math.sqrt((1 - eta)) # e 7.36, checked ok
 
-        beta = (3*C+0.2)/(C+0.2) if self._uses_stocky_plate_beta() else 1.0 # sec 7.5.2, eq 7.35
+        stocky = self._uses_stocky_plate_beta()
+        beta = (3*C+0.2)/(C+0.2) if stocky else 1.0 # sec 7.5.2, eq 7.35
+        stf_pl_data['torsional buckling beta'] = STOCKY_PLATE_BETA if stocky else '1.0'
         It = self._Stiffener.get_torsional_moment_venant(efficient_flange=False)
         Ipo = self._Stiffener.get_polar_moment()
         Iz = self._Stiffener.get_Iz_moment_of_inertia()

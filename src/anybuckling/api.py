@@ -350,7 +350,8 @@ class FlatStru():
         stiffener ends (von Mises with N_Sd / (s t), against fy / gamma_M). It is a separate check, not part of\n
         any usage factor above, so it has to be checked in addition to them.\n
         For a stiffened plate 'Local buckling' also holds 'Torsional buckling beta': the beta used for the\n
-        torsional buckling strength of the stiffener, see set_buckling_parameters.\n
+        torsional buckling strength of the stiffener (see set_buckling_parameters), or 'not calculated' if its\n
+        shear capacity is exceeded.\n
         SemiAnalytical returns a method result dictionary with buckling/ultimate UF,\n
         raw UF, validity, and selected UF fields.\n
         Raw UFs are the solver values with the nominal yield stress. 'buckling UF' and 'ultimate UF' are the raw\n

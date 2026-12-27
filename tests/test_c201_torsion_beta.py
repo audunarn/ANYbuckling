@@ -76,3 +76,18 @@ def test_choice_survives_the_property_dictionary_and_old_files_get_the_main_rule
     assert source._torsional_buckling_beta == STOCKY
     source.set_main_properties(dict(properties, **{'main dict': old}))
     assert source._torsional_buckling_beta == '1.0'
+
+
+def test_result_does_not_claim_a_beta_when_shear_stops_the_calculation():
+    # the web has no capacity left for bending, so the torsional buckling strength is never calculated
+    result = panel(torsional_buckling_beta=STOCKY, p=0.15).get_buckling_results()
+    assert result['Stiffener']['Shear capacity'] > 1
+    assert result['Local buckling']['Torsional buckling beta'] == 'not calculated'
+
+
+def test_spacing_equal_to_span_counts_as_equal_after_unit_conversion():
+    # the span is stored in m: 1.001 * 1000 is slightly less than 1001
+    assert 1001. / 1000 * 1000 <= 1001.
+    for size in (999., 1000., 1001., 1001.1, 2777.778):
+        result = panel(torsional_buckling_beta=STOCKY, spacing=size, span=size).get_buckling_results()
+        assert result['Local buckling']['Torsional buckling beta'] == STOCKY
