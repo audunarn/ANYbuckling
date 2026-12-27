@@ -186,3 +186,10 @@ def test_buckling_length_is_limited_to_half_the_span(p):
     pf = 12 * min(sec['w_plate'], sec['w_flange']) * FY / (2400 ** 2 * 800 * GAMMA_M)      # eq. (7.75)
     assert p > pf                                              # beyond p_f, where (7.74) gives l_k < 0.5 l
     assert _stiffener_uf(**case) == pytest.approx(_stiffener_uf(buckling_length_factor_stf=0.5, **case))
+
+
+# F6 - sec. 6.8: sigma_y,Sd is not less than 0.75 of the maximum (compressive) stress
+@pytest.mark.parametrize('sy1, sy2', [(10.0, -90.0), (-90.0, 10.0)])
+def test_mixed_sign_transverse_stress_keeps_three_quarters_of_the_compression(sy1, sy2):
+    structure = _panel(UNSTIFFENED, s=800, t=10, l=1600, sy=sy1, sy2=sy2)._FlatStructure
+    assert structure.unstiffened_plate_buckling()['sysd'] == pytest.approx(7.5)

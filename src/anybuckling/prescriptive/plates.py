@@ -1779,7 +1779,13 @@ class AllStructure():
         else:
             sig_trans_l1 = Use_Smax_y*(shear_ratio_trans+(1-shear_ratio_trans)*(l-l1)/l)
 
-        trans_stress_used = sysd = 0.75*Use_Smax_y if abs(0.75*Use_Smax_y) > abs(sig_trans_l1) else sig_trans_l1
+        # sec. 6.8: the stress at l1, but not less than 0.75 of the maximum. With mixed signs the maximum is the
+        # compression, and a larger tension at l1 must not replace it (compare signed values).
+        if sig_y1 * sig_y2 < 0:
+            sysd = max(0.75*Use_Smax_y, sig_trans_l1)
+        else:
+            sysd = 0.75*Use_Smax_y if abs(0.75*Use_Smax_y) > abs(sig_trans_l1) else sig_trans_l1
+        trans_stress_used = sysd
         unstf_pl_data['sysd'] = sysd
         #Pnt. 5  Lateral loaded plates
 
