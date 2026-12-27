@@ -75,7 +75,7 @@ class MemberSection:
         '''
         r = number(r, 'r [m]', 0.0, MAX_DIMENSION)
         section = cls._i_section('rolled I', h, b, tw, tf, r)
-        if section.tw < 0.25 * section.tf or r > 3 * section.tf or (section.b - section.tw) / 2 - r < section.tf * (1 - 1e-12):
+        if section.tw < 0.25 * section.tf or r > 3 * section.tf or (section.b - section.tw) / 2 - r < section.tf:
             raise MemberInputError('The proportions are outside the verified range of the torsion constant')
         return section
 
@@ -86,7 +86,7 @@ class MemberSection:
         verified for flanges that project at least 0.5 tf from the web, and a web at least as deep as tf.
         '''
         section = cls._i_section('welded I', h, b, tw, tf, 0.0)
-        if (section.b - section.tw) / 2 < 0.5 * section.tf * (1 - 1e-12) or section.h < 3 * section.tf * (1 - 1e-12):
+        if section.b - section.tw < section.tf or section.h - 2 * section.tf < section.tf:
             raise MemberInputError('The proportions are outside the verified range of the torsion constant')
         return section
 
@@ -130,11 +130,14 @@ class MemberSection:
 
     @classmethod
     def welded_box(cls, h, b, tw, tf):
-        '''Welded rectangular box from four plates, with the webs at the flange edges. Warping is neglected.'''
+        '''
+        Welded rectangular box from four plates, with the webs at the flange edges. Warping is neglected, and so is the
+        torsional stiffness of each plate by itself. The space between two plates must be at least their thickness.
+        '''
         h, b, tw, tf = (_dimension(v, n) for v, n in ((h, 'h'), (b, 'b'), (tw, 'tw'), (tf, 'tf')))
         hi, bi = h - 2 * tf, b - 2 * tw
-        if hi <= 0 or bi <= 0:
-            raise MemberInputError('The plates do not fit within h and b')
+        if hi < tf or bi < tw:
+            raise MemberInputError('The plates do not fit within h and b with a space between them')
         Iy, Iz = (b * h ** 3 - bi * hi ** 3) / 12, (h * b ** 3 - hi * bi ** 3) / 12
         hm, bm = h - tf, b - tw
         return cls('welded box', h, b, tw, tf, 0.0, A=b * h - bi * hi, Iy=Iy, Iz=Iz,
@@ -150,7 +153,7 @@ class MemberSection:
         '''
         hw, tw = _dimension(web_height, 'web_height'), _dimension(web_thickness, 'web_thickness')
         b, tf = _dimension(flange_width, 'flange_width'), _dimension(flange_thickness, 'flange_thickness')
-        if tw > 2 * tf * (1 + 1e-12) or hw < tw * (1 - 1e-12) or (b - tw) / 2 < 0.5 * tf * (1 - 1e-12):
+        if tw > 2 * tf or hw < tw or b - tw < tf:
             raise MemberInputError('The proportions are outside the verified range of the torsion constant')
         web, flange = hw * tw, b * tf
         zc = (web * hw / 2 + flange * (hw + tf / 2)) / (web + flange)     # from the web tip

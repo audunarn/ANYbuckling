@@ -62,14 +62,17 @@ not covered, and neither is the web at supports and other points where a force i
 * Annex B has no row for round tubes. The factors for rectangular hollow sections are used, and the result says so. A tube
   has no axes of its own, so moments about y and z are checked in the direction where they are worst. With a distributed load and
   moments about both axes, Cm is 1.0.
-* Shear lag in I-sections and boxes reduces the area of both flanges, with the lower factor of Table 3.1 (hogging). Each
+* Shear lag in I-sections and boxes uses the lower factor of Table 3.1 (hogging) for both flanges. Each
   part of the member in which the moment keeps its sign is checked with its own largest moment and its own length. The
   length is not extended beyond an end, because the neighbouring span is unknown. The factor is 1.0 when half the
-  flange width is at most 1/50 of that length. The result is shown as an equivalent factor on the largest moment.
+  flange width is at most 1/50 of that length. The resistance is then the better of two that are both on the safe
+  side: the whole section reduced by the factor, also for the axial force; or the web alone carrying the moment, with
+  the flanges in axial stress only.
 * The torsion constant of rolled sections uses own finite-difference results for the junction of web and flange. It is
   below the exact value: by 0.4 to 1 % for ordinary proportions, and by a few per cent for very stocky sections. It is
   also up to 3 % below published tables, whose usual expression is too high for large root radii. For the other
-  sections it is on the low side as well: by a few per cent for slender plates, and up to 35 % for very stocky ones.
+  sections it is on the low side as well: by a few per cent for slender plates, but by much more for stocky I- and T-sections and
+  for boxes with thick plates, because the junctions and the stiffness of single plates in a box are left out.
 * Tension gives no credit in the lateral-torsional check.
 
 ## Verification

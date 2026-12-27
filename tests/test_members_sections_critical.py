@@ -75,14 +75,14 @@ def test_reviewed_torsion_constant_of_a_very_stocky_section():
 @pytest.mark.parametrize('outstand', [.5, 1, 3])
 def test_torsion_constant_of_plates_is_on_the_safe_side(tw, outstand):
     '''In units of the flange thickness. The junction is not included, so stocky sections are well below.'''
-    b = tw + 2 * outstand
+    b, more = tw + 2 * outstand, 1 + 1e-9         # just inside the limits, whatever the rounding
     for hw in (1, 2, 6):
         reference = plate_torsion_constant_fd([(b / 2, 0, 1), (tw / 2, 1, 1 + hw), (b / 2, 1 + hw, 2 + hw)], 1 / 16)
-        assert .6 * reference < MemberSection.welded_i((hw + 2) / 100, b / 100, tw / 100, .01).It * 1e8 < reference
+        assert .6 * reference < MemberSection.welded_i((hw + 2) / 100 * more, b / 100 * more, tw / 100, .01).It * 1e8 < reference
     for tw_, hw in ((tw, tw), (tw, 5), (2, 2)):
         b = tw_ + 2 * outstand
         reference = plate_torsion_constant_fd([(tw_ / 2, 0, hw), (b / 2, hw, hw + 1)], 1 / 16)
-        assert .7 * reference < MemberSection.tee(hw / 100, tw_ / 100, b / 100, .01).It * 1e8 < reference
+        assert .7 * reference < MemberSection.tee(hw / 100 * more, tw_ / 100, b / 100 * more, .01 * more).It * 1e8 < reference
     if outstand == 3 and tw <= .5:
         assert MemberSection.tee(.05, tw / 100, b / 100, .01).It * 1e8 > .95 * plate_torsion_constant_fd([(tw / 2, 0, 5), ((tw + 6) / 2, 5, 6)], 1 / 16)
 
@@ -90,7 +90,9 @@ def test_torsion_constant_of_plates_is_on_the_safe_side(tw, outstand):
 @pytest.mark.parametrize('make', [
     lambda: MemberSection.welded_i(.045, .009, .006, .020), lambda: MemberSection.welded_i(.045, .0159, .006, .010),
     lambda: MemberSection.welded_i(.0299, .1, .006, .010), lambda: MemberSection.tee(.08, .020, .060, .005),
-    lambda: MemberSection.tee(.08, .010, .0199, .010), lambda: MemberSection.tee(.0099, .010, .06, .010)])
+    lambda: MemberSection.tee(.08, .010, .0199, .010), lambda: MemberSection.tee(.0099, .010, .06, .010),
+    lambda: MemberSection.welded_i(.06, .02999999999999, .01, .02), lambda: MemberSection.tee(.08, .02000000000001, .06, .01),
+    lambda: MemberSection.welded_box(.04000000000000001, .20, .003, .020), lambda: MemberSection.welded_box(.30, .30, .003, .140)])
 def test_stocky_plates_outside_the_verified_range_are_refused(make):
     with pytest.raises(MemberInputError):
         make()

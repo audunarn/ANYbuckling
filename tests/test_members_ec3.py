@@ -256,7 +256,7 @@ def test_beam_column_by_hand():
     ly, lz = (math.sqrt(A * 355 * L ** 2 / (math.pi ** 2 * E * i)) for i in (5696.18e4, 2003.37e4))
     ny, nz = 5e5 / (ec3_chi(ly, 'b') * A * 355), 5e5 / (ec3_chi(lz, 'c') * A * 355)
     llt = math.sqrt(Wy * 355 / (1e6 * m_cr(HEB200, 4, lambda x: 1e6 * (1 - x / 4000)) / 1))
-    my, mz = 80e6 / (effective(HEB200, lag(.1, 4.0), 'y', True, 5e5 / (A * 355)) * ec3_chi(llt, 'a') * Wy * 355), 10e6 / (Wz * 355)
+    my, mz = 80e6 / (lag(.1, 4.0) * ec3_chi(llt, 'a') * Wy * 355), 10e6 / (Wz * 355)
     # psi = 0: every Cm = 0.6; slenderness z above 1, so the limits of kzy and kzz govern
     kyy, kzz, kzy = .6 * (1 + (ly - .2) * ny), .6 * (1 + 1.4 * nz), 1 - .1 / .35 * nz
     assert (r.steps['kyy'], r.steps['kyz'], r.steps['kzy'], r.steps['kzz']) == pytest.approx((kyy, .6 * kzz, kzy, kzz), rel=1e-4)
@@ -366,25 +366,28 @@ def test_shear_lag_of_the_flanges(loads, Le):
     r = run(HEB200, L=2.0, **loads)
     a, b = loads.get('My', (0, 0))
     largest = max(abs(a + (b - a) * x + loads.get('qz', 0) * 4 * x * (1 - x) / 2) for x in (i / 1000 for i in range(1001)))
-    assert r.steps['shear lag y'] == pytest.approx(effective(HEB200, lag(.1, Le)), rel=1e-6)
-    assert r.checks['cross-section'] == pytest.approx(largest / (r.steps['shear lag y'] * 642.547e-6 * FY), rel=1e-4)
+    assert r.steps['shear lag y'] == pytest.approx(largest / lagged(HEB200, largest, lag(.1, Le)), rel=1e-6)
+    assert r.checks['cross-section'] == pytest.approx(lagged(HEB200, largest, lag(.1, Le)) / (642.547e-6 * FY), rel=1e-4)
 
 
-def effective(s, factor, axis='y', plastic=True, x=0.0):
-    '''W_eff / W with the area of both flanges times ``factor``. x is N/Npl: that much of the web is not counted.'''
+def web_modulus(s, axis='y', plastic=True):
+    '''Modulus of the web plates alone; elastic at the outer edge of the section.'''
     if axis == 'y':
-        b, t, h, W, I, a = s.b, s.tf, s.h, s.Wpl_y, s.Iy, 1 - 2 * s.b * s.tf / s.A
+        d, t, h = s.h - 2 * s.tf, s.tw * (1 if s.is_i else 2), s.h
     else:
-        b, t, h, W, I, a = s.h, s.tw, s.b, s.Wpl_z, s.Iz, 1 - 2 * s.h * s.tw / s.A
-    flange = b * t * (h - t) / W if plastic else (b * t ** 3 / 6 + b * t * (h - t) ** 2 / 2) / I
-    web = (1 - flange) * max(0.0, 1 - x / a)
-    return web + factor * (1 - web)
+        d, t, h = s.b - 2 * s.tw, 2 * s.tf, s.b
+    return t * d ** 2 / 4 if plastic else t * d ** 3 / 6 / h
+
+
+def lagged(s, M, factor):
+    '''Equivalent moment about y for class 1 and 2: flanges reduced by the factor, or the web alone.'''
+    return M * min(1 / factor, s.Wpl_y / web_modulus(s))
 
 
 def test_shear_lag_where_the_ends_govern_over_a_larger_moment_at_the_middle():
     '''3000 Nm at the middle and 2000 Nm at the ends, with zeros 0.225 m from the ends.'''
     zero = 2 * (.5 - math.sqrt(.25 - .1))
-    ends, middle = 2e3 / effective(HEB200, lag(.1, zero)), 3e3 / effective(HEB200, lag(.1, 2 - 2 * zero))
+    ends, middle = lagged(HEB200, 2e3, lag(.1, zero)), lagged(HEB200, 3e3, lag(.1, 2 - 2 * zero))
     assert ends > middle
     r = run(HEB200, L=2.0, qz=1e4, My=(-2e3, -2e3), load_height=0.0)
     assert r.checks['cross-section'] == pytest.approx(ends / (642.547e-6 * FY), rel=1e-4)
@@ -392,8 +395,7 @@ def test_shear_lag_where_the_ends_govern_over_a_larger_moment_at_the_middle():
 
 def test_shear_lag_of_a_box_in_both_planes():
     r = run(BOX, L=2.0, My=(1e4, 0), Mz=(0, 1e4))
-    assert (r.steps['shear lag y'], r.steps['shear lag z']) == pytest.approx(
-        (effective(BOX, lag(.1, 2.0)), effective(BOX, lag(.15, 2.0), 'z')))
+    assert (r.steps['shear lag y'], r.steps['shear lag z']) == pytest.approx((lag(.1, 2.0), lag(.15, 2.0)))
 
 
 def test_reviewed_case_of_shear_lag():
@@ -406,9 +408,8 @@ def test_shear_lag_at_the_smaller_moment():
     r = run(s, L=.66, buckling_length_y=.33, buckling_length_z=.33, buckling_length_t=.33, N=-8536000, My=(45900, -29400),
             torsionally_restrained=True)
     assert r.uf >= 1.048433
-    zero, x = .66 * 459 / 753, 8536000 / (s.A * FY)
-    both = [45900 / effective(s, lag(.3, zero), 'y', False, x), 29400 / effective(s, lag(.3, .66 - zero), 'y', False, x)]
-    assert max(both) == both[1] or both[1] > 45900
+    zero, share = .66 * 459 / 753, s.Wel_y / web_modulus(s, 'y', False)
+    both = [45900 * min(1 / lag(.3, zero), share), 29400 * min(1 / lag(.3, .66 - zero), share)]
     assert r.steps['shear lag y'] == pytest.approx(45900 / max(both))
 
 
@@ -417,6 +418,34 @@ def test_vanishing_end_moment_does_not_change_the_result():
     reference = run(HEB200, L=2.0, qz=-1e4, load_height=0.0).uf
     for m in (1e-20, 1e-3, 1.0, 10.0):
         assert run(HEB200, L=2.0, qz=-1e4, load_height=0.0, My=(m, 0)).uf == pytest.approx(reference, rel=2e-3)
+    s = MemberSection.welded_i(.16, .60, .011, .027)
+    loads = dict(L=.66, buckling_length_y=.33, buckling_length_z=.33, buckling_length_t=.33, N=-8536000, torsionally_restrained=True)
+    assert run(s, My=(5e4, -1), **loads).uf == pytest.approx(run(s, My=(5e4, 0), **loads).uf, rel=1e-3)
+
+
+def eta_section_capacity(s, factor, N):
+    '''Exact plastic moment of an I-section with flanges of the reduced width, at the axial force N.'''
+    b, hw = factor * s.b, s.h - 2 * s.tf
+    left = 2 * b * s.tf + hw * s.tw - N / FY            # area that is free for bending, taken from the outside
+    if left <= 2 * b * s.tf:
+        depth = left / 2 / b
+        return 2 * b * depth * (s.h / 2 - depth / 2) * FY
+    e = N / FY / s.tw / 2
+    return (b * s.tf * (s.h - s.tf) + s.tw * (hw ** 2 / 4 - e ** 2)) * FY
+
+
+def test_shear_lag_with_a_large_axial_force():
+    s = MemberSection.welded_i(.30, .60, .04, .045)
+    r = run(s, L=.80, N=-18607680, qz=-2e6, load_height=0.0, torsionally_restrained=True)
+    assert r.uf > 1.043144
+    # loads that the section with reduced flanges just carries must not come out below 1, apart from the approximation
+    # of (6.36) for a small axial force (measured in docs/review/checks)
+    for n in (.3, .5, .7, .9):
+        for L in (.8, 1.5, 3.0):
+            factor = lag(.3, L)
+            N = n * factor * s.A * FY
+            M = eta_section_capacity(s, factor, N)
+            assert run(s, L=L, N=N, qz=-8 * M / L ** 2, load_height=0.0, national=NationalValues()).checks.get('cross-section', 2) > .97
 
 
 def test_reviewed_case_of_shear_lag_next_to_a_shorter_span():
@@ -434,8 +463,8 @@ def test_vanishing_uniform_load():
 
 
 def test_box_web_check_in_both_planes():
-    box = MemberSection.welded_box(.400, .419, .160, .003)
-    turned = MemberSection.welded_box(.419, .400, .003, .160)
+    box = MemberSection.welded_box(.600, .296, .0985, .003)
+    turned = MemberSection.welded_box(.296, .600, .003, .0985)
     for r in (run(box, L=6.0, Mz=(4e6, 4e6), torsionally_restrained=True), run(turned, L=6.0, My=(4e6, 4e6), torsionally_restrained=True)):
         assert r.status == 'refused' and any('(8.1)' in reason for reason in r.refusals)
 
@@ -445,6 +474,12 @@ def test_flange_under_axial_compression_also_needs_the_web():
     for My in ((0, 0), (1, 1)):
         r = run(s, L=3.0, fy=460e6, N=-30e6, My=My, torsionally_restrained=True)
         assert r.status == 'refused' and any('(8.1)' in reason for reason in r.refusals)
+
+
+def test_flanges_in_tension_need_no_support_from_the_web():
+    s = MemberSection.welded_i(.226, .80, .004, .060)
+    assert run(s, L=3.0, fy=460e6, N=30e6, My=(1e5, 1e5), torsionally_restrained=True).status == 'calculated'
+    assert run(s, L=3.0, fy=460e6, N=1e6, My=(1e6, 1e6), torsionally_restrained=True).status == 'refused'
 
 
 def test_web_that_cannot_hold_the_flange_in_place_is_refused():
@@ -472,19 +507,17 @@ def test_cross_section_with_axial_force_by_hand():
     r = run(HEB200, L=.5, N=.5 * npl, My=(1e5, 1e5))
     reduced = mpl * .5 / (1 - .5 * .231569)
     # load factor u with M/u = MN(N/u): linear, so u = n + M (1 - a/2)/Mpl
-    assert r.checks['cross-section'] == pytest.approx(.5 + .5 * 1e8 / (effective(HEB200, lag(.1, .5), 'y', True, .5) * reduced), rel=1e-4)
+    whole = (.5 + .5 * 1e8 / reduced) / lag(.1, .5)                         # both N and M with the shear lag factor
+    web = .5 + 1e8 / (9 * 170 ** 2 / 4 * 355)                               # flanges in axial stress only
+    assert r.checks['cross-section'] == pytest.approx(min(whole, web), rel=1e-4)
     assert run(HEB200, L=.5, N=.5 * npl).checks['cross-section'] == pytest.approx(.5, rel=1e-4)
 
 
 def test_cross_section_factor_scales_with_the_load():
     for section in (HEB200, WELDED, TUBE, BOX):
-        for L in (1.0, 20.0):
-            one = run(section, L=L, N=2e5, My=(2e4, 1e4), Mz=(5e3, 0)).checks['cross-section']
-            two = run(section, L=L, N=4e5, My=(4e4, 2e4), Mz=(1e4, 0)).checks['cross-section']
-            if L == 20.0:           # no shear lag
-                assert two == pytest.approx(2 * one, rel=1e-9)
-            else:                   # the axial force also leaves less of the web for the moment
-                assert 2 * one * (1 - 1e-9) <= two < 2.02 * one
+        one = run(section, L=1.0, N=2e5, My=(2e4, 1e4), Mz=(5e3, 0)).checks['cross-section']
+        two = run(section, L=1.0, N=4e5, My=(4e4, 2e4), Mz=(1e4, 0)).checks['cross-section']
+        assert two == pytest.approx(2 * one, rel=1e-9)
 
 
 def test_partial_factors():
