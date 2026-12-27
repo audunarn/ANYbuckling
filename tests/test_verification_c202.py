@@ -707,7 +707,9 @@ def test_r1_non_finite_input_is_refused(domain, value):
 @pytest.mark.parametrize('method', ['column_buckling', 'unstiffened_shell', 'longitudinally_stiffened_shell'])
 def test_r1_non_finite_load_is_refused_by_the_separate_checks(method, loads):
     c = build(FULL[1])
-    c.set_stresses(**loads)
+    c.set_stresses(sasd=-20)
+    for name, value in loads.items():       # directly on the core class, which ANYstructure uses; the setter refuses it
+        setattr(c._CylinderMain, name, value)
     with pytest.raises(ValueError, match='not a finite number'):
         getattr(c._CylinderMain, method)()
 
