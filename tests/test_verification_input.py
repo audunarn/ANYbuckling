@@ -692,3 +692,73 @@ def test_r4_cylinder_stiffener_plate_thickness_is_in_mm(order):
         for obj in (main.LongStfObj, main.RingStfObj, main.RingFrameObj):
             if obj is not None:
                 assert obj.t == pytest.approx(20)
+
+
+# ---------------------------------------------------------------- review round 2: ring pitch
+
+def _ringed(domain, setter, pitch):
+    cyl = _cyl(domain, r=5000)
+    if cyl._CylinderMain.LongStfObj is not None:
+        cyl.set_longitudinal_stiffener(200, 12, 90, 20, 'T', 700)
+    getattr(cyl, setter)(200, 12, 0, 0, 'FB', **pitch)
+    cyl.set_forces(Nsd=-10000, psd=-0.05)
+    return cyl
+
+
+RINGS = [('Ring Stiffened shell', 'set_ring_stiffener'), ('Orthogonally Stiffened shell', 'set_ring_girder')]
+
+
+@pytest.mark.parametrize('domain, setter', RINGS)
+def test_r5_differing_ring_pitch_warns_and_keeps_the_result(domain, setter):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UserWarning)
+        expected = _ringed(domain, setter, {}).get_buckling_results()
+        assert _ringed(domain, setter, {'spacing': 3000}).get_buckling_results() == expected
+    cyl = _ringed(domain, setter, {'spacing': 680})
+    with pytest.warns(UserWarning, match=r'680.*3000.*3000') as record:
+        assert cyl.get_buckling_results() == expected
+    assert len([w for w in record if issubclass(w.category, UserWarning)]) == 1
+
+
+# ---------------------------------------------------------------- review round 2: explicit None
+
+def test_r6_explicit_none_restores_the_automatic_girder_span():
+    panel = _flat('Flat plate, stiffened with girder', method=RP)
+    panel.set_girder(span=6000)
+    panel.set_girder()
+    assert panel.Girder.girder_lg == 6
+    with pytest.warns(UserWarning, match='10 m placeholder'):
+        panel.set_girder(span=None)
+    assert panel.Girder.girder_lg == 10
+    with pytest.warns(UserWarning, match='10 m placeholder'):
+        panel.set_girder()
+    assert panel.Girder.girder_lg == 10
+
+
+@pytest.mark.parametrize('setter, name', [('set_buckling_parameters', 'stiffener_support'),
+                                          ('set_buckling_parameters', 'girder_support'),
+                                          ('set_puls_parameters', 'stiffener_end')])
+def test_r6_explicit_none_support_is_not_read_as_omitted(setter, name):
+    panel = _flat()
+    with pytest.raises(AssertionError, match=name):
+        getattr(panel, setter)(**{name: None})
+
+
+@pytest.mark.parametrize('setter, name', [
+    ('flat.set_stresses', n) for n in ('pressure', 'sigma_x1', 'sigma_x2', 'sigma_y1', 'sigma_y2', 'tau_xy')] + [
+    ('cyl.set_stresses', n) for n in ('sasd', 'smsd', 'tTsd', 'tQsd', 'psd', 'shsd')] + [
+    ('cyl.set_forces', n) for n in ('Nsd', 'Msd', 'Tsd', 'Qsd', 'psd')] + [
+    ('cone.set_conical_forces', n) for n in ('Nsd', 'M1sd', 'M2sd', 'Tsd', 'Q1sd', 'Q2sd', 'psd')] + [
+    ('cone.set_conical_stresses', n) for n in ('sasd', 'smsd', 'tTsd', 'tQsd', 'psd', 'shsd')])
+def test_r7_none_load_is_rejected(setter, name):
+    kind, method = setter.split('.')
+    target = {'flat': _flat, 'cyl': _cyl, 'cone': _cone}[kind]()
+    with pytest.raises(ValueError, match=name):
+        getattr(target, method)(**{name: None})
+
+
+def test_r8_shell_resize_updates_the_section_thickness_at_once():
+    cyl = _cyl('Longitudinal Stiffened shell')
+    cyl.set_longitudinal_stiffener()
+    cyl.set_shell_geometry(2000, 10, 3000, 18000)
+    assert cyl._CylinderMain.LongStfObj.t == pytest.approx(10)

@@ -72,6 +72,10 @@ solved with `fy / gamma_M`, because the pressure is held fixed in the solve.
   default): all of `set_buckling_parameters`, `set_puls_parameters`,
   `set_fixation_parameters`, `set_material` and the `CylStru` settings. A new
   geometry, section or load call still defines that complete set.
+- Input is set through the setters; changing the internal objects directly is
+  not supported and may not be picked up.
+- An explicit `spacing` in `set_ring_stiffener` / `set_ring_girder` that differs
+  from `distance_between_rings` gives a `UserWarning`; the latter is used.
 - Section setters may be called before geometry, material and loads. Evaluation
   raises `ValueError` naming the setters that are still missing.
 - Flat bars (`stf_type='FB'`) have no flange; `bf` and `tf` are ignored.

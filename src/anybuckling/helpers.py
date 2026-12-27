@@ -145,6 +145,14 @@ def check_input(finite=None, positive=None, non_negative=None):
                 raise ValueError(f"{name} must be {requirement}, got {value!r}")
 
 
+def check_loads(**loads):
+    """A load set is defined completely by each call: every value must be a finite number."""
+    for name, value in loads.items():
+        if value is None:
+            raise ValueError(f"{name} must be a finite number, got None")
+    check_input(finite=loads)
+
+
 def check_material(mat_yield, emodule, material_factor, poisson):
     check_input(positive=dict(mat_yield=mat_yield, emodule=emodule, material_factor=material_factor))
     if poisson is not None and poisson is not KEEP and not 0 <= poisson < 0.5:

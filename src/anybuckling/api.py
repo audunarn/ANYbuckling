@@ -27,6 +27,9 @@ class FlatStru():
     Domains:\n
     1. 'Flat plate, unstiffened'\n
     2. 'Flat plate, stiffened'\n
+
+    Input is set through the setters. Changing the internal objects directly is not supported and may not
+    be picked up.
     '''
     def __init__(self, calculation_domain: str = None):
         '''
@@ -421,9 +424,9 @@ class FlatStru():
         :return:
         :rtype:
         '''
-        api_helpers.check_input(finite=dict(pressure=pressure, sigma_x1=sigma_x1, sigma_x2=sigma_x2, sigma_y1=sigma_y1,
-                                            sigma_y2=sigma_y2, tau_xy=tau_xy))
-        if pressure is not None and pressure < 0:
+        api_helpers.check_loads(pressure=pressure, sigma_x1=sigma_x1, sigma_x2=sigma_x2, sigma_y1=sigma_y1,
+                                sigma_y2=sigma_y2, tau_xy=tau_xy)
+        if pressure < 0:
             raise ValueError(f'pressure must be >= 0, got {pressure!r}; state the loaded side with '
                              'set_buckling_parameters(pressure_side=...)')
         self._FlatStructure.Plate.tau_xy = tau_xy
@@ -479,7 +482,7 @@ class FlatStru():
 
     def set_girder(self, hw: float = 500, tw: float = 15, bf: float = 200,
                                    tf: float = 25, stf_type: str = 'T', spacing: float = 700,
-                                   span: float = None):
+                                   span: float = KEEP):
         '''
         Sets the girder properties.
 
@@ -497,15 +500,17 @@ class FlatStru():
                         girder spacing is the stiffener span set in set_plate_geometry.
         :type spacing: float
         :param span: girder span L_G (distance between girder supports), mm. If omitted, a span given in an
-                     earlier call is kept; otherwise the legacy placeholder of 10 m is used and a UserWarning
-                     is issued.
+                     earlier call is kept. On first use, or with an explicit None, the legacy placeholder of 10 m
+                     is used and a UserWarning is issued.
         :type span: float
         :return:
         :rtype:
         '''
         api_helpers.check_stiffener(hw, tw, *api_helpers.flange_dimensions(stf_type, bf, tf), spacing)
         api_helpers.check_input(positive=dict(span=span))
-        if span is not None:
+        if span is None:
+            self._girder_span_m = None
+        if span is not KEEP and span is not None:
             girder_span_m = self._girder_span_m = api_helpers.mm_to_m(span)
         elif getattr(self, '_girder_span_m', None) is not None:
             girder_span_m = self._girder_span_m  # keep the span from an earlier set_girder(span=...)
@@ -527,7 +532,7 @@ class FlatStru():
         self._copy_plate_inputs(self._FlatStructure.Girder)
 
     def set_puls_parameters(self, sp_or_up: str = KEEP, puls_boundary: str = KEEP,
-                            stiffener_end: str = None, up_boundary: str = KEEP):
+                            stiffener_end: str = KEEP, up_boundary: str = KEEP):
         """
         Set the PULS-style panel metadata used by the SemiAnalytical buckling method.
 
@@ -543,7 +548,7 @@ class FlatStru():
         if puls_boundary is not KEEP:
             api_helpers.assert_choice(puls_boundary, api_helpers.PULS_BOUNDARY_TYPES, 'puls_boundary')
             fields['_puls_boundary'] = api_helpers.normalize_puls_boundary(puls_boundary)
-        if stiffener_end is not None:
+        if stiffener_end is not KEEP:
             stiffener_end = api_helpers.normalize_puls_stiffener_end(stiffener_end)
             api_helpers.assert_choice(stiffener_end, api_helpers.SUPPORT_TYPES, 'stiffener_end')
             fields['_puls_stf_end'] = stiffener_end
@@ -564,8 +569,8 @@ class FlatStru():
                                 buckling_length_factor_girder: float = KEEP,
                                 stf_dist_between_lateral_supp: float = KEEP,
                                 girder_dist_between_lateral_supp: float = KEEP,
-                                panel_length_Lp: float = KEEP, stiffener_support: str = None,
-                                girder_support: str = None,
+                                panel_length_Lp: float = KEEP, stiffener_support: str = KEEP,
+                                girder_support: str = KEEP,
                                 pressure_side: str = KEEP,
                                 load_factor_stresses: float = KEEP,
                                 load_factor_pressure: float = KEEP,
@@ -627,9 +632,9 @@ class FlatStru():
         buckling_acceptance = self._buckling_acceptance if buckling_acceptance is None else buckling_acceptance
         api_helpers.assert_choice(calculation_method, api_helpers.BUCKLING_CALCULATION_METHODS, 'calculation_method')
         api_helpers.assert_choice(buckling_acceptance, api_helpers.BUCKLING_ACCEPTANCE_TYPES, 'buckling_acceptance')
-        if stiffener_support is not None:
+        if stiffener_support is not KEEP:
             api_helpers.assert_choice(stiffener_support, api_helpers.SUPPORT_TYPES, 'stiffener_support')
-        if girder_support is not None:
+        if girder_support is not KEEP:
             api_helpers.assert_choice(girder_support, api_helpers.SUPPORT_TYPES, 'girder_support')
         for value, choices, label in (
                 (pressure_side, api_helpers.FLAT_PRESSURE_SIDES, 'pressure_side'),
@@ -667,10 +672,10 @@ class FlatStru():
                 ('_panel_length_Lp', panel_length_Lp)):
             if value is not KEEP:
                 setattr(self._FlatStructure, attribute, value)
-        if stiffener_support is not None:
+        if stiffener_support is not KEEP:
             self._FlatStructure._stf_end_support = stiffener_support
             self._set_puls_field("_puls_stf_end", stiffener_support)
-        if girder_support is not None:
+        if girder_support is not KEEP:
             self._FlatStructure._girder_end_support = girder_support
         self._set_puls_field("_puls_method", buckling_acceptance)
         self._ensure_puls_defaults()
@@ -714,6 +719,9 @@ class CylStru():
     7.  'Orthogonally Stiffened shell'\n
     8.  'Orthogonally Stiffened panel'\n
     9.  'Unstiffened conical shell'\n
+
+    Input is set through the setters. Changing the internal objects directly is not supported and may not
+    be picked up.
      '''
 
     geotypes = api_helpers.CYLINDER_STRUCTURE_DOMAINS
@@ -730,6 +738,7 @@ class CylStru():
         self._load_type = api_helpers.cylinder_input_mode(calculation_domain)
         # Loads whose stresses or forces are derived from the geometry; converted again at evaluation.
         self._geometry_load = None
+        self._ring_pitch_given = {}  # setter name -> explicitly given ring pitch, mm
 
         self._calculation_domain = api_helpers.cylinder_domain_with_input_mode(calculation_domain) \
             if calculation_domain in api_helpers.CYLINDER_STRUCTURE_DOMAINS else api_helpers.domain_for_geometry_id(geometry)
@@ -773,7 +782,7 @@ class CylStru():
         :return:
         :rtype:
         '''
-        api_helpers.check_input(finite=dict(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd))
+        api_helpers.check_loads(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd)
 
         if self._CylinderMain.geometry == 9:
             self.set_conical_stresses(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd)
@@ -800,7 +809,7 @@ class CylStru():
 
         :return:
         '''
-        api_helpers.check_input(finite=dict(Nsd=Nsd, Msd=Msd, Tsd=Tsd, Qsd=Qsd, psd=psd))
+        api_helpers.check_loads(Nsd=Nsd, Msd=Msd, Tsd=Tsd, Qsd=Qsd, psd=psd)
         geometry = api_helpers.geometry_id_for_domain(self._calculation_domain)
         if geometry == 9:
             self.set_conical_forces(Nsd=Nsd, M1sd=Msd, M2sd=0, Tsd=Tsd, Q1sd=Qsd, Q2sd=0, psd=psd)
@@ -932,7 +941,7 @@ class CylStru():
         :param Q2sd: design shear force parallel to principal axis 2 [kN]
         :param psd: design lateral pressure [N/mm2]
         '''
-        api_helpers.check_input(finite=dict(Nsd=Nsd, M1sd=M1sd, M2sd=M2sd, Tsd=Tsd, Q1sd=Q1sd, Q2sd=Q2sd, psd=psd))
+        api_helpers.check_loads(Nsd=Nsd, M1sd=M1sd, M2sd=M2sd, Tsd=Tsd, Q1sd=Q1sd, Q2sd=Q2sd, psd=psd)
         self._CylinderMain.psd = api_helpers.mpa_to_pa(psd)
         self._set_geometry_load(self._convert_conical_forces, forces=(Nsd, M1sd, M2sd, Tsd, Q1sd, Q2sd))
 
@@ -964,7 +973,7 @@ class CylStru():
         Scalar bending and shear stresses are mapped to principal axis 1:
         ``M2sd = 0`` and ``Q2sd = 0``.
         '''
-        api_helpers.check_input(finite=dict(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd))
+        api_helpers.check_loads(sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd, psd=psd, shsd=shsd)
         self._CylinderMain.psd = api_helpers.mpa_to_pa(psd)
         self._set_geometry_load(self._convert_conical_stresses, sasd=sasd, smsd=smsd, tTsd=tTsd, tQsd=tQsd,
                                 psd=psd, shsd=shsd)
@@ -1173,6 +1182,7 @@ class CylStru():
             self._CylinderMain.ShellObj.tot_cyl_length = api_helpers.mm_to_m(distance_between_rings * 10)
         else:
             self._CylinderMain.ShellObj.tot_cyl_length = api_helpers.mm_to_m(tot_length_of_shell)
+        self._set_section_thickness()
 
     def set_shell_buckling_parmeters(self, eff_buckling_length_factor: float = KEEP):
         '''
@@ -1218,7 +1228,7 @@ class CylStru():
         self._set_section_thickness()
 
     def set_ring_stiffener(self, hw: float = 260, tw: float = 12, bf: float = 49,
-                                   tf: float = 28, stf_type: str = 'bulb', spacing: float = 680):
+                                   tf: float = 28, stf_type: str = 'bulb', spacing: float = KEEP):
         '''
         Sets the ring stiffener dimensions. May be excluded.
 
@@ -1232,11 +1242,15 @@ class CylStru():
         :type tf: float
         :param stf_type: stiffener type, either T, FB, L or L-bulb
         :type stf_type: str
-        :param spacing: distance between stiffeners
+        :param spacing: distance between stiffeners, mm. Not used by the check, where the ring distance is
+                        distance_between_rings from set_shell_geometry; a different value given here gives a
+                        UserWarning. Stored as 680 if omitted.
         :type spacing: float
         :return:
         :rtype:
         '''
+        given = None if spacing is KEEP else spacing
+        spacing = 680 if spacing is KEEP else spacing
         api_helpers.check_stiffener(hw, tw, *api_helpers.flange_dimensions(stf_type, bf, tf), spacing)
 
 
@@ -1246,11 +1260,12 @@ class CylStru():
         self._CylinderMain.RingStfObj.b = bf
         self._CylinderMain.RingStfObj.tf = tf
         self._CylinderMain.RingStfObj.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
+        self._ring_pitch_given['set_ring_stiffener'] = given
         self._CylinderMain.RingStfObj.s = spacing
         self._set_section_thickness()
 
     def set_ring_girder(self, hw: float = 500, tw: float = 15, bf: float = 200,
-                                   tf: float = 25, stf_type: str = 'T', spacing: float = 700):
+                                   tf: float = 25, stf_type: str = 'T', spacing: float = KEEP):
         '''
         Sets the ring girder dimensions. May be excluded.
 
@@ -1264,11 +1279,15 @@ class CylStru():
         :type tf: float
         :param stf_type: stiffener type, either T, FB, L or L-bulb
         :type stf_type: str
-        :param spacing: distance between stiffeners
+        :param spacing: distance between stiffeners, mm. Not used by the check, where the ring distance is
+                        distance_between_rings from set_shell_geometry; a different value given here gives a
+                        UserWarning. Stored as 700 if omitted.
         :type spacing: float
         :return:
         :rtype:
         '''
+        given = None if spacing is KEEP else spacing
+        spacing = 700 if spacing is KEEP else spacing
         api_helpers.check_stiffener(hw, tw, *api_helpers.flange_dimensions(stf_type, bf, tf), spacing)
 
         self._CylinderMain.RingFrameObj.hw = hw
@@ -1277,9 +1296,23 @@ class CylStru():
         self._CylinderMain.RingFrameObj.b = bf
         self._CylinderMain.RingFrameObj.tf = tf
         self._CylinderMain.RingFrameObj.stiffener_type = api_helpers.normalize_bulb_stiffener_type(stf_type)
+        self._ring_pitch_given['set_ring_girder'] = given
         self._CylinderMain.RingFrameObj.s = spacing
         self._set_section_thickness()
 
+
+    def _warn_ring_pitch(self):
+        '''The ring distance of the shell is used; say so if a ring setter was given another one.'''
+        main = self._CylinderMain
+        used = main.ShellObj.dist_between_rings
+        if used is None:
+            return
+        for setter, excluded in (('set_ring_stiffener', main._ring_stiffener_excluded),
+                                 ('set_ring_girder', main._ring_frame_excluded)):
+            given = self._ring_pitch_given.get(setter)
+            if given is not None and not excluded and not math.isclose(given, used * 1000, rel_tol=1e-9):
+                warnings.warn(f'{setter} spacing {given:g} mm differs from distance_between_rings '
+                              f'{used * 1000:g} mm; {used * 1000:g} mm is used.', UserWarning, stacklevel=3)
 
     def get_buckling_results(self):
         '''
@@ -1292,6 +1325,7 @@ class CylStru():
             raise ValueError('missing input, call before evaluating: ' + ', '.join(self._missing_inputs()))
         self._apply_geometry_load()  # the geometry may have changed after the loads were set
         self._set_section_thickness()
+        self._warn_ring_pitch()
         try:
             return self._CylinderMain.get_utilization_factors()
         except (AssertionError, AttributeError, TypeError) as err:
