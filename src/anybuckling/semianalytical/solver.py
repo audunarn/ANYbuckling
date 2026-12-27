@@ -5907,8 +5907,8 @@ class _Segment:
             return min(roots) * self.length
         return self.length if last <= 0.0 else None
 
-    def at_load(self, load: float) -> float:
-        """Return ``s`` for a load between the ends of a segment with growing load."""
+    def at_constant_load(self, load: float) -> np.ndarray:
+        """Return the interpolated amplitudes for a load between the ends of a segment with growing load."""
 
         low, high = 0.0, self.length
         for _ in range(60):
@@ -5917,7 +5917,7 @@ class _Segment:
                 low = middle
             else:
                 high = middle
-        return 0.5 * (low + high)
+        return self.point(0.5 * (low + high))[:-1]
 
 
 class _LoadPath:
@@ -6319,23 +6319,24 @@ def _follow_load_path(
     arc: float | None = None
     branch_direction: np.ndarray | None = None
 
-    def locate_yield(segment: _Segment, low_ratio: float, high_load: float, high_ratio: float) -> _PathResult:
-        """Return the load between the start of the segment and ``high_load`` at which yield is reached."""
+    def locate_yield(
+        start: _PathState, between: Any, low_ratio: float, high_load: float, high_ratio: float
+    ) -> _PathResult:
+        """Return the load from ``start`` to ``high_load`` at which yield is reached; ``between(load)`` is a guess."""
 
         def amplitudes_at(load: float) -> np.ndarray | None:
             # Closer than on the path: the yield load is located to FAILURE_LOAD_TOLERANCE.
-            guess = segment.point(segment.at_load(load))[:-1]
-            found = path.solve(guess, load, None, False, polish=2)
+            found = path.solve(between(load), load, None, False, polish=2)
             return None if found is None else found[0] * path.size
 
         def evaluate(load: float) -> float:
             state = amplitudes_at(load)
             return math.inf if state is None else yield_ratio(state, load)
 
-        load = _refine_failure_load(evaluate, segment.start.load, low_ratio, high_load, high_ratio, limit)
+        load = _refine_failure_load(evaluate, start.load, low_ratio, high_load, high_ratio, limit)
         final = amplitudes_at(load)
         result.kind, result.load = "yield", load
-        result.amplitudes = path.amplitudes(segment.start) if final is None else final
+        result.amplitudes = path.amplitudes(start) if final is None else final
         return result
 
     while state.load < end_load * (1.0 - 1.0e-9) and result.steps + result.rejected < PATH_MAX_STEPS:
@@ -6412,7 +6413,7 @@ def _follow_load_path(
                     value = yield_ratio(path.amplitudes(critical), critical.load)
                     if value >= limit:
                         short = _segment_to_load(path, segment, critical.load, critical)
-                        return locate_yield(short or segment, ratio, critical.load, value)
+                        return locate_yield(state, (short or segment).at_constant_load, ratio, critical.load, value)
                     branch = _stable_branch(path, critical, segment) if kind == "bifurcation" else None
                     if branch is None:
                         result.kind, result.load = "stability", critical.load
@@ -6424,9 +6425,7 @@ def _follow_load_path(
                     ratio = value
                     value = yield_ratio(path.amplitudes(state), state.load)
                     if value >= limit:
-                        result.kind, result.load = "yield", critical.load
-                        result.amplitudes = path.amplitudes(critical)
-                        return result
+                        return locate_yield(critical, _branch_guess(critical, state), ratio, state.load, value)
                     ratio = value
                     continue
             elif segment.end.load > barrier:
@@ -6445,7 +6444,7 @@ def _follow_load_path(
         result.smallest = taken if result.smallest is None else min(result.smallest, taken)
         result.largest = taken if result.largest is None else max(result.largest, taken)
         if value >= limit:
-            return locate_yield(segment, ratio, segment.end.load, value)
+            return locate_yield(segment.start, segment.at_constant_load, ratio, segment.end.load, value)
         state, ratio = segment.end, value
         result.load, result.amplitudes = state.load, path.amplitudes(state)
         step = min(step * config.load_step_growth, largest_step)
@@ -6601,6 +6600,23 @@ def _stable_branch(
             continue
         return state, 2.0 * size
     return None
+
+
+def _branch_guess(critical: _PathState, end: _PathState) -> Any:
+    """Return the amplitudes as a function of the load on a branch between its start and the state ``end``.
+
+    The share of the buckling shape grows with the root of the load beyond the
+    bifurcation, the rest linearly.
+    """
+
+    change = end.y - critical.y
+    shape = float(critical.vector @ change) * critical.vector
+
+    def guess(load: float) -> np.ndarray:
+        part = max(0.0, (load - critical.load) / (end.load - critical.load))
+        return critical.y + math.sqrt(part) * shape + part * (change - shape)
+
+    return guess
 
 
 def _stability_record(

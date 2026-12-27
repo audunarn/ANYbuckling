@@ -884,6 +884,7 @@ def test_s3_similar_panels_have_the_same_usage_factors():
 
 @pytest.mark.parametrize('slenderness', [45, 65, 110])
 def test_s3_change_of_basis_stays_small_with_tied_modes(slenderness):
+    '''A guard only: it also passes on the code before the switch points were changed.'''
     for load in (dict(tau=120), dict(sx=100, sy=50), dict(sx=100, tau=70), dict(sx=60, sy=60, tau=60)):
         below, above = [solve(u3(1600, 800, 800 / (slenderness * f), **load)).ultimate_usage_factor
                         for f in (1 - 1e-6, 1 + 1e-6)]
@@ -1255,3 +1256,13 @@ def test_t4_former_controls_are_accepted_with_a_warning(name, value, recwarn):
     assert getattr(config, name) == value
     panel = u3(1600, 800, 12, sx=150)
     assert S.solve_u3_panel(panel, config).ultimate_usage_factor == solve(panel).ultimate_usage_factor
+
+
+def test_t5_yield_in_the_first_step_on_the_branch_is_located():
+    '''Bifurcation just below yield: 0.999509 (closed form), was 1.000310 at a yield ratio of 0.998.'''
+    slenderness = 46.29123307348308
+    result = solve(u3(800, 800, 800 / slenderness, sx=354.4), auto_mode_count=False, longitudinal_modes=(1, 2),
+                   transverse_modes=(1,), plate_imperfection_breadth_fraction=0.0)
+    assert result.ultimate_usage_factor == pytest.approx(one_mode_usage_factor(slenderness, 354.4), rel=2e-6)
+    assert result.ultimate_usage_factor == pytest.approx(0.999509, abs=1e-6)
+    assert result.diagnostics['final_yield_utilization']['max'] == pytest.approx(1, abs=1e-6)
