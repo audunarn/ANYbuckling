@@ -10,7 +10,6 @@ Contains the panel data model (Structure), scantling checks
 import itertools
 import math
 import numpy as np
-from scipy.optimize import minimize
 
 def _tension_section_usage(axial_ratio, moment, flange_compression_resistance, flange_tension_resistance,
                            plate_resistance):
@@ -32,11 +31,27 @@ def _tension_section_usage(axial_ratio, moment, flange_compression_resistance, f
     return max(-axial_ratio - moment / flange_tension_resistance, axial_ratio - moment / plate_resistance)
 
 
-def _z_star_usage(usage, axial_force, lowest, highest):
-    '''Usage of a continuous member with the z* of 7.7.1: usage(z*) is the largest of the interaction equations.'''
+def _least_maximum(values, lowest, highest):
+    '''The minimum over lowest <= x <= highest of max(values(x)), for values(x) a list of functions linear in x.
+
+    The maximum of linear functions is convex and piecewise linear, so its minimum is at an end of the interval
+    or where two of the functions are equal.
+    '''
+    first, last = values(lowest), values(highest)
+    points = [0.0, 1.0]     # as fractions of the interval
+    for (a_first, a_last), (b_first, b_last) in itertools.combinations(zip(first, last), 2):
+        difference_first, difference_last = a_first - b_first, a_last - b_last
+        if difference_first * difference_last < 0:
+            points.append(difference_first / (difference_first - difference_last))
+    return min(max(values(lowest + point * (highest - lowest))) for point in points)
+
+
+def _z_star_usage(equations, axial_force, lowest, highest):
+    '''Usage of a continuous member with the z* of 7.7.1. equations(z*) returns the interaction values, linear in
+    z* when the axial force is compressive; z* is then chosen so that the largest of them is at its minimum.'''
     if axial_force < 0:
-        return usage(0.0)
-    return minimize(usage, 0, bounds=[[lowest, highest]]).fun
+        return max(equations(0.0))
+    return _least_maximum(equations, lowest, highest)
 
 
 class Structure():
@@ -2333,14 +2348,13 @@ class AllStructure():
             #print(M1Sd_pl, M2Sd_pl, M1Sd_stf,M2Sd_stf, qsd_stf_side, qsd_plate_side)
             def iteration_min_uf_pl_side(x):
                 if NSd < 0:     # support and mid-span section, see _tension_section_usage; z* = 0
-                    return max(_tension_section_usage(NSd/NRd, M1Sd_pl, Ms1Rd, MstRd, MpRd),
-                               _tension_section_usage(NSd/NRd, -M2Sd_pl, Ms2Rd, MstRd, MpRd)) + u
+                    return [_tension_section_usage(NSd/NRd, M1Sd_pl, Ms1Rd, MstRd, MpRd) + u,
+                               _tension_section_usage(NSd/NRd, -M2Sd_pl, Ms2Rd, MstRd, MpRd) + u]
                 eq7_50 = NSd/NksRd+(M1Sd_pl-NSd*x)/(Ms1Rd*(1-NSd/Ne))+u
                 eq7_51 = NSd/NkpRd-2*NSd/NRd +(M1Sd_pl-NSd*x)/(MpRd*(1-NSd/Ne))+u
                 eq7_52 = NSd/NksRd-2*NSd/NRd+(M2Sd_pl+NSd*x)/(MstRd*(1-NSd/Ne))+u
                 eq7_53 = NSd/NkpRd+(M2Sd_pl+NSd*x)/(MpRd*(1-NSd/Ne))+u
-                #print(zstar, eq7_50, eq7_51,eq7_52,eq7_53,max([eq7_50, eq7_51,eq7_52,eq7_53]))
-                return max(eq7_50, eq7_51, eq7_52, eq7_53)
+                return [eq7_50, eq7_51, eq7_52, eq7_53]
             stf_pl_data['UF Plate side'] = _z_star_usage(iteration_min_uf_pl_side, NSd, -zt_axis+self._Stiffener.tf/2, zp_axis)
 
             # Lateral pressure   on stiffener side:
@@ -2350,13 +2364,13 @@ class AllStructure():
 
             def iteration_min_uf_stf_side(x):
                 if NSd < 0:
-                    return max(_tension_section_usage(NSd/NRd, -M1Sd_stf, Ms1Rd, MstRd, MpRd),
-                               _tension_section_usage(NSd/NRd, M2Sd_stf, Ms2Rd, MstRd, MpRd)) + u
+                    return [_tension_section_usage(NSd/NRd, -M1Sd_stf, Ms1Rd, MstRd, MpRd) + u,
+                               _tension_section_usage(NSd/NRd, M2Sd_stf, Ms2Rd, MstRd, MpRd) + u]
                 eq7_54 = NSd/NksRd-2*NSd/NRd +(M1Sd_stf+NSd*x)/(MstRd*(1-NSd/Ne))+u
                 eq7_55 = NSd/NkpRd+(M1Sd_stf+NSd*x)/(MpRd*(1-NSd/Ne))+u
                 eq7_56 = NSd/NksRd+(M2Sd_stf-NSd*x)/(Ms2Rd*(1-NSd/Ne))+u
                 eq7_57 = NSd/NkpRd-2*NSd/NRd+(M2Sd_stf-NSd*x)/(MpRd*(1-NSd/Ne))+u
-                return max(eq7_54, eq7_55, eq7_56, eq7_57)
+                return [eq7_54, eq7_55, eq7_56, eq7_57]
 
             stf_pl_data['UF Stiffener side'] = _z_star_usage(iteration_min_uf_stf_side, NSd, -zt_axis+self._Stiffener.tf/2, zp_axis)
 
@@ -2681,25 +2695,25 @@ class AllStructure():
             # #Lateral pressure on plate side:
             def iter_plate(zstar):
                 if NySd < 0:    # support and mid-span section, see _tension_section_usage; z* = 0
-                    return max(_tension_section_usage(NySd/NRd, M1Sd_pl, Ms1Rd, MstRd, MpRd),
-                               _tension_section_usage(NySd/NRd, -M2Sd_pl, Ms2Rd, MstRd, MpRd)) + u
+                    return [_tension_section_usage(NySd/NRd, M1Sd_pl, Ms1Rd, MstRd, MpRd) + u,
+                               _tension_section_usage(NySd/NRd, -M2Sd_pl, Ms2Rd, MstRd, MpRd) + u]
                 uf_7_48 = NySd/NksRd+(M1Sd_pl-NySd*zstar)/(Ms1Rd*(1-NySd/NE))+u
                 uf_7_49 = NySd/NkpRd-2*NySd/NRd +(M1Sd_pl-NySd*zstar)/(MpRd*(1-NySd/NE))+u
                 uf_7_50 = NySd/NksRd-2*NySd/NRd+(M2Sd_pl+NySd*zstar)/(MstRd*(1-NySd/NE))+u
                 uf_7_51 = NySd/NkpRd+(M2Sd_pl+NySd*zstar)/(MpRd*(1-NySd/NE))+u
-                return max([uf_7_48, uf_7_49, uf_7_50, uf_7_51])
+                return [uf_7_48, uf_7_49, uf_7_50, uf_7_51]
 
             girder_data['UF Cont. plate side'] = _z_star_usage(iter_plate, NySd, -zt_axis + self._Girder.tf / 2, zp_axis)
             #     Lateral pressure on girder side:
             def iter_girder(zstar):
                 if NySd < 0:
-                    return max(_tension_section_usage(NySd/NRd, -M1Sd_stf, Ms1Rd, MstRd, MpRd),
-                               _tension_section_usage(NySd/NRd, M2Sd_stf, Ms2Rd, MstRd, MpRd)) + u
+                    return [_tension_section_usage(NySd/NRd, -M1Sd_stf, Ms1Rd, MstRd, MpRd) + u,
+                               _tension_section_usage(NySd/NRd, M2Sd_stf, Ms2Rd, MstRd, MpRd) + u]
                 uf_7_52 = NySd/NksRd-2*NySd/NRd +(M1Sd_stf +NySd*zstar)/(MstRd*(1-NySd/NE))+u
                 uf_7_53 = NySd/NkpRd+(M1Sd_stf +NySd*zstar)/(MpRd*(1-NySd/NE))+u
                 uf_7_54 = NySd/NksRd+(M2Sd_stf-NySd*zstar)/(Ms2Rd*(1-NySd/NE))+u
                 uf_7_55 = NySd/NkpRd-2*NySd/NRd+(M2Sd_stf-NySd*zstar)/(MpRd*(1-NySd/NE))+u
-                return max([uf_7_52, uf_7_53 ,uf_7_54 ,uf_7_55])
+                return [uf_7_52, uf_7_53, uf_7_54, uf_7_55]
 
             girder_data['UF Cont. girder side'] = _z_star_usage(iter_girder, NySd, -zt_axis + self._Girder.tf / 2, zp_axis)
 

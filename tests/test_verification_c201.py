@@ -7,11 +7,13 @@ Expected values are hand formulas built from section properties computed here (s
 the package's section resistances combined by the elastic rule stated in the test (girders).
 '''
 import math
+import random
 import warnings
 
 import pytest
 
 from anybuckling import FlatStru
+from anybuckling.prescriptive import plates
 
 E, NU, FY, GAMMA_M = 210000.0, 0.3, 355.0, 1.15
 STIFFENED = 'Flat plate, stiffened'
@@ -475,3 +477,50 @@ def test_tension_continuous_girder_uses_z_star_zero(sy):
     expected = _continuous_tension_usage(data['NySd'] / data['NRd'], q * span ** 2 / 12, q * span ** 2 / 24,
                                          data['Ms1Rd'], data['Ms2Rd'], data['MstRd'], data['MpRd'])
     assert data['UF Cont. plate side'] == pytest.approx(expected, rel=1e-9)
+
+
+# Owner decision 2026-12-27 (b): in compression z* is the exact minimum of the maximum of the linear equations
+def test_least_maximum_of_linear_functions_is_not_above_a_dense_grid():
+    rng = random.Random(1)
+    for _ in range(200):
+        lines = [(rng.uniform(-1, 1), rng.uniform(-0.02, 0.02)) for _ in range(rng.randint(1, 4))]
+        lo, hi = -rng.uniform(1, 400), rng.uniform(1, 80)
+
+        def values(x):
+            return [a + b * x for a, b in lines]
+
+        grid = min(max(values(lo + (hi - lo) * i / 4000)) for i in range(4001))
+        exact = plates._least_maximum(values, lo, hi)
+        assert grid - 0.02 * (hi - lo) / 4000 <= exact <= grid + 1e-12
+
+
+def _codex_optimiser_case(sy2):
+    panel = _panel(s=941, t=27, l=1818, fy=315, gm=1.0, p=0.0648, stf=(208.3, 12.1, 98.6, 11.5, 'L'),
+                   pressure_side='both sides', min_lat_press_adj_span=0.0189,
+                   fabrication_method_stiffener='cold formed')
+    panel.set_stresses(pressure=0.0648, sigma_x1=127, sigma_x2=-110.7, sigma_y1=-129.2, sigma_y2=sy2, tau_xy=-82.8)
+    return panel
+
+
+def test_z_star_search_has_no_jump_between_nearly_identical_inputs():
+    # sigma_y2 just below zero: sigma_y in tension along the whole panel, compression side of sigma_x alone
+    structure = _codex_optimiser_case(-1e-5)._FlatStructure
+    data = structure.stiffened_panel(unstf_pl_data=structure.unstiffened_plate_buckling())
+    assert data['UF Stiffener side'] == pytest.approx(0.756137, rel=1e-5)     # also by a dense grid over z*
+    # the panel check adds the tensile side of sigma_x (z* = 0), and is continuous at sigma_y2 = 0
+    reported = [_codex_optimiser_case(sy2).get_buckling_results()['Stiffener']['Overpressure stiffener side']
+                for sy2 in (-1e-5, 1e-5)]
+    assert reported[0] == pytest.approx(reported[1], rel=1e-5)
+
+
+def test_z_star_search_is_stable_for_a_continuous_stiffener_with_reversing_stresses():
+    def uf(sy2):
+        panel = _panel(s=795, t=18.3, l=2284, fy=460, e=200000, p=0.0865, stf=(333.7, 8.9, 40.3, 24.6, 'L-bulb'),
+                       pressure_side='both sides', stf_dist_between_lateral_supp=1804,
+                       fabrication_method_stiffener='cold formed')
+        panel.set_stresses(pressure=0.0865, sigma_x1=251.8, sigma_x2=-239.4, sigma_y1=-89.6, sigma_y2=sy2,
+                           tau_xy=-75.2)
+        return panel.get_buckling_results()['Stiffener']['Overpressure plate side']
+
+    values = [uf(sy2) for sy2 in (-1e-2, -1e-3, -1e-6, 0.0, 1e-6, 1e-3)]
+    assert values == pytest.approx([values[0]] * len(values), rel=1e-4)
