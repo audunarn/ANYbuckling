@@ -301,7 +301,7 @@ def test_interaction_for_every_table_row(section, W, L, restrained):
     curves = {id(HEB200): 'bc', id(WELDED): 'bc', id(BOX): 'cc'}[id(s)]
     ny, nz = N / (ec3_chi(ly, curves[0]) * s.A * FY), N / (ec3_chi(lz, curves[1]) * s.A * FY)
     k = factors(s, W == 'pl', s.is_i and not restrained, ly, lz, ny, nz, .8, .4, .8)
-    if r.steps['chi LT'] < 1 and not s.is_i:          # a slender box: the larger of both tables
+    if not s.is_i and not restrained:                 # a box: the larger of both tables
         k = tuple(map(max, k, factors(s, W == 'pl', True, ly, lz, ny, nz, .8, .4, .8)))
     assert (r.steps['kyy'], r.steps['kyz'], r.steps['kzy'], r.steps['kzz']) == pytest.approx(k, rel=1e-6)
     lag_y, lag_z = r.steps['shear lag y'], r.steps['shear lag z']      # tested on their own below
@@ -328,8 +328,33 @@ def test_slender_box_uses_the_table_for_members_that_twist():
                 assert N <= -1e6
                 continue
             assert one.steps['kzy'] >= .6 * one.steps['kyy'] * (1 - 1e-12)
-    # below a slenderness of 0.2, lateral-torsional buckling may be ignored: 6.3.2.2(4)
-    assert run(BOX, L=2.0, N=-1e5, My=(3e4, 3e4)).steps['chi LT'] == 1
+    # also when lateral-torsional buckling does not reduce the resistance
+    r = run(MemberSection.welded_box(.90, .32, .045, .046), L=4.5, N=-25.4e6, My=(2.81e6, 2.81e6))
+    assert r.steps['chi LT'] == 1 and r.steps['kzy'] == pytest.approx(.949639, abs=1e-5)
+    assert 1.087923 <= r.uf < 1.09                    # the difference is shear lag
+
+
+def test_boxes_with_nearly_equal_inertias():
+    s, turned = (MemberSection.welded_box(.30, .285, tw, .015) for tw in (.01828799696002, .01828799696006))
+    assert run(s, L=30.0, My=(65e4, 65e4)).uf == pytest.approx(1.157157, abs=1e-4)
+    assert run(turned, L=30.0, Mz=(65e4, 65e4)).status == 'refused'
+    square = MemberSection.welded_box(.3, .3, .015, .015)
+    a, b = run(square, L=30.0, My=(65e4, 65e4)), run(square, L=30.0, Mz=(65e4, 65e4))
+    assert a.uf == b.uf and 'lateral-torsional buckling' not in a.checks
+
+
+def test_small_opposite_moment_with_bending_about_the_other_axis():
+    '''The web alone may carry the small moment only when the flanges have no other bending.'''
+    s = MemberSection.welded_i(.30, .34995, .016, .020)
+    assert run(s, L=10.0, My=(10000, -495), Mz=(0, 28e4), torsionally_restrained=True).uf >= 2.414
+    assert run(s, L=10.0, My=(10000, -495), torsionally_restrained=True).uf < .1
+    for section in (s, BOX):
+        for My, Mz in (((10000, -100), (0, 28e3)), ((10000, 10000), (28e3, -100)))[:1 if section.is_i else 2]:
+            r = run(section, L=10.0, My=My, Mz=Mz, torsionally_restrained=True)
+            assert r.status == 'refused' and any('opposite sign' in reason for reason in r.refusals)
+        # noise from an analysis does not count
+        a, b = (run(section, L=10.0, My=(10000, m), Mz=(0, 28e3), torsionally_restrained=True).uf for m in (0, -1e-3))
+        assert a == pytest.approx(b, rel=1e-5)
 
 
 @pytest.mark.parametrize('L', [1.0, 4.0, 10.0])

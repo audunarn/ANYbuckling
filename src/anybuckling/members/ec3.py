@@ -291,7 +291,7 @@ def _shear_lag(half_width, start, end, q, length):
     result = []
     for x, value in peaks:
         part = min([1.0] + [z for z in zeros if z > x]) - max([0.0] + [z for z in zeros if z < x])
-        if value == 0 or part <= 0:
+        if abs(value) <= 1e-6 or part <= 0:                 # so small a moment counts as zero
             continue
         k, beta = half_width / (part * length), 1.0
         if k > 0.7:
@@ -315,18 +315,14 @@ def _section_with_shear_lag(section, plastic, f, N, parts_y, parts_z):
 
     The whole section is reduced, also for the axial force. In a box, the area and both moduli fall at most by the lower
     of the factors. In an I-section, the modulus about z falls with the square of the flange width. A minor moment may
-    instead be carried by the webs alone, with no bending stress in the flanges.
+    instead be carried by the webs alone, with no bending stress in the flanges, when there is no other moment.
     '''
     def one(My, lag_y, minor_y, Mz, lag_z, minor_z):
         lag = min(lag_y, lag_z)
         cases = [_cross_section_factor(section, plastic, f, N, My, Mz / (lag if section.is_i else 1.0)) / lag]
-        web_y, web_z = (moment / (_web_resistance(section, axis, plastic) * f) for axis, moment in (('y', My), ('z', Mz)))
-        if minor_y:
-            cases.append(_cross_section_factor(section, plastic, f, N, 0.0, Mz) / lag_z + web_y)
-        if minor_z:
-            cases.append(_cross_section_factor(section, plastic, f, N, My, 0.0) / lag_y + web_z)
-        if minor_y and minor_z:
-            cases.append(N / (section.A * f) + web_y + web_z)
+        for axis, moment, minor, other in (('y', My, minor_y, Mz), ('z', Mz, minor_z, My)):
+            if minor and other == 0:
+                cases.append(N / (section.A * f) + moment / (_web_resistance(section, axis, plastic) * f))
         return min(cases)
     return max(one(*y, *z) for y in parts_y for z in parts_z)
 
@@ -410,7 +406,9 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         raise MemberInputError('s460 is only for steel S460, with a yield strength of 400 to 460 MPa')
     if load_height is not None:
         load_height = number(load_height, 'load_height [m]')
-    bends_sideways = not held and (s.is_i or (s.kind == 'welded box' and s.Iy > s.Iz * (1 + _CLOSE)))
+    # Only a box with four equal plates is known to have no weaker axis; nearly equal inertias count as the severe case
+    square = s.kind == 'welded box' and s.h == s.b and s.tw == s.tf
+    bends_sideways = not held and (s.is_i or (s.kind == 'welded box' and not square and s.Iy >= s.Iz * (1 - _CLOSE)))
     if qz != 0 and load_height is None and bends_sideways:
         raise MemberInputError('load_height is required with qz, because it changes the critical moment')
 
@@ -433,7 +431,7 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         refusals.append('A T-section is covered for axial force only')
     if s.kind == 'rolled I' and s.h / s.b > 1.2 and s.tf > 0.100:
         refusals.append('Table 6.2 gives no buckling curve for a rolled section with h/b > 1.2 and flanges above 100 mm')
-    if not held and s.kind in ('rolled I', 'welded I', 'welded box') and Mz_max > 0 and s.Iz > s.Iy * (1 + _CLOSE):
+    if not held and s.kind in ('rolled I', 'welded I', 'welded box') and not square and Mz_max > 0 and s.Iz >= s.Iy * (1 - _CLOSE):
         refusals.append('z is the strong axis of this section: lateral-torsional buckling is covered for My only')
     if qz != 0 and load_height is not None and abs(load_height) > s.h / 2:
         refusals.append('load_height is outside the section: a load on a separate part above or below is not covered')
@@ -449,6 +447,9 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     lag_y, lag_z = (min(factor for _, factor, minor in parts if not minor) for parts in (parts_y, parts_z))
     if s.is_i:
         lag_z = lag_y ** 2
+    if any(minor and factor < 0.5 and other > 0 for parts, other in ((parts_y, Mz_max), (parts_z, My_max)) for _, factor, minor in parts):
+        refusals.append('A small moment of opposite sign acts on a short part of the member, together with a moment about '
+                        'the other axis: shear lag is not covered for this case')
     planes = []                                             # web depth, web thickness, area of webs and of one flange
     compressed = plated and _flange_in_compression(s, N, (My1, My2), (Mz1, Mz2), qz, L, lag_y, lag_z)
     if compressed and (compression or My_max > 0):
@@ -531,9 +532,7 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         checks['beam-column (6.61)'] = worst + kyy * moment / (Wy * f1)
     elif compression and (My_max > 0 or Mz_max > 0):
         cy, cz = equivalent_moment_factor(My1, My2, middle), equivalent_moment_factor(Mz1, Mz2, (Mz1 + Mz2) / 2)
-        # A box that is slender enough for lateral-torsional buckling can also twist
-        susceptible = not held and (s.is_i or chi_lt < 1)
-        kyy, kyz, kzy, kzz = _interaction_factors(s, plastic, susceptible, (slenderness['y'], slenderness['z']),
+        kyy, kyz, kzy, kzz = _interaction_factors(s, plastic, not held, (slenderness['y'], slenderness['z']),
                                                   (usage['y'], usage['z']), (cy, cz, cy))
         steps.update({'Cmy': cy, 'Cmz': cz, 'kyy': kyy, 'kyz': kyz, 'kzy': kzy, 'kzz': kzz})
         my, mz = My_max / (chi_lt * Wy * f1), Mz_max / (Wz * f1)

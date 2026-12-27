@@ -40,7 +40,8 @@ Refused with a reason and without a usage factor: class 4 sections; T-sections i
 460 MPa; plates below 3 mm; buckling lengths outside 0.5 to 1.0 times the length (sway, supports between the ends);
 shear above half the plastic resistance; webs that need a shear buckling check; webs too
 thin to hold the compression flange in place; rolled sections outside Table 6.2;
-bending about z when z is the strong axis; a load height outside the section.
+bending about z when z is the strong axis; a load height outside the section; moments about both axes when one of them
+has a small part of opposite sign over a short length.
 
 Input that is malformed raises `MemberInputError`. So do sections outside the range in which the section constants are
 verified (the constructors say which), members shorter than 0.01 m or longer than 1000 m, buckling lengths outside 0.01 to 1000 m, and forces above 1e12.
@@ -60,21 +61,24 @@ not covered, and neither is the web at supports and other points where a force i
   tabulated factors.
 * For an I-section, the first term of (6.62) uses the more severe of buckling about z and torsional buckling.
 * Annex B has one table for members that can twist and one for those that cannot. I-sections use the first one unless
-  they are restrained. An unrestrained box uses the larger factor of both as soon as its slenderness for
-  lateral-torsional buckling is above 0.2, the limit in 6.3.2.2(4). Below that it uses the table for members that
-  cannot twist.
+  they are restrained. An unrestrained box always uses the larger factor of both, which is on the safe side for a box
+  with a high torsional stiffness.
+* Lateral-torsional buckling of a box is checked unless it is square with four equal plates, or clearly has its weaker
+  axis in the plane of bending.
 * Annex B has no row for round tubes. The factors for rectangular hollow sections are used, and the result says so. A tube
   has no axes of its own, so moments about y and z are checked in the direction where they are worst. With a distributed load and
   moments about both axes, Cm is 1.0.
 * Shear lag in I-sections and boxes uses the lower of the factors for hogging and sagging in Table 3.1, for both
   flanges. Each part of the member in which the moment keeps its sign is checked with its own largest moment and its
-  own length. A moment within 1e-12 of the largest one counts as zero. The length is not extended beyond an end,
+  own length. A part whose moment is below 1e-6 of the largest one is ignored,
+  and a diagram that comes within 1e-12 of zero counts as reaching it. The length is not extended beyond an end,
   because the neighbouring span is unknown. The factor is 1.0 when half the flange width is at most 1/50 of that length.
   The whole section is then reduced by the factor, also for the axial force, and by its square for bending of an
   I-section about z. This increases the usage factor at least as much as an exact reduction of the flanges, and most of
   all for short members with a large axial force. A moment below 5 % of the largest one in the member, in a part of its
   own, may instead be carried by the web alone, with the flanges in axial stress only. Otherwise a very small moment of
-  opposite sign at an end would give a very short part and a meaningless result.
+  opposite sign at an end would give a very short part and a meaningless result. This is not used when there is also a
+  moment about the other axis. The member is then refused if the factor for that part is below 0.5.
 * The rule for thin webs, (8.1) of EN 1993-1-5, applies when a flange is compressed. In tension with bending, this is
   judged from the bending stress increased for shear lag and the axial stress of the gross section. Members whose
   flanges are only just in tension may therefore be refused.
