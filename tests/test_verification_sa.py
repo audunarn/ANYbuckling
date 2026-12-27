@@ -1163,3 +1163,59 @@ def test_t1_mixed_imperfections_against_the_independent_follower():
             mixed += sum(np.count_nonzero(np.abs(energy.q0[~energy.global_]) > 0.5) >= 2 for _, energy in paths(panel, **basis))
             check_against_follower(panel, **basis)
     assert mixed >= 10
+
+
+class TwoFolds(S._LoadPath):
+    '''Review: residual (x^3 - 0.01 x + 0.04 - load, z - 1000 load, 0.001 w), turned by an orthogonal matrix.
+
+    3 x^2 = 0.01 gives folds at the loads 0.0403849002 and 0.0396150998.'''
+
+    def __init__(self, turn, step):
+        self.turn, self.config, self.kink, self.reduced = turn, S.S3SolverConfig(initial_load_step=step), None, False
+        self.size, self.offset = np.ones(3), np.zeros(3)
+        self.runtime = SimpleNamespace(modes=[SimpleNamespace(family='plate', label=name) for name in 'xzw'])
+
+    def equations(self, y, load, with_tangent=True):
+        x, z, w = self.turn.T @ y
+        residual = np.array([x ** 3 - 0.01 * x + 0.04 - load, z - 1000 * load, 0.001 * w])
+        tangent = self.turn @ np.diag([3 * x * x - 0.01, 1, 0.001]) @ self.turn.T
+        return self.turn @ residual, tangent, self.turn @ np.array([-1.0, -1000, 0]), max(abs(z), 0.04)
+
+    def tangent_rate(self, state, change):
+        return self.turn @ np.diag([6 * (self.turn.T @ state.y)[0] * (self.turn.T @ change[:-1])[0], 0, 0]) @ self.turn.T
+
+    def eigenvalue_rate(self, state, rate):
+        return float(state.vector @ self.tangent_rate(state, rate) @ state.vector)
+
+
+@pytest.mark.parametrize('turned', [False, True])
+@pytest.mark.parametrize('step', [0.5, 0.1, 0.05, 0.01])
+def test_t2_a_large_regular_displacement_does_not_hide_two_folds(step, turned):
+    turn = np.linalg.qr(np.random.default_rng(3).normal(size=(3, 3)))[0] if turned else np.eye(3)
+    start = min(np.roots([1, 0, -0.01, 0.04]).real)
+    result = S._follow_load_path(TwoFolds(turn, step), turn @ [start, 0, 0], 0.0, lambda state, load: load, 1.0,
+                                 dict(load_range=2.0, elastic_factor=None, yield_factor=1000.0))
+    assert result.kind == 'stability'
+    assert result.load == pytest.approx(0.04 + 2 * (0.01 / 3) ** 1.5, rel=1e-7)
+
+
+def test_t2_lowest_eigenvalue_does_not_depend_on_the_start_vector():
+    matrix = np.diag([0.05, 0.2] + [1.0] * 59)
+    for start in np.eye(61)[:3]:
+        value, vector, negative = S._lowest_eigenpair(matrix, start)
+        assert value == pytest.approx(0.05, rel=1e-5) and abs(vector[0]) > 0.999 and negative == 0
+
+
+def test_t2_derivative_of_the_tangent_stiffness():
+    '''Against central differences of the tangent stiffness, S3 with all families, below and above local buckling.'''
+    panel, config = FOLDS[0][0], S.S3SolverConfig(auto_mode_count=False)
+    properties = S.build_section_properties(panel)
+    runtime = S._build_ritz_runtime(panel, S.build_ritz_modes(panel, properties, config), config)
+    slope = S._global_longitudinal_stiffness(panel, properties, config, runtime.modes)
+    path = S._LoadPath(runtime, config, slope, 0.4)
+    r = np.random.default_rng(1)
+    for path.reduced, load in ((False, 0.3), (True, 0.7)):
+        y, change, h = r.normal(size=len(slope)), np.append(r.normal(size=len(slope)), 0.6), 1e-5
+        plus, minus = [path.equations(y + s * change[:-1], load + s * change[-1])[1] for s in (h, -h)]
+        rate = path.tangent_rate(path.state(y, load, None, None), change)
+        assert np.abs((plus - minus) / 2 / h - rate).max() <= 1e-6 * np.abs(rate).max()

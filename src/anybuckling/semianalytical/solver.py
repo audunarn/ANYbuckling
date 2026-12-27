@@ -5560,7 +5560,7 @@ def _refine_failure_load(
 ) -> float:
     """Return the load at which ``evaluate(load)`` reaches ``limit``.
 
-    ``lower`` is a passing and ``upper`` a failing load of one certified step,
+    ``lower`` is a passing and ``upper`` a failing load of one checked step,
     between which the ratio is continuous.  Bracketed secant (Illinois).  An
     infinite ratio (a column moment beyond its elastic load) has no slope and
     is bisected.
@@ -5762,14 +5762,20 @@ def _is_positive_definite(matrix: np.ndarray) -> bool:
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Load path.  The equilibrium path is followed from the unloaded (pressure) state to the first of yield, limit point
-# (fold) and loss of stability at a bifurcation.  Every step between two states is certified, see
-# :func:`_certified_segment`, so that a limit point between them is not passed unseen.
+# (fold) and loss of stability at a bifurcation.  Every step between two states is checked, see
+# :func:`_checked_segment`, so that a limit point between them is not passed unseen.
 # ---------------------------------------------------------------------------------------------------------------------
 
 # A step is accepted when the cubic through both ends meets the equilibrium half-way within this part of the step ...
 PATH_MIDPOINT_TOLERANCE = 0.03
-# ... and Newton contracts from there by at least this factor (affine invariant Newton-Kantorovich test).
-PATH_CONTRACTION_LIMIT = 0.25
+# ... and the Newton correction from there changes the tangent stiffness by at most this part of itself, in every
+# direction (affine invariant Newton-Kantorovich test: the next correction is then at most half of it).
+PATH_STIFFNESS_CHANGE = 0.5
+# Eigenvalues of the tangent stiffness are followed when they are below that of the unloaded flat panel, which is 1.
+PATH_SOFT_EIGENVALUE = 1.0
+# The Newton tolerance is relative to the largest term of all equations.  Steps along the arc are taken where one
+# direction is soft; it needs a smaller residual for the same accuracy.
+ARC_TOLERANCE_FACTOR = 1.0e-4
 # Smallest arc length relative to the size of the state.
 PATH_MIN_ARC = 1.0e-7
 PATH_MAX_STEPS = 3000
@@ -5785,9 +5791,27 @@ class _PathState:
     load: float
     tangent: np.ndarray
     load_gradient: np.ndarray
-    lowest: float
-    vector: np.ndarray
-    negative: int
+    near: np.ndarray | None = None
+    load_rate: np.ndarray | None = None
+    stiffness_load_rate: np.ndarray | None = None
+
+    @cached_property
+    def negative(self) -> int:
+        """Number of eigenvalues of the tangent stiffness that are not positive."""
+
+        return 0 if _is_positive_definite(self.tangent) else self._lowest_pair[2]
+
+    @cached_property
+    def _lowest_pair(self) -> tuple[float, np.ndarray, int]:
+        return _lowest_eigenpair(self.tangent, self.near)
+
+    @property
+    def lowest(self) -> float:
+        return self._lowest_pair[0]
+
+    @property
+    def vector(self) -> np.ndarray:
+        return self._lowest_pair[1]
 
 
 @dataclass
@@ -5961,10 +5985,11 @@ class _LoadPath:
         current = True
         last = math.inf
         inverse = None
+        tolerance = self.config.newton_tolerance * (1.0 if direction is None else ARC_TOLERANCE_FACTOR)
         for _ in range(self.config.newton_max_iterations):
             if not math.isfinite(magnitude):
                 return None
-            if float(np.abs(residual).max()) <= self.config.newton_tolerance * magnitude:
+            if float(np.abs(residual).max()) <= tolerance * magnitude:
                 for _ in range(polish):
                     if inverse is None:
                         try:
@@ -6008,38 +6033,54 @@ class _LoadPath:
     def state(
         self, y: np.ndarray, load: float, tangent: np.ndarray, load_gradient: np.ndarray, near: np.ndarray | None = None
     ) -> _PathState:
-        lowest, vector, negative = _lowest_eigenpair(tangent, near)
-        return _PathState(y, load, tangent, load_gradient, lowest, vector, negative)
+        return _PathState(y, load, tangent, load_gradient, near)
 
     def rate(self, state: _PathState, direction: np.ndarray | None) -> np.ndarray | None:
         """Return the path tangent ``dx/ds`` with ``direction . dx/ds = 1`` (None: load as parameter)."""
 
         try:
             if direction is None:
-                return np.append(np.linalg.solve(state.tangent, -state.load_gradient), 1.0)
+                if state.load_rate is None:
+                    state.load_rate = np.append(np.linalg.solve(state.tangent, -state.load_gradient), 1.0)
+                return state.load_rate
             unit = np.zeros(len(state.y) + 1)
             unit[-1] = 1.0
             return np.linalg.solve(_bordered(state.tangent, state.load_gradient, direction), unit)
         except np.linalg.LinAlgError:
             return None
 
-    def eigenvalue_rate(self, state: _PathState, rate: np.ndarray) -> float:
-        """Return the derivative of the lowest eigenvalue along the path."""
+    def tangent_rate(self, state: _PathState, change: np.ndarray) -> np.ndarray:
+        """Return the derivative of the tangent stiffness for a change of the amplitudes and the load."""
 
-        v = state.vector
+        if change is state.load_rate:
+            if state.stiffness_load_rate is None:
+                state.stiffness_load_rate = self._tangent_rate(state, change)
+            return state.stiffness_load_rate
+        return self._tangent_rate(state, change)
+
+    def _tangent_rate(self, state: _PathState, change: np.ndarray) -> np.ndarray:
         _, stiffness_rate = self._stiffness(state.load)
-        value = float(rate[-1]) * float(v @ (stiffness_rate * v) - v @ (self.geometric @ v))
-        shape, change = v * self.size, rate[:-1] * self.size
+        load_change, shape = float(change[-1]), change[:-1] * self.size
         field = self.runtime.membrane
         if field is None:
             q = state.y * self.size
-            return value + float(np.sum(6.0 * self.runtime.nonlinear * q * change * shape * shape))
-        gradients = _coupling_gradients(field, (state.y + self.offset) * self.size)
-        shape_gradients = _coupling_gradients(field, shape)
-        return value + float(
-            8.0 * (shape_gradients @ change) @ _energy_product(field, gradients @ shape)
-            + 4.0 * (gradients @ change) @ _energy_product(field, shape_gradients @ shape)
-        )
+            result = np.diag(6.0 * self.runtime.nonlinear * q * shape * self.size**2)
+        else:
+            gradients = _coupling_gradients(field, (state.y + self.offset) * self.size)
+            shape_gradients = _coupling_gradients(field, shape)
+            product = 4.0 * shape_gradients.T @ _energy_product(field, gradients)
+            weighted = _energy_product(field, 2.0 * (gradients @ shape))
+            result = product + product.T + 2.0 * _weighted_coupling(field, weighted)
+            result *= self.size[:, None]
+            result *= self.size[None, :]
+        result -= load_change * self.geometric
+        result.flat[:: len(shape) + 1] += load_change * stiffness_rate
+        return result
+
+    def eigenvalue_rate(self, state: _PathState, rate: np.ndarray) -> float:
+        """Return the derivative of the lowest eigenvalue along the path."""
+
+        return float(state.vector @ (self.tangent_rate(state, rate) @ state.vector))
 
 
 def _bordered(tangent: np.ndarray, load_gradient: np.ndarray, direction: np.ndarray) -> np.ndarray:
@@ -6055,6 +6096,9 @@ def _lowest_eigenpair(matrix: np.ndarray, near: np.ndarray | None = None) -> tup
     """Return the lowest eigenvalue, its vector and the number of eigenvalues that are not positive.
 
     Large positive definite matrices use inverse iteration from ``near``.
+    That can end at another eigenvalue, so the count of eigenvalues below the
+    result is checked: a Cholesky factor of ``matrix - shift I`` exists only
+    when all of them are above ``shift``.  Otherwise all are computed.
     """
 
     if near is not None and len(matrix) > 60:
@@ -6069,14 +6113,53 @@ def _lowest_eigenpair(matrix: np.ndarray, near: np.ndarray | None = None) -> tup
                 vector = cho_solve(factor, vector, check_finite=False)
                 vector /= math.sqrt(float(vector @ vector))
                 new = float(vector @ (matrix @ vector))
-                if abs(new - value) <= 0.02 * new:
-                    return new, vector, 0
+                if abs(new - value) <= 1.0e-6 * new:
+                    shifted = matrix.copy()
+                    shifted.flat[:: len(matrix) + 1] -= new * (1.0 - 1.0e-5)
+                    if _is_positive_definite(shifted):
+                        return new, vector, 0
+                    break
                 value = new
     values, vectors = np.linalg.eigh(matrix)
     return float(values[0]), vectors[:, 0], int(np.count_nonzero(values <= 0.0))
 
 
-def _certified_segment(
+def _stays_stable(state: _PathState, rate: np.ndarray, distance: float) -> bool:
+    """Return whether the tangent stiffness of a stable state stays positive definite within ``distance``.
+
+    ``rate`` is the derivative of the stiffness along the path, which is
+    extrapolated linearly.  Only directions that are softer than the unloaded
+    flat panel are followed (``PATH_SOFT_EIGENVALUE``), all of them together:
+    the stiffness of others grows with the square of the deflection, and a
+    straight line through it would reach zero without a loss of stability.
+    """
+
+    if _is_positive_definite(state.tangent + distance * rate):
+        return True
+    values, vectors = np.linalg.eigh(state.tangent)
+    soft = values < PATH_SOFT_EIGENVALUE
+    vectors = vectors[:, soft]
+    return _is_positive_definite(np.diag(values[soft]) + distance * vectors.T @ rate @ vectors)
+
+
+def _correction_is_small(tangent: np.ndarray, corrected: np.ndarray, inverse: np.ndarray, stable: bool) -> bool:
+    """Return whether a Newton correction changes the tangent stiffness by a small part of itself.
+
+    ``tangent`` and ``corrected`` belong to the states before and after the
+    correction.  Every direction counts for itself: a large regular
+    displacement does not hide a small one.  Where the stiffness is not
+    positive definite the inverse of the bordered matrix takes its place.
+    """
+
+    change = corrected - tangent
+    if stable:
+        limit = PATH_STIFFNESS_CHANGE * tangent
+        return _is_positive_definite(limit - change) and _is_positive_definite(limit + change)
+    count = len(tangent)
+    return float(np.linalg.norm(inverse[:count, :count] @ change, 2)) <= PATH_STIFFNESS_CHANGE
+
+
+def _checked_segment(
     path: _LoadPath,
     start: _PathState,
     start_rate: np.ndarray,
@@ -6084,24 +6167,36 @@ def _certified_segment(
     direction: np.ndarray | None,
     length: float,
 ) -> tuple[_Segment, _PathState] | None:
-    """Return the segment between two states when the path between them is certain, or None.
+    """Return the segment between two states when they belong to the same branch, or None.
 
-    Two converged states may lie on different branches with a limit point
+    Two converged states may lie on different branches with limit points
     between them.  The segment is accepted when
 
     * the cubic through both states and their tangents meets the equilibrium
       half-way: the Newton correction there is below
-      ``PATH_MIDPOINT_TOLERANCE`` of the step and the next one contracts by
-      ``PATH_CONTRACTION_LIMIT``, so that the state half-way is on the same
-      branch as both ends;
-    * the lowest eigenvalue of the tangent stiffness does not extrapolate to
-      zero, from either end or from the middle, within the half next to it.
-      Towards a limit point it falls with the root of the distance in load,
+      ``PATH_MIDPOINT_TOLERANCE`` of the step;
+    * that correction changes the tangent stiffness by at most
+      ``PATH_STIFFNESS_CHANGE`` of itself in every direction.  A jump of one
+      amplitude shows here, however large the displacement of the others is;
+    * the tangent stiffness is positive definite at the end and half-way, and
+      none of its eigenvalues below that of the unloaded flat panel
+      extrapolates to zero, from either end or from the middle, within the
+      whole step (constant load) or the half next to it (arc).  Towards a
+      limit point an eigenvalue falls with the root of the distance in load,
       and linearly with the distance along the path.
+
+    This is a check at three points of the step with first derivatives, not a
+    proof for every nonlinear system.  Not checked: the path between these
+    points where all of them agree (a pair of limit points within a small part
+    of the step, without an effect on the stiffness, its derivative and the
+    equilibrium at the ends and half-way), and eigenvalues that start above
+    that of the unloaded panel and fall below zero and back within one step.
+    After a critical point in an arc step (one negative eigenvalue) only the
+    part before it is followed; the point itself is located separately.
     """
 
     end_rate = path.rate(end, direction)
-    if end_rate is None:
+    if end_rate is None or (direction is None and end.negative):
         return None
     line = np.zeros(len(start.y) + 1)
     if direction is None:
@@ -6120,26 +6215,24 @@ def _certified_segment(
     first_size = math.sqrt(float(first[:-1] @ first[:-1]) + (weight * float(first[-1])) ** 2)
     if first_size > PATH_MIDPOINT_TOLERANCE * distance:
         return None
-    if first_size > 1.0e-3 * distance:
-        residual, *_ = path.equations(middle[:-1] + first[:-1], float(middle[-1] + first[-1]), False)
-        second = inverse @ np.append(-residual, 0.0)
-        second_size = math.sqrt(float(second[:-1] @ second[:-1]) + (weight * float(second[-1])) ** 2)
-        if second_size > PATH_CONTRACTION_LIMIT * first_size:
-            return None
-    between = path.state(middle[:-1], float(middle[-1]), tangent, load_gradient, end.vector)
-    if direction is None and (between.negative or end.negative):
+    between = path.state(middle[:-1], float(middle[-1]), tangent, load_gradient)
+    if direction is None and between.negative:
         return None
-    middle_rate = inverse[:, -1]
-    reach = 1.0 if direction is None else 0.5
+    corrected = path.equations(middle[:-1] + first[:-1], float(middle[-1] + first[-1]))[1]
+    if not _correction_is_small(tangent, corrected, inverse, not between.negative):
+        return None
+    reach = length if direction is None else 0.5 * length
     if not start.negative and not between.negative:
-        fall = -path.eigenvalue_rate(start, start_rate) * length * reach
-        if fall > start.lowest:
+        if not _stays_stable(start, path.tangent_rate(start, start_rate), reach):
             return None
-        change = path.eigenvalue_rate(between, middle_rate) * length * reach
-        if change > between.lowest or (-change > between.lowest and not end.negative):
+        middle_rate = path.tangent_rate(between, inverse[:, -1])
+        if not _stays_stable(between, middle_rate, -reach):
             return None
-        if not end.negative and path.eigenvalue_rate(end, end_rate) * length * reach > end.lowest:
-            return None
+        if not end.negative:
+            if not _stays_stable(between, middle_rate, reach):
+                return None
+            if not _stays_stable(end, path.tangent_rate(end, end_rate), -reach):
+                return None
     return segment, between
 
 
@@ -6176,7 +6269,7 @@ def _follow_load_path(
     """Follow the path from zero load to the first failure.
 
     ``yield_ratio(amplitudes, load)`` fails at ``limit``.  Steps are taken at
-    constant load first and along the arc when such a step is not certified
+    constant load first and along the arc when such a step is not accepted
     (near a limit point or a change of the buckled shape).  Without failure
     up to ``stop`` the kind is ``passed``.
     """
@@ -6216,7 +6309,7 @@ def _follow_load_path(
         if path.kink is not None and not path.reduced and state.load >= path.kink * (1.0 - 1.0e-12):
             path.reduced = True
             fresh = path.equations(state.y, state.load)
-            state = path.state(state.y, state.load, fresh[1], fresh[2], state.vector)
+            state = path.state(state.y, state.load, fresh[1], fresh[2])
         barrier = end_load if path.kink is None or path.reduced else min(end_load, path.kink)
         allowed = _next_load_step(step, state.load, reference)
         segment = None
@@ -6228,10 +6321,10 @@ def _follow_load_path(
             length = target - state.load
             found = None if rate is None else path.solve(state.y + length * rate[:-1], target)
             if found is not None:
-                certified = _certified_segment(
-                    path, state, rate, path.state(*found, state.vector), None, length
+                checked = _checked_segment(
+                    path, state, rate, path.state(*found), None, length
                 )
-                segment = None if certified is None else certified[0]
+                segment = None if checked is None else checked[0]
             if segment is None:
                 result.rejected += 1
                 if rate is None:
@@ -6258,16 +6351,16 @@ def _follow_load_path(
             direction = metric * unit
             guess = np.append(state.y, state.load) + arc * unit
             found = path.solve(guess[:-1], float(guess[-1]), direction)
-            certified = None
+            checked = None
             if found is not None:
-                end = path.state(*found, state.vector)
+                end = path.state(*found)
                 if end.negative <= 1:
-                    certified = _certified_segment(path, state, unit, end, direction, arc)
-            if certified is None:
+                    checked = _checked_segment(path, state, unit, end, direction, arc)
+            if checked is None:
                 result.rejected += 1
                 arc *= 0.5
                 continue
-            segment, between = certified
+            segment, between = checked
             top = segment.load_maximum()
             if top is not None or segment.end.negative or between.negative:
                 outcome = _critical_point(path, segment, top)
@@ -6331,7 +6424,7 @@ def _follow_load_path(
 def _segment_to_load(
     path: _LoadPath, segment: _Segment, load: float, end: _PathState | None = None
 ) -> _Segment | None:
-    """Return the part of a certified segment up to a load."""
+    """Return the part of a checked segment up to a load."""
 
     if end is None:
         top = segment.load_maximum()
@@ -6342,7 +6435,7 @@ def _segment_to_load(
         found = path.solve(segment.point(0.5 * (low + high))[:-1], load)
         if found is None:
             return None
-        end = path.state(*found, segment.start.vector)
+        end = path.state(*found)
         if end.negative:
             return None
     length = float(segment.direction @ np.append(end.y - segment.start.y, end.load - segment.start.load))
@@ -6395,14 +6488,15 @@ def _critical_point(
             high = base + (top or 0.0)
         else:
             return state, "limit-point"
-    good, bad = None, None
+    good, bad, near = None, None, None
     for _ in range(60):
         middle = 0.5 * (low + high)
         point = segment.point(middle)
         found = path.solve(point[:-1], float(point[-1]), segment.direction)
         if found is None:
             return None
-        state = path.state(*found)
+        state = path.state(*found, near)
+        near = state.vector
         if state.negative > 1:
             return None
         if state.negative:
