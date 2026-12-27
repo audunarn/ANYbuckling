@@ -2925,13 +2925,13 @@ def _membrane_energy_matrix(
 def _stress_grid_fractions(configured: Sequence[float], highest_harmonic: int) -> np.ndarray:
     """Return stress-check stations that resolve ``cos(p pi x / a)`` up to ``p``.
 
-    Four stations per wave length of the highest harmonic, so that the peaks
-    of all shorter combinations are met within about 0.4 % of the first-yield
-    load.  The configured stations are always kept, so the finer grid can only
+    Four stations per wave length of the highest harmonic and at least 16
+    intervals, so that the peaks of all shorter combinations are met within
+    about 0.4 % of the first-yield load.  The configured stations are always kept, so the finer grid can only
     raise the stress maximum.
     """
 
-    intervals = 8 * max(1, math.ceil(2 * highest_harmonic / 8))
+    intervals = 8 * max(2, math.ceil(2 * highest_harmonic / 8))
     stations = [index / intervals for index in range(intervals + 1)]
     return np.asarray(sorted(set(stations) | {float(value) for value in configured}))
 
