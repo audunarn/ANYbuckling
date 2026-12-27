@@ -556,3 +556,21 @@ def test_r5_change_of_basis_is_small(slenderness):
         below, above = [solve(u3(1600, 800, 800 / (slenderness * f), **load)).ultimate_usage_factor
                         for f in (1 - 1e-6, 1 + 1e-6)]
         assert above == pytest.approx(below, rel=5e-3)
+
+
+@pytest.mark.parametrize('stf, sx', [(('T-bar', 300, 14, 250, 20), 1.0), (('T-bar', 300, 14, 250, 20), -1.0),
+                                     (('Flatbar', 180, 13, 0, 0), -1.0)])
+@pytest.mark.parametrize('end', ['Cont', 'Sniped'])
+def test_r6_small_loads_give_the_same_capacity(stf, sx, end):
+    '''The usage factor is proportional to the applied load; it is not replaced by the elastic capacity.'''
+    factors = [solve(s3(3000, 600, 14, stf, sx=load * sx, end=end)).ultimate_usage_factor / load
+               for load in (0.01, 1.0, 100.0)]
+    assert max(factors) <= min(factors) * (1 + 2e-3)
+    if end == 'Sniped':
+        panel = s3(3000, 600, 14, stf, sx=sx, end=end)
+        assert factors[1] >= section(panel).area / section(panel).plate / 355 * (1 - 1e-3)
+
+
+def test_r6_small_loads_on_an_unstiffened_plate():
+    factors = [solve(u3(2000, 700, 12, sx=load)).ultimate_usage_factor / load for load in (0.01, 1.0, 100.0)]
+    assert max(factors) <= min(factors) * (1 + 2e-3)

@@ -5329,31 +5329,48 @@ GLOBAL_STABILITY_FAMILIES = ("global", "global-cylindrical")
 LOAD_STEP_ELASTIC_FRACTION = 0.2
 LOAD_STEP_GROWTH_FRACTION = 0.1
 DEEP_POSTBUCKLING_RATIO = 4.0
+SMALL_LOAD_YIELD_FACTOR = 20.0
 FAILURE_LOAD_TOLERANCE = 2.0e-4
 
 
 def _path_reference(
     panel: S3PanelInput | U3PanelInput,
     elastic_factor: float | None,
+    config: S3SolverConfig,
 ) -> dict[str, Any]:
-    """Return the local elastic factor and whether the path goes far beyond it.
+    """Return the load factors that set the step size and the range of the path.
 
     ``deep`` marks plating whose nominal yield factor exceeds
     ``DEEP_POSTBUCKLING_RATIO`` times the local elastic factor (plate
     slenderness above 2).  Both quantities scale with the inverse of the
-    applied load, so the flag is a panel property.
+    applied load, so the flag is a panel property.  ``small_load`` marks applied
+    loads so small that the configured steps do not reach yield in a
+    reasonable number.  ``load_range`` ends beyond yield of the plate.
     """
 
-    if elastic_factor is None or elastic_factor <= EPS:
-        return {"elastic_factor": None, "deep": False}
-    nominal = max(
+    nominal = _stress_von_mises(
+        panel.axial_stress, panel.mean_transverse_stress, panel.shear_stress
+    )
+    largest = max(
         _stress_von_mises(axial, transverse, panel.shear_stress)
         for axial in _axial_edge_stresses(panel)
         for transverse in (panel.transverse_stress_1, panel.transverse_stress_2)
     )
+    yield_factor = panel.yield_stress_plate / max(largest, EPS)
+    if elastic_factor is not None and elastic_factor <= EPS:
+        elastic_factor = None
     return {
         "elastic_factor": elastic_factor,
-        "deep": panel.yield_stress_plate > DEEP_POSTBUCKLING_RATIO * elastic_factor * nominal,
+        "yield_factor": yield_factor,
+        "deep": elastic_factor is not None and yield_factor > DEEP_POSTBUCKLING_RATIO * elastic_factor,
+        "small_load": yield_factor > SMALL_LOAD_YIELD_FACTOR,
+        # The von Mises stress is convex, so its peak is not below the value of
+        # the mean membrane stresses, which are the applied ones: yield is
+        # reached before the mean stress yields.
+        "load_range": max(
+            config.max_load_factor,
+            1.01 * panel.yield_stress_plate / nominal if nominal > EPS else 0.0,
+        ),
     }
 
 
@@ -5368,14 +5385,17 @@ def _next_load_step(
     A step that is large compared with the elastic factor starts Newton beyond
     the bifurcation, where it finds the unstable, nearly flat branch.  Slender
     plating (``deep``) can jump between buckling modes, so its steps are taken
-    from the panel alone: the path is then the same for every load level.
+    from the panel alone: the path is then the same for every load level.  So
+    are the steps for a small applied load.
     """
 
-    elastic_factor = reference["elastic_factor"]
-    if elastic_factor is None:
+    if reference["elastic_factor"] is None and not reference["small_load"]:
         return current_step
-    limit = max(LOAD_STEP_ELASTIC_FRACTION * elastic_factor, LOAD_STEP_GROWTH_FRACTION * load_factor)
-    if reference["deep"] and cutbacks == 0:
+    scale = min(
+        value for value in (reference["elastic_factor"], reference["yield_factor"]) if value is not None
+    )
+    limit = max(LOAD_STEP_ELASTIC_FRACTION * scale, LOAD_STEP_GROWTH_FRACTION * load_factor)
+    if (reference["deep"] or reference["small_load"]) and cutbacks == 0:
         return limit
     return min(current_step, limit)
 
@@ -5461,6 +5481,9 @@ def _solve_stable_equilibrium(
         stable = solve_equilibrium_amplitudes(panel, modes, load_factor, minimum, config, runtime)
         if stable[1] and _is_stable_state(runtime, stable[0], load_factor):
             return stable
+    if all(mode.family not in GLOBAL_STABILITY_FAMILIES for mode in modes):
+        # A plate always has a stable state, so none was found numerically.
+        return list(previous_amplitudes), False, iterations
     return amplitudes, converged, iterations
 
 
@@ -7114,7 +7137,7 @@ def _solve_s3_path(
     )
     s3_major_yield_limit = _s3_major_yield_utilization_limit(config)
     path_reference = _path_reference(
-        panel, _optional_float(buckling["elastic_global_coupling"]["local_reference_factor"])
+        panel, _optional_float(buckling["elastic_global_coupling"]["local_reference_factor"]), config
     )
 
     previous_load = 0.0
@@ -7138,9 +7161,9 @@ def _solve_s3_path(
     )
     cutback_factor = min(max(config.load_step_cutback, EPS), 0.95)
 
-    while previous_load < config.max_load_factor - EPS:
+    while previous_load < path_reference["load_range"] * (1.0 - 1.0e-9):
         step = _next_load_step(current_step, previous_load, path_reference, cutbacks)
-        load_factor = min(previous_load + step, config.max_load_factor)
+        load_factor = min(previous_load + step, path_reference["load_range"])
         attempted_step = load_factor - previous_load
         local_global_coupling = local_global_stiffness_scale(panel, modes, amplitudes, load_factor, config)
         if local_global_coupling["scale"] < 1.0:
@@ -7424,7 +7447,7 @@ def _solve_s3_path(
         previous_load = load_factor
         previous_yield = final_yield["max"]
         if config.use_accelerated_s3_continuation or previous_load >= 2.0:
-            current_step = min(current_step * config.load_step_growth, config.max_load_step)
+            current_step = min(current_step * config.load_step_growth, max(config.max_load_step, step))
 
     continuation = _continuation_summary(
         accepted_steps,
@@ -7439,22 +7462,12 @@ def _solve_s3_path(
     continuation["refinement_steps"] = refinement_steps
 
     ultimate_capacity_factor = yield_capacity_factor
-    if ultimate_capacity_factor is None:
-        if global_elastic_cutoff_factor is not None:
-            ultimate_capacity_factor = global_elastic_cutoff_factor
-            collapse_state = "global-elastic-cutoff"
-        if column_factor is not None and (
-            ultimate_capacity_factor is None or column_factor < ultimate_capacity_factor
-        ):
-            ultimate_capacity_factor = column_factor
-            collapse_state = "stiffener-column-cutoff"
-
     if ultimate_capacity_factor is None or ultimate_capacity_factor <= EPS:
         return _attach_reliability(
             _invalid_result(
                 "no-collapse-within-load-range",
                 {
-                    "max_load_factor": config.max_load_factor,
+                    "max_load_factor": path_reference["load_range"],
                     "buckling": buckling,
                     "yield_utilization": final_yield,
                 },
@@ -7774,7 +7787,7 @@ def _solve_u3_path(
 
     buckling = elastic_u3_buckling_factors(panel, modes, config)
     buckling_factor = buckling["critical_factor"]
-    path_reference = _path_reference(panel, _optional_float(buckling_factor))
+    path_reference = _path_reference(panel, _optional_float(buckling_factor), config)
     elastic_buckling_usage = None if buckling_factor is None else 1.0 / max(buckling_factor, EPS)
 
     previous_load = 0.0
@@ -7795,9 +7808,9 @@ def _solve_u3_path(
     )
     cutback_factor = min(max(config.load_step_cutback, EPS), 0.95)
 
-    while previous_load < config.max_load_factor - EPS:
+    while previous_load < path_reference["load_range"] * (1.0 - 1.0e-9):
         step = _next_load_step(current_step, previous_load, path_reference, cutbacks)
-        load_factor = min(previous_load + step, config.max_load_factor)
+        load_factor = min(previous_load + step, path_reference["load_range"])
         attempted_step = load_factor - previous_load
         trial_amplitudes, converged, iterations = _solve_stable_equilibrium(
             panel,
@@ -7894,7 +7907,7 @@ def _solve_u3_path(
         previous_load = load_factor
         previous_yield = final_yield["max"]
         if previous_load >= 2.0:
-            current_step = min(current_step * config.load_step_growth, config.max_load_step)
+            current_step = min(current_step * config.load_step_growth, max(config.max_load_step, step))
 
     continuation = _continuation_summary(
         accepted_steps,
@@ -7912,7 +7925,7 @@ def _solve_u3_path(
             _invalid_u3_result(
                 "no-collapse-within-load-range",
                 {
-                    "max_load_factor": config.max_load_factor,
+                    "max_load_factor": path_reference["load_range"],
                     "buckling": buckling,
                     "yield_utilization": final_yield,
                 },
