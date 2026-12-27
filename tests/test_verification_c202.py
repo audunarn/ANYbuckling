@@ -685,7 +685,9 @@ def test_r1_non_finite_input_is_refused(domain, value):
     core = c._CylinderMain
     before = core.get_utilization_factors()
     shell = ['_radius', '_thk', '_dist_between_rings', '_tot_cyl_length', '_k_factor']
-    targets = [(core, name) for name in LOADS + INPUTS] + [(core._Shell, name) for name in shell]
+    # The panel spacing is not used for a complete cylinder, see test_r2_unused_panel_spacing_...
+    own = [name for name in LOADS + INPUTS if not (domain in FULL and name == '_panel_spacing')]
+    targets = [(core, name) for name in own] + [(core._Shell, name) for name in shell]
     if domain == CONE:
         targets += [(core, name) for name in CONE_FORCES]
         targets += [(core._Shell, name) for name in ('_cone_r1', '_cone_r2', '_cone_length', '_cone_alpha')]
@@ -788,3 +790,22 @@ def test_v21_message_states_an_upper_limit():
     # (3.10.5): ef/tw = 45/10 = 4.5, limit rf Aw/(3 h Af) = 1734*2400/(3*240*1600) = 3.6125
     assert res['Stiffener check']['ring stiffener'] is False
     assert 'ef/tw <= 3.6' in res['Stiffener check detailed']['ring stiffener']
+
+
+@pytest.mark.parametrize('geometry', FULL)
+def test_r2_unused_panel_spacing_of_a_complete_cylinder_may_be_nan(geometry):
+    '''ANYstructure's optimiser fills the panel spacing it does not use with nan (create_new_cylinder_obj).'''
+    def results(spacing):
+        cyl = build(geometry)
+        cyl.set_stresses(sasd=-30, psd=-0.05)
+        cyl._CylinderMain.panel_spacing = spacing
+        return repr(cyl._CylinderMain.get_utilization_factors())
+    assert results(math.nan) == results(0.7)
+
+
+def test_r2_panel_spacing_of_a_curved_panel_must_be_finite():
+    cyl = build(PANEL[0])
+    cyl.set_stresses(sasd=-30, psd=-0.05)
+    cyl._CylinderMain.panel_spacing = math.nan
+    with pytest.raises(ValueError, match='panel_spacing'):
+        cyl._CylinderMain.get_utilization_factors()

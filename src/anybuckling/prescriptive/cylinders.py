@@ -463,7 +463,11 @@ class CylinderAndCurvedPlate():
         Raises ValueError if a load, material or geometry value is nan or infinite. Comparisons with nan are False, so
         such a value could otherwise pass a check that rejects UF > 1. Missing input (None) is handled by the checks.
         '''
-        owners = [('', vars(self)), ('shell ', vars(self._Shell))]
+        own = dict(vars(self))
+        if self._geometry in (1, 3, 5, 7):
+            # Not used for a complete cylinder; ANYstructure's optimiser leaves nan there.
+            own.pop('_panel_spacing', None)
+        owners = [('', own), ('shell ', vars(self._Shell))]
         for name, obj in (('longitudinal stiffener ', self._LongStf), ('ring stiffener ', self._RingStf),
                           ('ring frame ', self._RingFrame)):
             if obj is not None:
