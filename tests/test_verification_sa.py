@@ -369,3 +369,9 @@ def test_u4_pressure_never_lowers_the_usage_factor_of_a_sniped_panel(geometry, s
     factors = [S.solve_s3_panel(s3(*geometry, stf, sx=sx, p=p, end='Sniped')).ultimate_usage_factor
                for p in (0.0, 0.02, 0.04, 0.06)]
     assert all(b >= a * (1 - 3e-3) for a, b in zip(factors, factors[1:]))
+
+
+def test_a2_plate_membrane_action_does_not_relieve_the_beam_column():
+    '''Pressure stretches the plate field; that must not bring the stiffener below its beam-column solution.'''
+    panel = s3(4500, 840, 21, ('T-bar', 174, 9.3, 195, 16.6), fy=235, sx=79, p=0.038, end='Sniped')
+    assert S.solve_s3_panel(panel).ultimate_usage_factor >= beam_column_usage_factor(panel) * (1 - 2e-3)

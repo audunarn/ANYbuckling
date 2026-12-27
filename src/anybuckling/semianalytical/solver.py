@@ -6120,16 +6120,19 @@ def _sniped_stiffener_yield_ratios(
     sections = [
         (end_axial_stress, moments["end"], 0.0, transverse) for transverse in transverse_ends
     ]
-    for pressure_moment in {0.0, moments["pressure_midspan"]}:
-        for bow_moment in {moments["bow_midspan"], -moments["bow_midspan"]}:
-            sections.append(
-                (
-                    effective_axial_stress,
-                    moments["eccentric_midspan"] + pressure_moment + bow_moment,
-                    torsional_stress,
-                    transverse_mean,
+    # The membrane stress shed by the plate field may add to the axial stress,
+    # but it is not credited as a relief.
+    for axial_stress in {end_axial_stress, effective_axial_stress}:
+        for pressure_moment in {0.0, moments["pressure_midspan"]}:
+            for bow_moment in {moments["bow_midspan"], -moments["bow_midspan"]}:
+                sections.append(
+                    (
+                        axial_stress,
+                        moments["eccentric_midspan"] + pressure_moment + bow_moment,
+                        torsional_stress,
+                        transverse_mean,
+                    )
                 )
-            )
 
     flange_critical_stress = _flange_outstand_critical_stress(panel)
     inertia = max(stiffener_section.inertia_x, EPS)
