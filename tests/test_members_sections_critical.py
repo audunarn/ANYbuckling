@@ -67,6 +67,10 @@ def test_rolled_torsion_constant_over_its_whole_range(b, h):
             assert .98 * reference < It < reference, (tw, r)
 
 
+def test_reviewed_torsion_constant_of_a_very_stocky_section():
+    assert MemberSection.rolled_i(.064, .054, .018, .016, .002).It < 2.3699e-7
+
+
 def test_closed_torsion_constant_is_on_the_safe_side():
     for t in (.01, .02, .04):
         reference = box_torsion_constant_fd(.3, .2, t, t, .002)

@@ -250,11 +250,11 @@ def _tube_moment(My, Mz, qz, length, largest):
 
 def _largest(start, end, q, length):
     '''Smallest and largest absolute moment of a linear diagram with a uniform load.'''
-    values = [start, end]
-    if q != 0:
-        x = 0.5 + (end - start) / (q * length ** 2)
+    values, load = [start, end], q * length ** 2
+    if load != 0:
+        x = 0.5 + (end - start) / load
         if 0 < x < 1:
-            values.append(start * (1 - x) + end * x + q * length ** 2 * x * (1 - x) / 2)
+            values.append(start * (1 - x) + end * x + load * x * (1 - x) / 2)
     low = 0.0 if min(values) <= 0 <= max(values) else min(map(abs, values))
     return low, max(map(abs, values))
 
@@ -262,16 +262,16 @@ def _largest(start, end, q, length):
 def _shear_lag(half_width, start, end, q, length):
     '''
     Factor on the flange area for shear lag: EN 1993-1-5 Table 3.1 for hogging, which is the lower one, with (3.5).
-    The effective length is twice the distance from the largest moment to the nearest zero of the diagram, which is
-    continued beyond an end if it is not zero within the member.
+    The effective length is the part of the member around the largest moment in which the moment does not change sign.
+    What follows beyond an end is unknown, and could only make it longer.
     '''
-    large = _largest(start, end, q, length)[1]
+    large, load = _largest(start, end, q, length)[1], q * length ** 2
     if large == 0:
         return 1.0
     # moment / large = a x^2 + b x + c, with x from 0 to 1
-    a, c = -q * length ** 2 / 2 / large, start / large
-    b = end / large - c - a
-    zeros, peaks = [], [(x, value) for x, value in ((0.0, c), (1.0, end / large)) if abs(value) >= 1 - 1e-9]
+    a, c, last = -load / 2 / large, start / large, end / large
+    b = last - c - a
+    zeros, peaks = [], [(0.0, c), (1.0, last)]
     if a == 0:
         zeros = [-c / b] if b != 0 else []
     else:
@@ -281,10 +281,9 @@ def _shear_lag(half_width, start, end, q, length):
         if root >= 0:
             half = -(b + math.copysign(math.sqrt(root), b)) / 2
             zeros = [half / a] + ([c / half] if half != 0 else [])
-    # From a peak at an end only the zeros on the side of the member count
-    distance = min((abs(z - x) for x, value in peaks if abs(value) >= 1 - 1e-9 for z in zeros
-                    if not (x == 0 and z < 0 or x == 1 and z > 1)), default=math.inf)
-    k = half_width / (2 * distance * length)
+    parts = [min([1.0] + [z for z in zeros if z > x]) - max([0.0] + [z for z in zeros if z < x])
+             for x, value in peaks if abs(value) >= 1 - 1e-9]
+    k = half_width / (min(parts) * length)
     if k <= 0.02:
         return 1.0
     beta = 1 / (1 + 6 * (k - 1 / (2500 * k)) + 1.6 * k ** 2) if k <= 0.7 else 1 / (8.6 * k)
@@ -345,7 +344,7 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     if not isinstance(national, NationalValues):
         raise MemberInputError('national must be NationalValues')
     s, fy, L = section, number(fy, 'fy [Pa]', 100e6, 2000e6), number(length, 'length [m]', 0.01, 1000.0)
-    lengths = {axis: number(value, f'buckling_length_{axis} [m]', 0.001, 1e6)
+    lengths = {axis: number(value, f'buckling_length_{axis} [m]', 0.005, 1000.0)
                for axis, value in (('y', buckling_length_y), ('z', buckling_length_z), ('t', buckling_length_t))}
     N, qz, (My1, My2), (Mz1, Mz2) = number(N, 'N [N]', -_LARGEST, _LARGEST), number(qz, 'qz [N/m]', -_LARGEST, _LARGEST), _pair(My, 'My'), _pair(Mz, 'Mz')
     held = flag(torsionally_restrained, 'torsionally_restrained')
@@ -377,21 +376,26 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
                         'supports between the ends are not covered')
     if s.kind == 'T' and (My_max > 0 or Mz_max > 0 or qz != 0):
         refusals.append('A T-section is covered for axial force only')
-    if s.kind == 'rolled I' and s.h / s.b > 1.2 * (1 + _CLOSE) and s.tf > 0.100:
+    if s.kind == 'rolled I' and s.h / s.b > 1.2 and s.tf > 0.100:
         refusals.append('Table 6.2 gives no buckling curve for a rolled section with h/b > 1.2 and flanges above 100 mm')
     if not held and s.kind in ('rolled I', 'welded I', 'welded box') and Mz_max > 0 and s.Iz > s.Iy * (1 + _CLOSE):
         refusals.append('z is the strong axis of this section: lateral-torsional buckling is covered for My only')
-    if qz != 0 and bends_sideways and abs(load_height) > s.h / 2 * (1 + _CLOSE):
+    if qz != 0 and load_height is not None and abs(load_height) > s.h / 2:
         refusals.append('load_height is outside the section: a load on a separate part above or below is not covered')
     # The class must hold along the whole member. The web is worst where My is smallest, other parts where it is largest
     section_class = max(_section_class(s, fy, compression, moment, Mz_max) for moment in (My_min, My_max))
     if section_class == 4:
         refusals.append('The section is class 4 somewhere along the member, for a web usually where My is smallest: '
                         'local buckling reduces the resistance (5.5.2)')
+    planes = []                                             # web depth, web thickness, area of webs and of one flange
     if My_max > 0 and (s.is_i or s.kind == 'welded box'):
-        hw, webs = s.h - 2 * s.tf, 1 if s.is_i else 2
-        k = 0.4 if section_class <= 2 else 0.55
-        if hw / s.tw > k * E / fy * math.sqrt(webs * hw * s.tw / (s.b * s.tf)):
+        hw = s.h - 2 * s.tf
+        planes.append((hw, s.tw, (1 if s.is_i else 2) * hw * s.tw, s.b * s.tf))
+    if Mz_max > 0 and s.kind == 'welded box':
+        hw = s.b - 2 * s.tw
+        planes.append((hw, s.tf, 2 * hw * s.tf, s.h * s.tw))
+    for hw, tw, webs, flange in planes:
+        if hw / tw > (0.4 if section_class <= 2 else 0.55) * E / fy * math.sqrt(webs / flange):
             refusals.append('The web is too thin to hold the compression flange in place: EN 1993-1-5 (8.1)')
     if s.kind != 'T':
         refusals += _shear_refusals(s, fy, fy / national.gamma_M0, Vy, Vz)
