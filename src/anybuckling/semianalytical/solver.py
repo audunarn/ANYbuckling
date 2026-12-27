@@ -2874,74 +2874,66 @@ def _membrane_energy_matrix(
     coefficient form without approximation.
     """
 
-    count = len(keys)
-    matrix = np.zeros((count, count))
-    p_waves = [key[0] * math.pi / length for key in keys]
-    q_waves = [key[1] * math.pi / width for key in keys]
+    p = np.asarray([key[0] for key in keys])
+    q = np.asarray([key[1] for key in keys])
+    cos_cos = np.asarray([key[2] == _PARITY_COS_COS for key in keys])
+    p_waves = p * math.pi / length
+    q_waves = q * math.pi / width
     # The (0, 0) harmonic is never among the keys, so the wave number is not zero.
-    inverse_biharmonic = [
-        1.0 / (p * p + q * q) ** 2
-        for p, q in zip(p_waves, q_waves)
-    ]
-    sigma_x_amp = [
-        elastic_modulus * q * q * inv for q, inv in zip(q_waves, inverse_biharmonic)
-    ]
-    sigma_y_amp = [
-        elastic_modulus * p * p * inv for p, inv in zip(p_waves, inverse_biharmonic)
-    ]
-    tau_amp = [
-        elastic_modulus
-        * p
-        * q
-        * inv
-        * (1.0 if key[2] == _PARITY_COS_COS else -1.0)
-        for key, p, q, inv in zip(keys, p_waves, q_waves, inverse_biharmonic)
-    ]
+    inverse_biharmonic = 1.0 / (p_waves * p_waves + q_waves * q_waves) ** 2
+    sigma_x_amp = elastic_modulus * q_waves * q_waves * inverse_biharmonic
+    sigma_y_amp = elastic_modulus * p_waves * p_waves * inverse_biharmonic
+    tau_amp = (
+        elastic_modulus * p_waves * q_waves * inverse_biharmonic * np.where(cos_cos, 1.0, -1.0)
+    )
 
-    for h in range(count):
-        p_h, q_h, parity_h = keys[h]
-        for k in range(h, count):
-            p_k, q_k, parity_k = keys[k]
-            if p_h != p_k:
-                continue
-            # x integrals over [0, length]
-            ix_cos = length if p_h == 0 else 0.5 * length
-            ix_sin = 0.0 if p_h == 0 else 0.5 * length
-            # y integrals over [0, width] for the sigma (Y1) and tau (Y2)
-            # shape pairs.
-            if parity_h == parity_k:
-                if q_h != q_k:
-                    continue
-                if parity_h == _PARITY_COS_COS:
-                    iy_sigma = width if q_h == 0 else 0.5 * width
-                    iy_tau = 0.0 if q_h == 0 else 0.5 * width
-                else:
-                    iy_sigma = 0.5 * width
-                    iy_tau = 0.5 * width
-            else:
-                if parity_h == _PARITY_COS_COS:
-                    cos_q, sin_q = q_h, q_k
-                else:
-                    cos_q, sin_q = q_k, q_h
-                # sigma shapes: cos(cos_q) * sin(sin_q); tau shapes:
-                # sin(cos-parity q) * cos(sin-parity q).
-                iy_sigma = _half_range_cos_sin_integral(cos_q, sin_q, width)
-                iy_tau = _half_range_cos_sin_integral(sin_q, cos_q, width)
-                if iy_sigma == 0.0 and iy_tau == 0.0:
-                    continue
-            normal_part = (
-                sigma_x_amp[h] * sigma_x_amp[k]
-                + sigma_y_amp[h] * sigma_y_amp[k]
-                - poisson_ratio
-                * (sigma_x_amp[h] * sigma_y_amp[k] + sigma_y_amp[h] * sigma_x_amp[k])
-            )
-            shear_part = 2.0 * (1.0 + poisson_ratio) * tau_amp[h] * tau_amp[k]
-            value = (thickness / elastic_modulus) * (
-                normal_part * ix_cos * iy_sigma + shear_part * ix_sin * iy_tau
-            )
-            matrix[h, k] = value
-            matrix[k, h] = value
+    h, k = np.nonzero(np.triu(p[:, None] == p[None, :]))
+    same_parity = cos_cos[h] == cos_cos[k]
+    q_h, q_k = q[h], q[k]
+    # x integrals over [0, length]
+    ix_cos = np.where(p[h] == 0, length, 0.5 * length)
+    ix_sin = np.where(p[h] == 0, 0.0, 0.5 * length)
+    # y integrals over [0, width] for the sigma and tau shape pairs: equal
+    # parity is orthogonal unless the harmonics are identical.
+    identical = same_parity & (q_h == q_k)
+    uniform = identical & cos_cos[h] & (q_h == 0)
+    iy_sigma = np.where(identical, np.where(uniform, width, 0.5 * width), 0.0)
+    iy_tau = np.where(identical & ~uniform, 0.5 * width, 0.0)
+    # Mixed parity: sigma shapes cos(cos_q) * sin(sin_q); tau shapes
+    # sin(cos-parity q) * cos(sin-parity q).
+    for index in np.nonzero(~same_parity & ((q_h + q_k) % 2 == 1))[0]:
+        cos_q, sin_q = int(q_h[index]), int(q_k[index])
+        if not cos_cos[h[index]]:
+            cos_q, sin_q = sin_q, cos_q
+        iy_sigma[index] = _half_range_cos_sin_integral(cos_q, sin_q, width)
+        iy_tau[index] = _half_range_cos_sin_integral(sin_q, cos_q, width)
+    normal_part = (
+        sigma_x_amp[h] * sigma_x_amp[k]
+        + sigma_y_amp[h] * sigma_y_amp[k]
+        - poisson_ratio * (sigma_x_amp[h] * sigma_y_amp[k] + sigma_y_amp[h] * sigma_x_amp[k])
+    )
+    shear_part = 2.0 * (1.0 + poisson_ratio) * tau_amp[h] * tau_amp[k]
+    values = (thickness / elastic_modulus) * (
+        normal_part * ix_cos * iy_sigma + shear_part * ix_sin * iy_tau
+    )
+    matrix = np.zeros((len(keys), len(keys)))
+    matrix[h, k] = values
+    matrix[k, h] = values
     return matrix
+
+
+def _stress_grid_fractions(configured: Sequence[float], highest_harmonic: int) -> np.ndarray:
+    """Return stress-check stations that resolve ``cos(p pi x / a)`` up to ``p``.
+
+    Four stations per wave length of the highest harmonic, so that the peaks
+    of all shorter combinations are met within about 0.4 % of the first-yield
+    load.  The configured stations are always kept, so the finer grid can only
+    raise the stress maximum.
+    """
+
+    intervals = 8 * max(1, math.ceil(2 * highest_harmonic / 8))
+    stations = [index / intervals for index in range(intervals + 1)]
+    return np.asarray(sorted(set(stations) | {float(value) for value in configured}))
 
 
 def build_membrane_field(
@@ -2978,47 +2970,55 @@ def build_membrane_field(
     count = len(modes)
     if count == 0:
         return None
-    harmonics: dict[tuple[int, int, int], np.ndarray] = {}
-    negligible = 0.0
+    m = np.asarray([mode.m for mode in modes], dtype=np.int64)
+    n = np.asarray([mode.n for mode in modes], dtype=np.int64)
+    kx = np.asarray([mode.kx for mode in modes], dtype=float)
+    ky = np.asarray([mode.ky for mode in modes], dtype=float)
+    rows, columns = np.triu_indices(count)
 
-    def accumulate(p: int, q: int, parity: int, i: int, j: int, coefficient: float) -> None:
-        # Coefficients are products of four wave numbers (1/mm^4): any threshold
-        # must be relative, or large panels lose their longest waves.
-        if (p == 0 and q == 0) or abs(coefficient) <= negligible:
-            return
-        matrix = harmonics.setdefault((p, q, parity), np.zeros((count, count)))
-        matrix[i, j] += coefficient
-        if i != j:
-            matrix[j, i] += coefficient
+    # Sine-sine pairs: four cos*cos harmonics each.  Coefficients are products
+    # of four wave numbers (1/mm^4), so the threshold for an exact
+    # cancellation is relative: an absolute one removes the longest waves of
+    # large panels.
+    plate = (n[rows] > 0) & (n[columns] > 0)
+    i, j = rows[plate], columns[plate]
+    cross = kx[i] * ky[i] * kx[j] * ky[j]
+    normal = 0.5 * (kx[i] ** 2 * ky[j] ** 2 + kx[j] ** 2 * ky[i] ** 2)
+    m_diff, m_sum = np.abs(m[i] - m[j]), m[i] + m[j]
+    n_diff, n_sum = np.abs(n[i] - n[j]), n[i] + n[j]
+    minus, plus = 0.25 * (cross - normal), 0.25 * (cross + normal)
+    # Cylinder/sine pairs: two cos*sin harmonics each.
+    mixed_pair = (n[rows] > 0) != (n[columns] > 0)
+    c_i, c_j = rows[mixed_pair], columns[mixed_pair]
+    cylinder = np.where(n[c_i] == 0, c_i, c_j)
+    sine = np.where(n[c_i] == 0, c_j, c_i)
+    mixed = 0.25 * kx[cylinder] ** 2 * ky[sine] ** 2
+    sine_n = n[sine]
 
-    for i, first in enumerate(modes):
-        for j in range(i, count):
-            second = modes[j]
-            if first.n == 0 and second.n == 0:
-                continue
-            if first.n > 0 and second.n > 0:
-                cross = first.kx * first.ky * second.kx * second.ky
-                normal = 0.5 * (
-                    first.kx**2 * second.ky**2 + second.kx**2 * first.ky**2
-                )
-                negligible = EPS * (cross + normal)
-                m_diff, m_sum = abs(first.m - second.m), first.m + second.m
-                n_diff, n_sum = abs(first.n - second.n), first.n + second.n
-                accumulate(m_diff, n_diff, _PARITY_COS_COS, i, j, 0.25 * (cross - normal))
-                accumulate(m_diff, n_sum, _PARITY_COS_COS, i, j, 0.25 * (cross + normal))
-                accumulate(m_sum, n_diff, _PARITY_COS_COS, i, j, 0.25 * (cross + normal))
-                accumulate(m_sum, n_sum, _PARITY_COS_COS, i, j, 0.25 * (cross - normal))
-                continue
-            cylinder, sine = (first, second) if first.n == 0 else (second, first)
-            mixed = 0.25 * cylinder.kx**2 * sine.ky**2
-            negligible = 0.0
-            accumulate(abs(cylinder.m - sine.m), sine.n, _PARITY_COS_SIN, i, j, -mixed)
-            accumulate(cylinder.m + sine.m, sine.n, _PARITY_COS_SIN, i, j, mixed)
-    if not harmonics:
+    p_all = np.concatenate([m_diff, m_diff, m_sum, m_sum, np.abs(m[cylinder] - m[sine]), m[cylinder] + m[sine]])
+    q_all = np.concatenate([n_diff, n_sum, n_diff, n_sum, sine_n, sine_n])
+    parity = np.concatenate([
+        np.full(4 * len(i), _PARITY_COS_COS, dtype=np.int64),
+        np.full(2 * len(c_i), _PARITY_COS_SIN, dtype=np.int64),
+    ])
+    coefficients = np.concatenate([minus, plus, plus, minus, -mixed, mixed])
+    limits = np.concatenate([np.tile(EPS * (cross + normal), 4), np.zeros(2 * len(c_i))])
+    first = np.concatenate([i, i, i, i, c_i, c_i])
+    second = np.concatenate([j, j, j, j, c_j, c_j])
+    kept = ((p_all > 0) | (q_all > 0)) & (np.abs(coefficients) > limits)
+    if not np.any(kept):
         return None
-
-    keys = sorted(harmonics)
-    coupling = np.stack([harmonics[key] for key in keys])
+    base = int(max(p_all.max(), q_all.max())) + 1
+    codes, harmonic = np.unique(
+        ((p_all * base + q_all) * 2 + parity)[kept], return_inverse=True
+    )
+    keys = [
+        (int(code // 2 // base), int(code // 2 % base), int(code % 2)) for code in codes
+    ]
+    coupling = np.zeros((len(keys), count, count))
+    # Every (harmonic, i, j) entry has exactly one contribution.
+    coupling[harmonic, first[kept], second[kept]] = coefficients[kept]
+    coupling[harmonic, second[kept], first[kept]] = coefficients[kept]
     p_waves = np.asarray([key[0] * math.pi / length for key in keys])
     q_waves = np.asarray([key[1] * math.pi / width for key in keys])
     wave_sq = p_waves**2 + q_waves**2
@@ -3039,15 +3039,18 @@ def build_membrane_field(
         imperfection_array = np.zeros(count, dtype=float)
     imperfection_offset = (coupling @ imperfection_array) @ imperfection_array
 
-    fractions = np.asarray(grid_fractions, dtype=float)
-    grid_x = np.repeat(fractions, len(fractions))
-    grid_y = np.tile(fractions, len(fractions))
+    x_fractions = _stress_grid_fractions(grid_fractions, max(key[0] for key in keys))
+    y_fractions = _stress_grid_fractions(grid_fractions, max(key[1] for key in keys))
+    grid_x = np.repeat(x_fractions, len(y_fractions))
+    grid_y = np.tile(y_fractions, len(x_fractions))
     p_counts = np.asarray([key[0] for key in keys], dtype=float)
     q_counts = np.asarray([key[1] for key in keys], dtype=float)
-    cos_px = np.cos(math.pi * np.outer(grid_x, p_counts))
-    sin_px = np.sin(math.pi * np.outer(grid_x, p_counts))
-    cos_qy = np.cos(math.pi * np.outer(grid_y, q_counts))
-    sin_qy = np.sin(math.pi * np.outer(grid_y, q_counts))
+    x_index = np.repeat(np.arange(len(x_fractions)), len(y_fractions))
+    y_index = np.tile(np.arange(len(y_fractions)), len(x_fractions))
+    cos_px = np.cos(math.pi * np.outer(x_fractions, p_counts))[x_index]
+    sin_px = np.sin(math.pi * np.outer(x_fractions, p_counts))[x_index]
+    cos_qy = np.cos(math.pi * np.outer(y_fractions, q_counts))[y_index]
+    sin_qy = np.sin(math.pi * np.outer(y_fractions, q_counts))[y_index]
     sigma_shape = cos_px * np.where(is_cos_cos, cos_qy, sin_qy)
     tau_shape = sin_px * np.where(is_cos_cos, sin_qy, -cos_qy)
     # Compression-positive stress factors: the tension-convention solution

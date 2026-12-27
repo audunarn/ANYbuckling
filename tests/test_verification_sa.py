@@ -157,3 +157,35 @@ def test_b2_result_does_not_depend_on_the_absolute_size(panel):
     assert full.valid and scaled.valid
     assert full.ultimate_usage_factor == pytest.approx(scaled.ultimate_usage_factor, rel=1e-3)
     assert full.elastic_buckling_usage_factor == pytest.approx(scaled.elastic_buckling_usage_factor, rel=1e-9)
+
+
+# B1 -- stress grid -----------------------------------------------------------------------------------------------------
+def test_b1_long_plate_meets_the_closed_form_first_yield():
+    '''Square buckles in one mode, w0 = b/200, straight edges. With W = w0 + q and d = E pi^2 (W^2 - w0^2) / (8 b^2)
+    the Airy solution gives s = scr q / W + d, sx = s + d along the long edges and sy = +-d there (compression
+    positive); the first yield is at mid-buckle on the edge, where sy is tension.'''
+    b, t, w0, sx = 600.0, 12.0, 3.0, 245.0
+    scr = 4 * math.pi ** 2 * E / (12 * (1 - NU ** 2)) * (t / b) ** 2
+
+    def yield_ratio(q):
+        d = E * math.pi ** 2 * ((q + w0) ** 2 - w0 ** 2) / (8 * b ** 2)
+        s = scr * q / (q + w0) + d
+        return math.sqrt((s + d) ** 2 + (s + d) * d + d ** 2) / 355.0, s
+
+    lo, hi = 0.0, 50.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if yield_ratio(mid)[0] < 1 else (lo, mid)
+    capacity = yield_ratio(lo)[1]
+    result = S.solve_u3_panel(u3(4800, 600, 12, sx=sx))
+    assert result.ultimate_usage_factor == pytest.approx(sx / capacity, rel=0.01)
+
+
+@pytest.mark.parametrize('panel', [
+    u3(4800, 600, 12, sx=245), u3(4000, 800, 10, sx=115, tau=69), u3(700, 4200, 10, sy=180), u3(3600, 600, 9, sx=100, sy=60),
+    s3(4200, 700, 11, ('T-bar', 300, 11, 120, 16), sx=170, sy=30), s3(3600, 600, 8, ('L-bulb', 240, 10, 40, 22), sx=130),
+])
+def test_b1_stress_peak_is_found_between_the_configured_grid_points(panel):
+    solve = S.solve_s3_panel if isinstance(panel, S.S3PanelInput) else S.solve_u3_panel
+    dense = replace(S.S3SolverConfig(), membrane_hot_spot_fractions=tuple(i / 240 for i in range(241)))
+    assert solve(panel).ultimate_usage_factor == pytest.approx(solve(panel, dense).ultimate_usage_factor, rel=0.005)
