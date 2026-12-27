@@ -1953,6 +1953,9 @@ class AllStructure():
 
         With a tensile axial force (N_Sd < 0) the yield resistance N_Rd replaces N_ks,Rd and N_kp,Rd in
         eq. (7.50)-(7.64) and no amplification 1/(1 - N_Sd/N_E) is applied, see _tension_section_usage.
+        z* of a continuous member is varied as 7.7.1 allows, also when the axial force is tensile. This assumes
+        that the working point of the force is free to move; the commentary to 7.7 is written for axial
+        compression.
         For a continuous stiffener the buckling length of eq. (7.74) is not taken below 0.5 l, the value
         for two fixed ends.
         '''
@@ -2166,11 +2169,13 @@ class AllStructure():
             Wes = 0.0001 if zt == 0 else Iy/zt
             Wep = 0.0001 if zp == 0 else Iy/zp
             Ae = As + se * t
+            zp_axis, zt_axis = zp, zt
         else:
             red_param = red_prop()
             Wes = red_param['Wes']
             Wep = red_param['Wep']
             Ae = red_param['Atot']
+            zp_axis, zt_axis = red_param['zp'], red_param['zt']
 
         Wmin = min([Wes, Wep])
         pf = 0.0001 if l*s*gammaM == 0 else 12*Wmin*fy/(math.pow(l,2)*s*gammaM)
@@ -2251,7 +2256,7 @@ class AllStructure():
 
 
         u = 0 if all([tsd>(tcrl/gammaM), self._tension_field_action == 'allowed']) else math.pow(tsd/tRd, 2)
-        zstar = zp
+        zstar = zp_axis     # 7.7: z* is measured from the neutral axis of the effective (shear reduced) section
         if self._stf_end_support != 'Continuous':
             #Lateral pressure on plate side:
             #7.7.2 Simple supported stiffener (sniped stiffeners)
@@ -2306,7 +2311,7 @@ class AllStructure():
                 eq7_53 = NSd/NkpRd+(M2Sd_pl+NSd*x)/(MpRd*(1-NSd/Ne))+u
                 #print(zstar, eq7_50, eq7_51,eq7_52,eq7_53,max([eq7_50, eq7_51,eq7_52,eq7_53]))
                 return max(eq7_50, eq7_51, eq7_52, eq7_53)
-            res_iter_pl = minimize(iteration_min_uf_pl_side, 0, bounds=[[-zt+self._Stiffener.tf/2,zp]])
+            res_iter_pl = minimize(iteration_min_uf_pl_side, 0, bounds=[[-zt_axis+self._Stiffener.tf/2,zp_axis]])
 
             if type(res_iter_pl.fun) == list:
                 stf_pl_data['UF Plate side'] = res_iter_pl.fun[0]
@@ -2328,7 +2333,7 @@ class AllStructure():
                 eq7_57 = NSd/NkpRd-2*NSd/NRd+(M2Sd_stf-NSd*x)/(MpRd*(1-NSd/Ne))+u
                 return max(eq7_54, eq7_55, eq7_56, eq7_57)
 
-            res_iter_stf = minimize(iteration_min_uf_stf_side, 0, bounds=[[-zt+self._Stiffener.tf/2,zp]])
+            res_iter_stf = minimize(iteration_min_uf_stf_side, 0, bounds=[[-zt_axis+self._Stiffener.tf/2,zp_axis]])
 
             if type(res_iter_stf.fun) == list:
                 stf_pl_data['UF Stiffener side'] = res_iter_stf.fun[0]
@@ -2343,6 +2348,9 @@ class AllStructure():
 
         With a tensile girder force (N_y,Sd < 0) the yield resistance N_Rd replaces N_ks,Rd and N_kp,Rd in
         the interaction formulas and no amplification is applied, see _tension_section_usage.
+        z* of a continuous member is varied as 7.7.1 allows, also when the axial force is tensile. This assumes
+        that the working point of the force is free to move; the commentary to 7.7 is written for axial
+        compression.
         '''
 
         girder_data = dict()
@@ -2496,11 +2504,13 @@ class AllStructure():
             WeG = 0.0001 if zt_W == 0 else Iy_W/zt_W
             Wep = 0.0001 if zp_W == 0 else Iy_W/zp_W
             AeG = Ag+eff_width_other_calc*t
+            zp_axis, zt_axis = zp_W, zt_W
         else:
             red_param = red_prop()
             WeG = red_param['WeG']
             Wep = red_param['Wep']
             AeG = red_param['Atot']
+            zp_axis, zt_axis = red_param['zp'], red_param['zt']
 
         # #from: 7.7.3  Resistance parameters for stiffeners
         Wmin = min([WeG, Wep])
@@ -2602,7 +2612,7 @@ class AllStructure():
         #7.7.2 Simple supported girder (sniped girders)
         if self._girder_end_support != 'Continuous':
             u = 0
-            zstar = zp
+            zstar = zp_axis     # neutral axis of the section that gives W_eG and W_ep
             girder_data['UF Cont. plate side'] = 0
             girder_data['UF Cont. girder side'] = 0
 
@@ -2652,7 +2662,7 @@ class AllStructure():
                 uf_7_51 = NySd/NkpRd+(M2Sd_pl+NySd*zstar)/(MpRd*(1-NySd/NE))+u
                 return max([uf_7_48, uf_7_49, uf_7_50, uf_7_51])
 
-            res_iter_pl = minimize(iter_plate, 0, bounds=[[-zt + self._Girder.tf / 2, zp]])
+            res_iter_pl = minimize(iter_plate, 0, bounds=[[-zt_axis + self._Girder.tf / 2, zp_axis]])
 
             if type(res_iter_pl.fun) == list:
                 girder_data['UF Cont. plate side'] = res_iter_pl.fun[0]
@@ -2669,7 +2679,7 @@ class AllStructure():
                 uf_7_55 = NySd/NkpRd-2*NySd/NRd+(M2Sd_stf-NySd*zstar)/(MpRd*(1-NySd/NE))+u
                 return max([uf_7_52, uf_7_53 ,uf_7_54 ,uf_7_55])
 
-            res_iter_girder = minimize(iter_girder, 0, bounds=[[-zt + self._Girder.tf / 2, zp]])
+            res_iter_girder = minimize(iter_girder, 0, bounds=[[-zt_axis + self._Girder.tf / 2, zp_axis]])
 
             if type(res_iter_girder.fun) == list:
                 girder_data['UF Cont. girder side'] = res_iter_girder.fun[0]
@@ -2680,7 +2690,7 @@ class AllStructure():
                             'MstRd': MstRd, 'MpRd': MpRd, 'Ms1Rd': Ms1Rd, 'Ms2Rd': Ms2Rd, 'WeG': WeG, 'Wep': Wep,
                             'le': le, 'le section modulus': eff_width_sec_mod, 'LG': Lg,
                             'qSd plate side': qSd_plate_side, 'qSd girder side': qSd_girder_side,
-                            'zstar': zp if self._girder_end_support != 'Continuous' else None})
+                            'zstar': zp_axis if self._girder_end_support != 'Continuous' else None})
         return girder_data
 
     def local_buckling(self, optimizing = False):

@@ -229,3 +229,39 @@ def test_plate_usage_covers_membrane_yield_at_every_edge(domain, sx, sy1, sy2, t
     panel.set_stresses(pressure=0.05, sigma_x1=sx[0], sigma_x2=sx[1], sigma_y1=sy1, sigma_y2=sy2, tau_xy=tau)
     expected = max(_von_mises_usage(x, y, tau) for x in sx for y in (sy1, sy2))
     assert panel.get_buckling_results()['Plate']['Plate buckling'] >= expected - 1e-9
+
+
+# Review round 1, item 2 - z* from the neutral axis of the shear reduced section that gives the resistances
+def _reduced_section(plate_width, t, hw, tw, b, tf):
+    '''Plate, web and flange; distances from the plate mid-plane.'''
+    parts = [(plate_width * t, 0.0, t), (hw * tw, t / 2 + hw / 2, hw), (b * tf, t / 2 + hw + tf / 2, tf)]
+    area = sum(a for a, _, _ in parts)
+    zp = sum(a * z for a, z, _ in parts) / area
+    inertia = sum(a * (z - zp) ** 2 + a * h ** 2 / 12 for a, z, h in parts)
+    return area, zp, inertia / zp, inertia / (t / 2 + hw + tf - zp)
+
+
+def _sniped_tension_usage(n, q, span, section):
+    '''Elastic usage of both fibres at mid-span: tension n at the plate mid-plane (z* = z_p), load on the
+    plate side (flange in tension for a positive moment).'''
+    area, zp, w_plate, w_flange = section
+    axial = abs(n) / area
+    moment = q * span ** 2 / 8 - abs(n) * zp
+    if moment >= 0:
+        stress = max(axial + moment / w_flange, -axial + moment / w_plate)
+    else:
+        stress = max(-axial - moment / w_flange, axial - moment / w_plate)
+    return stress * GAMMA_M / FY
+
+
+def test_shear_reduced_sniped_stiffener_in_tension():
+    s, t, l, hw, tw, b, tf, sx, p = 750, 36, 2000, 350, 16, 90, 12, -134.0, 0.7754991864
+    shear_ratio = p * s * l / 2 / ((hw + tf) * tw * FY / (GAMMA_M * math.sqrt(3)))      # eq. (7.76)
+    assert 0.5 < shear_ratio < 1
+    assert 0.525 * s / t * math.sqrt(FY / E) < 0.673                                    # C_xs = 1
+    n = sx * (s * t + hw * tw + b * tf)
+    expected = _sniped_tension_usage(n, p * s, l, _reduced_section(s, t, hw, tw * (1 - shear_ratio), b, tf))
+    assert expected == pytest.approx(1.228680, rel=1e-5)
+    uf = _stiffener_uf(s=s, t=t, l=l, sx=sx, p=p, stf=(hw, tw, b, tf, 'T'), pressure_side='plate side',
+                       stiffener_support='Sniped', stf_dist_between_lateral_supp=300)[0]
+    assert uf == pytest.approx(expected, rel=1e-6)
