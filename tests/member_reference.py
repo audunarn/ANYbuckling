@@ -1,0 +1,89 @@
+'''
+Independent reference calculations for the member checks. Nothing here imports anybuckling.
+
+* ``eigen_factor``: finite-element eigenvalue of a thin-walled beam on fork supports (cubic Hermite
+  elements for lateral displacement, twist and vertical displacement).
+* ``torsion_constant_fd``: St Venant torsion constant of an I-section from the Prandtl stress function.
+* ``ec3_*``: plain arithmetic of EN 1993-1-1:2005 6.3 for class 1/2 I-sections, in N and mm.
+'''
+import math
+
+import numpy as np
+import scipy.linalg
+import scipy.sparse as sp
+import scipy.sparse.linalg as spl
+
+_G, _W = np.polynomial.legendre.leggauss(5)
+
+
+def eigen_factor(E, G, Iy, Iz, It, Iw, L, A=1.0, compression=0.0, z0=0.0, moment=None, q_down=0.0, height=0.0, n=24):
+    '''
+    Lowest positive factor on (compression, moment(x), q_down) that gives buckling. ``z0`` is the distance between
+    shear centre and centroid, ``height`` the height of the load ``q_down`` above the shear centre.
+    '''
+    size, l = 6 * (n + 1), L / n
+    K, S = np.zeros((size, size)), np.zeros((size, size))
+    i02 = (Iy + Iz) / A + z0 ** 2
+    for i in range(n):
+        for g, w in zip(_G, _W):
+            x, c = (g + 1) / 2, w * l / 2
+            H = [1 - 3 * x ** 2 + 2 * x ** 3, l * (x - 2 * x ** 2 + x ** 3), 3 * x ** 2 - 2 * x ** 3, l * (x ** 3 - x ** 2)]
+            D = np.array([-6 * x + 6 * x ** 2, l * (1 - 4 * x + 3 * x ** 2), 6 * x - 6 * x ** 2, l * (3 * x ** 2 - 2 * x)]) / l
+            C = np.array([-6 + 12 * x, l * (-4 + 6 * x), 6 - 12 * x, l * (6 * x - 2)]) / l ** 2
+
+            def row(values, k):
+                r = np.zeros(size)
+                r[[6 * i + k, 6 * i + k + 1, 6 * i + 6 + k, 6 * i + 7 + k]] = values
+                return r
+
+            v1, v2, t0, t1, t2, w1, w2 = (row(D, 0), row(C, 0), row(H, 2), row(D, 2), row(C, 2), row(D, 4), row(C, 4))
+            o = np.outer
+            K += c * (E * Iz * o(v2, v2) + E * Iw * o(t2, t2) + G * It * o(t1, t1) + E * Iy * o(w2, w2))
+            S += c * compression * (o(v1, v1) + o(w1, w1) + i02 * o(t1, t1) + z0 * (o(v1, t1) + o(t1, v1)))
+            if moment is not None:
+                S += c * (moment((i + x) * l) * (o(v2, t0) + o(t0, v2)) + q_down * height * o(t0, t0))
+    free = np.setdiff1d(np.arange(size), [0, 2, 4, 6 * n, 6 * n + 2, 6 * n + 4])
+    mu = scipy.linalg.eigh(S[np.ix_(free, free)], K[np.ix_(free, free)], eigvals_only=True)
+    return 1 / mu[-1]
+
+
+def _torsion_fd(h, b, tw, tf, r, d):
+    ny, nz, hi = round(b / 2 / d), round(h / 2 / d), h / 2 - tf
+    Y, Z = np.meshgrid(np.arange(ny + 1) * d, np.arange(nz + 1) * d, indexing='ij')
+    e = 1e-9
+    inside = (Y < tw / 2 - e) | (Z > hi + e)
+    inside |= ((Y < tw / 2 + r) & (Y >= tw / 2 - e) & (Z > hi - r) & (Z <= hi + e)
+               & ((Y - tw / 2 - r) ** 2 + (Z - hi + r) ** 2 > r * r + e))
+    inside &= (Y < b / 2 - e) & (Z < h / 2 - e)
+    index = -np.ones(inside.shape, int)
+    index[inside] = np.arange(inside.sum())
+    I, J = np.nonzero(inside)
+    n, rows, cols = len(I), [np.arange(len(I))], [np.arange(len(I))]
+    for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        k = index[abs(I + di), abs(J + dj)]
+        rows.append(index[I, J][k >= 0])
+        cols.append(k[k >= 0])
+    rows, cols = np.concatenate(rows), np.concatenate(cols)
+    values = np.where(np.arange(len(rows)) < n, 4.0, -1.0)
+    phi = spl.spsolve(sp.coo_matrix((values, (rows, cols)), (n, n)).tocsc(), np.full(n, 2 * d * d))
+    weight = np.where(I == 0, .5, 1) * np.where(J == 0, .5, 1)
+    return 8 * (phi * weight).sum() * d * d
+
+
+def torsion_constant_fd(h, b, tw, tf, r, d):
+    '''Two grids, extrapolated. Every dimension (and tw/2, h/2, b/2) must be a multiple of ``d``.'''
+    return 2 * _torsion_fd(h, b, tw, tf, r, d / 2) - _torsion_fd(h, b, tw, tf, r, d)
+
+
+ALPHA = {'a0': .13, 'a': .21, 'b': .34, 'c': .49, 'd': .76}
+
+
+def ec3_chi(slenderness, curve):
+    '''Larger root form of the Ayrton-Perry equation, solved as a quadratic in chi (not the form used in the code).'''
+    eta = ALPHA[curve] * max(slenderness - .2, 0)
+    s2 = slenderness ** 2
+    if s2 == 0:
+        return 1.0
+    # (1 - chi)(1 - chi s2) = eta chi
+    b = 1 + s2 + eta
+    return min(1.0, (b - math.sqrt(b * b - 4 * s2)) / (2 * s2))
