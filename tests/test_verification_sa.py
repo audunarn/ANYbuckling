@@ -179,8 +179,11 @@ def test_b1_long_plate_meets_the_closed_form_first_yield():
         mid = 0.5 * (lo + hi)
         lo, hi = (mid, hi) if yield_ratio(mid)[0] < 1 else (lo, mid)
     capacity = yield_ratio(lo)[1]
-    result = S.solve_u3_panel(u3(4800, 600, 12, sx=sx))
-    assert result.ultimate_usage_factor == pytest.approx(sx / capacity, rel=0.01)
+    panel = u3(4800, 600, 12, sx=sx)
+    critical, _ = next(paths(panel))  # the imperfection of the closed form: 8 half-waves alone
+    assert critical.ultimate_usage_factor == pytest.approx(sx / capacity, rel=0.01)
+    # 7 and 9 half-waves have an elastic factor below 1.05 x the lowest: a mixture governs since review round 3.
+    assert S.solve_u3_panel(panel).ultimate_usage_factor == pytest.approx(0.9419, rel=0.003)  # reference_path.plate_yield_load
 
 
 @pytest.mark.parametrize('panel', [
@@ -198,7 +201,9 @@ def test_b1_stress_peak_is_found_between_the_configured_grid_points(panel):
 # b/200 in the critical mode of the actual load, up to 20 x 6 sine terms, Gauss quadrature, dense stress grid).
 @pytest.mark.parametrize('panel, reference', [
     (u3(4000, 800, 6.667, tau=150), 1.231),
-    (u3(4000, 800, 6.667, sx=115, tau=69), 1.126),
+    # 1.126 for the critical mode, see the next test; mixed with the second one (ratio below 1.05) the independent
+    # reference_path.plate_yield_load gives 1.172.
+    (u3(4000, 800, 6.667, sx=115, tau=69), 1.172),
     # The imperfection against the pressure governs.  It yields at 1.218 after a jump at a limit point, which the load
     # steps of that solution passed; the independent path follower finds the limit point at 1 / 1.27970.
     (u3(2400, 800, 6.667, sx=170, p=0.0197), 1.2797),
@@ -208,6 +213,11 @@ def test_b1_stress_peak_is_found_between_the_configured_grid_points(panel):
 ])
 def test_b3_slender_plate_first_yield_matches_the_reference_solution(panel, reference):
     assert S.solve_u3_panel(panel).ultimate_usage_factor == pytest.approx(reference, rel=0.03)
+
+
+def test_b3_critical_mode_alone_matches_the_reference_solution():
+    critical, _ = next(paths(u3(4000, 800, 6.667, sx=115, tau=69)))
+    assert critical.ultimate_usage_factor == pytest.approx(1.126, rel=0.03)
 
 
 def test_b3_pressure_and_end_gradient_do_not_depend_on_the_numbering_of_the_ends():
@@ -1164,6 +1174,22 @@ def test_t1_mixed_imperfections_against_the_independent_follower():
             mixed += sum(np.count_nonzero(np.abs(energy.q0[~energy.global_]) > 0.5) >= 2 for _, energy in paths(panel, **basis))
             check_against_follower(panel, **basis)
     assert mixed >= 10
+
+
+@pytest.mark.parametrize('panel', [
+    u3(4000, 800, 6.667, sx=115, tau=69), u3(1128, 800, 800 / 45, sx=270, tau=75), u3(1160, 800, 9, sx=180),
+])
+def test_t1_first_yield_with_mixed_imperfections_matches_an_independent_solution(panel):
+    config, shared, count = S.S3SolverConfig(), {}, 0
+    assert S._solve_u3_path(panel, config, shared, None, None).valid
+    for imperfection in shared['candidates']:
+        result = S._solve_u3_path(panel, config, shared, imperfection, None)
+        assert result.diagnostics['collapse_state'] in ('first-yield', 'major-yield')
+        energy = reference_path.panel_energy(S, panel, config, imperfection)
+        capacity = result.diagnostics['yield_capacity_factor']
+        assert capacity == pytest.approx(reference_path.plate_yield_load(energy, panel, capacity), rel=0.003)
+        count += 1
+    assert count >= 2
 
 
 class TwoFolds(S._LoadPath):

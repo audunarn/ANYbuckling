@@ -3420,7 +3420,11 @@ def _assign_family_imperfections(
 # round-off would select one of them).  From CRITICAL_MODE_END on it is not
 # used.  Between them its share in a mixed shape falls linearly from 1 to 0,
 # so that the usage factor does not jump when r crosses a limit.  Both values
-# are choices, not results of a derivation.
+# are choices, not results of a derivation.  Two causes of a jump remain.  A
+# limit point counts as capacity, and one can appear at a small change of any
+# input.  And where two modes of equal parity tie (half-waves m and m + 2 in
+# long plates), a very small shear stress turns them into their sum and
+# difference.
 CRITICAL_MODE_MARGIN = 0.01
 CRITICAL_MODE_END = 1.05
 # The critical mode gives the shape of the plate imperfection up to an elastic
@@ -3495,13 +3499,21 @@ def _plate_imperfection_shapes(
             if weight <= 0.0:
                 break
             if coupling["coupled_terms"]:
-                shape = shape / _largest_deflection(shape, m, n)
+                deflection = _deflection_grid(shape, m, n, 8)
+                shape = shape / float(deflection.flat[int(np.argmax(np.abs(deflection)))])
             selected.append((weight, shape))
+        mixtures = _mode_mixtures([weight for weight, _ in selected])
+        if any(len(terms) > 1 for terms in mixtures):
+            grids = [_deflection_grid(shape, m, n, 32) for _, shape in selected]
+            peaks = [float(np.abs(grid).max()) for grid in grids]
         shapes = []
-        for terms in _mode_mixtures([weight for weight, _ in selected]):
+        for terms in mixtures:
             shape = sum(factor * selected[index][1] for index, factor in terms)
             if len(terms) > 1:
-                shape = shape / _largest_deflection(shape, m, n, products=not coupling["coupled_terms"])
+                # Scaled to the peaks of its parts on the same grid (1 but for the
+                # spacing), so that it goes over into each of them exactly.
+                peak = float(np.abs(sum(factor * grids[index] for index, factor in terms)).max())
+                shape = shape * (sum(abs(factor) * peaks[index] for index, factor in terms) / peak)
             if share >= 1.0:
                 shapes.append(shape)
             else:
@@ -3568,24 +3580,12 @@ def _mode_mixtures(weights: Sequence[float]) -> list[tuple[tuple[int, float], ..
     return mixtures
 
 
-def _largest_deflection(shape: np.ndarray, m: np.ndarray, n: np.ndarray, products: bool = False) -> float:
-    """Return the deflection of largest magnitude, with its sign, of a sum of sine products.
+def _deflection_grid(shape: np.ndarray, m: np.ndarray, n: np.ndarray, points: int) -> np.ndarray:
+    """Return a sum of sine products at ``points`` points per half-wave of the shortest wave."""
 
-    The grid has eight points per half-wave of the shortest wave (at most 0.5 %
-    too low).  With ``products`` the shape is a sum of a few single products:
-    the grid is finer (0.05 %) and has the peaks of each product, so that the
-    value is exact for one alone.
-    """
-
-    points = 32 if products else 8
     x = np.linspace(0.0, 1.0, points * int(m.max()) + 1)
     y = np.linspace(0.0, 1.0, points * int(n.max()) + 1)
-    if products:
-        used = np.nonzero(shape)[0]
-        x = np.concatenate([x, *((np.arange(waves) + 0.5) / waves for waves in m[used].tolist())])
-        y = np.concatenate([y, *((np.arange(waves) + 0.5) / waves for waves in n[used].tolist())])
-    deflection = np.sin(math.pi * np.outer(x, m)) @ (shape[:, None] * np.sin(math.pi * np.outer(n, y)))
-    return float(deflection.flat[int(np.argmax(np.abs(deflection)))])
+    return np.sin(math.pi * np.outer(x, m)) @ (shape[:, None] * np.sin(math.pi * np.outer(n, y)))
 
 
 def _with_plate_imperfection(modes: Sequence[RitzMode], imperfection: Sequence[float]) -> list[RitzMode]:

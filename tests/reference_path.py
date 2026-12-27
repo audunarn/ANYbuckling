@@ -80,6 +80,7 @@ class Energy:
         p, q, sine = [np.array(x) for x in zip(*keys)]
         px, qy = p * math.pi / length, q * math.pi / width
         airy = e / (px ** 2 + qy ** 2) ** 2
+        self.waves, self.airy, self.size = (px, qy, sine), airy, (length, width)
         # exact to round-off for cos(p pi x / L)^2: more than p pi / 2 points
         xs, wx = np.polynomial.legendre.leggauss(int(1.6 * p.max()) + 14)
         ys, wy = np.polynomial.legendre.leggauss(int(1.6 * q.max()) + 14)
@@ -211,3 +212,48 @@ def first_singular_load(energy, end, share=0.01, disturbance=1e-5):
         y, load, hessian, rate = trial, trial_load, new_hessian, new_rate
         scale = min(1.0, 1.5 * scale)
     return None if load >= end else load
+
+
+def plate_yield_load(energy, panel, start):
+    '''Load factor at first membrane yield (von Mises, no bending) of a U3 panel with uniform stresses, near ``start``.
+
+    Stresses at 60 points per half-wave of the shortest wave, edges included; the path is followed at growing load.
+    '''
+    length, width = energy.size
+    px, qy, sine = energy.waves
+    x = np.linspace(0, length, 60 * int(energy.m.max()) + 1)
+    y = np.linspace(0, width, 60 * int(energy.n.max()) + 1)
+    cx, sx, cy, sy = np.cos(np.outer(x, px)), np.sin(np.outer(x, px)), np.cos(np.outer(y, qy)), np.sin(np.outer(y, qy))
+    assert not np.any(sine)
+
+    def equilibrium(q, load):
+        for _ in range(40):
+            gradient, hessian, _ = energy.derivatives(q, load)
+            step = np.linalg.solve(hessian, -gradient)
+            q = q + step
+            if np.abs(step).max() <= 1e-11 * np.abs(q).max():
+                assert positive_definite(energy.derivatives(q, load)[1])
+                return q
+        raise AssertionError('no equilibrium')
+
+    def ratio(q, load):
+        a = energy.harmonics(q + energy.q0) * energy.airy  # Airy function a cos(p x) cos(q y), tension positive
+        stress_x = -(cx * (a * qy ** 2)) @ cy.T - load * panel.axial_stress_1
+        stress_y = -(cx * (a * px ** 2)) @ cy.T - load * panel.transverse_stress_1
+        shear = -(sx * (a * px * qy)) @ sy.T
+        # the load works on -N_xy w,x w,y, as compression does on -N_x (w,x)^2 / 2
+        total = shear - load * panel.shear_stress
+        return np.sqrt(stress_x ** 2 - stress_x * stress_y + stress_y ** 2 + 3 * total ** 2).max() / panel.yield_stress_plate
+
+    q = np.zeros(len(energy.linear))
+    for load in np.linspace(0, start, 81)[1:]:
+        q = equilibrium(q, load)
+    loads = [start, 1.002 * start]
+    ratios = [ratio(equilibrium(q, load), load) for load in loads]
+    for _ in range(20):
+        load = loads[-1] + (1 - ratios[-1]) * (loads[-1] - loads[-2]) / (ratios[-1] - ratios[-2])
+        q = equilibrium(q, load)
+        loads.append(load), ratios.append(ratio(q, load))
+        if abs(ratios[-1] - 1) < 1e-9:
+            return load
+    raise AssertionError('no yield load')
