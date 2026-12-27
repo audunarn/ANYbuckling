@@ -448,3 +448,19 @@ def test_r2_web_root_of_a_sniped_stiffener_yields_at_the_end_section(sx):
     assert result.ultimate_usage_factor >= abs(root) / 235 * (1 - 1e-3)
     if sx < 0:
         assert result.ultimate_usage_factor <= abs(root) / 235 * 1.05
+
+
+def test_r3_sniped_plate_surface_combines_bending_with_transverse_and_shear_stress():
+    panel = s3(1800, 600, 24, ('Flatbar', 140, 16, 0, 0), sx=-247, sy=80, tau=45, end='Sniped')
+    outer = end_section_stresses(panel)['outer']
+    exact = math.sqrt(outer ** 2 - outer * 80 + 80 ** 2 + 3 * 45 ** 2) / 355
+    assert exact == pytest.approx(1.020991, abs=1e-5)
+    assert S.solve_s3_panel(panel).ultimate_usage_factor >= exact * (1 - 1e-3)
+
+
+def test_r3_sniped_plate_surface_on_the_stiffener_side_is_checked():
+    # sy < 0 with sx > 0: the surface with the larger axial stress governs, whichever side it is on
+    panel = s3(1200, 600, 24, ('Flatbar', 140, 16, 0, 0), sx=-150, sy=-300, end='Sniped')
+    root = end_section_stresses(panel)['root']
+    exact = math.sqrt(root ** 2 + root * 300 + 300 ** 2) / 355
+    assert S.solve_s3_panel(panel).ultimate_usage_factor >= exact * (1 - 1e-3)
