@@ -335,11 +335,12 @@ def test_b8_negative_pressure_points_to_pressure_side():
         _ready_flat().set_stresses(pressure=-0.05)
 
 
-def _ready_cyl():
-    c = _cyl('Orthogonally Stiffened shell')
-    c.set_longitudinal_stiffener()
-    c.set_ring_stiffener()
-    c.set_ring_girder()
+def _ready_cyl(domain):
+    c = _cyl(domain)
+    if c._CylinderMain.LongStfObj is not None:
+        c.set_longitudinal_stiffener()
+    if c._CylinderMain.RingFrameObj is not None:
+        c.set_ring_girder()
     return c
 
 
@@ -358,7 +359,7 @@ def _ready_cyl():
     ('set_ring_girder', 'hw', NAN),
 ])
 def test_b8_cylinder_setters_reject_invalid_input(setter, name, value):
-    cyl = _ready_cyl()
+    cyl = _ready_cyl('Ring Stiffened shell' if setter == 'set_ring_stiffener' else 'Orthogonally Stiffened shell')
     keywords = {name: value}
     if setter == 'set_conical_shell_geometry':
         keywords = dict({'r1': 1000, 'r2': 2000, 'length': 3000, 'thickness': 20}, **keywords)
@@ -410,7 +411,7 @@ def test_b4_without_pressure_the_raw_factor_is_scaled():
 # ---------------------------------------------------------------- B6 plate bending under pressure
 
 def test_b6_plate_lateral_pressure_check():
-    s, t, span, p = 1000.0, 10.0, 3000.0, 0.3
+    s, t, span, p = 1000.0, 10.0, 3000.0, 0.15
     result = _results(_flat(s=s, t=t, span=span, x=0.0, p=p))
     # DNV-RP-C201 (5.1) without in-plane stresses (psi_x = psi_y = 1)
     resistance = 4.0 * 355.0 / 1.15 * (t / s) ** 2 * (1.0 + (s / span) ** 2)
