@@ -1747,7 +1747,7 @@ def _s3_buckling_early_reject_vector(
     stiffener_section, _ = build_effective_stiffener_section(panel, config)
     modes = build_ritz_modes(panel, section, config)
     runtime = _build_ritz_runtime(panel, modes, config)
-    amplitudes, pressure_converged, _ = solve_equilibrium_amplitudes(
+    amplitudes, pressure_converged, _ = _solve_stable_equilibrium(
         panel,
         modes,
         0.0,
@@ -7029,7 +7029,7 @@ def _solve_s3_path(
     modes = build_ritz_modes(panel, section, config, imperfection_sign=imperfection_sign)
     runtime = _build_ritz_runtime(panel, modes, config)
     amplitudes = [0.0 for _ in modes]
-    amplitudes, pressure_converged, pressure_iterations = solve_equilibrium_amplitudes(
+    amplitudes, pressure_converged, pressure_iterations = _solve_stable_equilibrium(
         panel,
         modes,
         0.0,
@@ -7388,7 +7388,7 @@ def _solve_s3_path(
                         )
                         refined_runtime = _build_ritz_runtime(panel, refined_modes, config)
                     refined_amplitudes, refined_converged, refined_iterations = (
-                        solve_equilibrium_amplitudes(
+                        _solve_stable_equilibrium(
                             panel,
                             refined_modes,
                             refined_load,
@@ -7730,7 +7730,7 @@ def _solve_u3_path(
     modes = build_u3_ritz_modes(panel, config, imperfection_sign)
     runtime = _build_ritz_runtime(panel, modes, config)
     amplitudes = [0.0 for _ in modes]
-    amplitudes, pressure_converged, pressure_iterations = solve_equilibrium_amplitudes(
+    amplitudes, pressure_converged, pressure_iterations = _solve_stable_equilibrium(
         panel,
         modes,
         0.0,

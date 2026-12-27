@@ -574,3 +574,9 @@ def test_r6_small_loads_give_the_same_capacity(stf, sx, end):
 def test_r6_small_loads_on_an_unstiffened_plate():
     factors = [solve(u3(2000, 700, 12, sx=load)).ultimate_usage_factor / load for load in (0.01, 1.0, 100.0)]
     assert max(factors) <= min(factors) * (1 + 2e-3)
+@pytest.mark.parametrize('panel', [u3(5000, 1000, 5, tau=100, p=0.005)])
+def test_r8_pressure_preload_finds_the_stable_state(panel):
+    result = solve(panel)
+    assert result.valid
+    without = solve(replace(panel, pressure=0.0)).ultimate_usage_factor
+    assert result.ultimate_usage_factor >= 0.9 * without
