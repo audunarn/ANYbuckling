@@ -346,6 +346,9 @@ class FlatStru():
         Girder: {'Overpressure plate side': UF, 'Overpressure girder side': UF, 'Shear capacity': UF}\n
         Local buckling {'Stiffener': [max web height, max flange outstand], 'Girder': [...]}\n
         (allowable dimensions in mm per DNV-RP-C201 sec. 9.1; 0 means not checked, e.g. flat-bar web)\n
+        With sniped stiffeners 'Local buckling' also holds 'Sniped end plate yield': the plate alone where the\n
+        stiffener ends (von Mises with N_Sd / (s t), against fy / gamma_M). It is a separate check, not part of\n
+        any usage factor above, so it has to be checked in addition to them.\n
         SemiAnalytical returns a method result dictionary with buckling/ultimate UF,\n
         raw UF, validity, and selected UF fields.\n
         Raw UFs are the solver values with the nominal yield stress. 'buckling UF' and 'ultimate UF' are the raw\n
@@ -622,10 +625,10 @@ class FlatStru():
         '''
         api_helpers.check_input(
             positive=dict(buckling_length_factor_stf=buckling_length_factor_stf,
-                          buckling_length_factor_girder=buckling_length_factor_girder),
+                          buckling_length_factor_girder=buckling_length_factor_girder,
+                          stf_dist_between_lateral_supp=stf_dist_between_lateral_supp,
+                          girder_dist_between_lateral_supp=girder_dist_between_lateral_supp),
             non_negative=dict(min_lat_press_adj_span=min_lat_press_adj_span,
-                              stf_dist_between_lateral_supp=stf_dist_between_lateral_supp,
-                              girder_dist_between_lateral_supp=girder_dist_between_lateral_supp,
                               panel_length_Lp=panel_length_Lp, load_factor_stresses=load_factor_stresses,
                               load_factor_pressure=load_factor_pressure))
         calculation_method = self._buckling_method if calculation_method is None else calculation_method
