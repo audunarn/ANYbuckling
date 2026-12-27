@@ -1769,16 +1769,15 @@ class CylinderAndCurvedPlate():
 
         sa0sd = -sasd if sasd<0 else 0
 
-        if sa0sd >= fE:
-            # At or above the Euler stress the bending magnification in (3.8.2) has no stable solution.
+        if sa0sd == 0 and smsd == 0:
+            stab_uf = 0.0  # no column load, as in unstiffened_column_buckling
+        elif sa0sd >= fE or fakd <= 0 or fkcd <= 0:
+            # At or above the Euler stress the bending magnification in (3.8.2) has no stable solution. fak = 0: the
+            # other stresses alone exhaust the shell and nothing is left for the column load.
             stab_uf = math.inf
-            stab_chk = False
-        elif fakd*fkcd == 0:
-            stab_uf = 0
-            stab_chk = False
         else:
             stab_uf = sa0sd / fkcd + (abs(smsd) / (1 - sa0sd / fE)) / fakd
-            stab_chk = stab_uf <= 1
+        stab_chk = stab_uf <= 1
 
         #print("Stability requirement satisfied") if stab_chk else print("Not acceptable")
         # Sec. 3.9   Torsional buckling:  moved to the top

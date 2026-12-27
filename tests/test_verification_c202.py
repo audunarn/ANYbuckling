@@ -588,6 +588,25 @@ def test_v15_external_pressure_keeps_both_requirements():
 
 
 # ---------------------------------------------------------------------------------------------------------
+# C19: a column on a shell whose capacity is exhausted by the other stresses
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('domain', FULL + PANEL[2:])
+@pytest.mark.parametrize('loads, uf', [
+    (dict(sasd=-20), math.inf), (dict(smsd=10), math.inf), (dict(sasd=50, smsd=-10), math.inf), (dict(), 0.0)])
+def test_c19_exhausted_shell_has_no_column_capacity(domain, loads, uf):
+    # sigma_h = -450 MPa: for every axial stress x sigma_j^2 = x^2 + 450x + 450^2 >= (sqrt(3)/2*450)^2 > fy^2, so
+    # no axial stress satisfies sigma_j <= fks and fak = 0. Without axial load and bending there is no column load.
+    assert math.sqrt(3) / 2 * 450 > 355
+    c = build(domain)
+    c.set_stresses(shsd=-450, **loads)
+    assert shell_uf(c) > 1
+    data = c.get_buckling_results()
+    assert data['Column stability UF'] == uf
+    assert data['Column stability check'] is (uf == 0)
+    assert not accepted(c)
+
+
+# ---------------------------------------------------------------------------------------------------------
 # V20: unit of the pressure in the force conversion
 # ---------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize('unit', ['m', None])
