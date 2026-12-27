@@ -625,10 +625,10 @@ class FlatStru():
         '''
         api_helpers.check_input(
             positive=dict(buckling_length_factor_stf=buckling_length_factor_stf,
-                          buckling_length_factor_girder=buckling_length_factor_girder),
+                          buckling_length_factor_girder=buckling_length_factor_girder,
+                          stf_dist_between_lateral_supp=stf_dist_between_lateral_supp,
+                          girder_dist_between_lateral_supp=girder_dist_between_lateral_supp),
             non_negative=dict(min_lat_press_adj_span=min_lat_press_adj_span,
-                              stf_dist_between_lateral_supp=stf_dist_between_lateral_supp,
-                              girder_dist_between_lateral_supp=girder_dist_between_lateral_supp,
                               panel_length_Lp=panel_length_Lp, load_factor_stresses=load_factor_stresses,
                               load_factor_pressure=load_factor_pressure))
         calculation_method = self._buckling_method if calculation_method is None else calculation_method

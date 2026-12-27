@@ -556,3 +556,42 @@ def test_sniped_end_plate_yield_covers_both_edges_and_both_ends(sx1, sx2):
 def test_continuous_stiffener_has_no_sniped_end_check():
     case = dict(SNIPED_END, stiffener_support='Continuous')
     assert 'Sniped end plate yield' not in _panel(sx=-175, **case).get_buckling_results()['Local buckling']
+
+
+# Review round 4 - clause 5 with varying stresses, lateral support distance zero, crossing found without underflow
+def _clause5_usage(s, t, l, sx, sy, tau, p, fy, gamma_m):
+    '''DNV-RP-C201 (5.1)-(5.4) for one point of the plate.'''
+    sj2 = (sx ** 2 + sy ** 2 - sx * sy + 3 * tau ** 2) / fy ** 2
+    root_y, root_x = (1 - 0.75 * (v / fy) ** 2 - 3 * (tau / fy) ** 2 for v in (sx, sy))
+    if sj2 >= 1 or min(root_x, root_y) <= 0:
+        return math.inf
+    psi_y, psi_x = (1 - sj2) / math.sqrt(root_y), (1 - sj2) / math.sqrt(root_x)
+    return p / (4 * fy / gamma_m * (t / s) ** 2 * (psi_y + (s / l) ** 2 * psi_x))
+
+
+@pytest.mark.parametrize('sx, sy, tau, p, gamma_m, reference', [
+    ((-130, -130), (80, -80), 0, 0.416, 1.15, 1.028201),        # reference values of the independent review
+    ((-355, -355), (-100, 0), 0, 0.03, 1.0, math.inf),
+    ((60, -90), (40, 40), 30, 0.2, 1.15, None),
+    ((-90, 60), (40, 10), 30, 0.2, 1.15, None),
+    ((50, 50), (30, 30), 20, 0.2, 1.15, None)])
+def test_plate_pressure_check_covers_every_corner(sx, sy, tau, p, gamma_m, reference):
+    panel = _panel(UNSTIFFENED, s=600, t=12, l=2400, p=p)
+    panel.set_material(mat_yield=FY, emodule=E, material_factor=gamma_m, poisson=0.3)
+    panel.set_stresses(pressure=p, sigma_x1=sx[0], sigma_x2=sx[1], sigma_y1=sy[0], sigma_y2=sy[1], tau_xy=tau)
+    expected = max(_clause5_usage(600, 12, 2400, x, y, tau, p, FY, gamma_m) for x in sx for y in sy)
+    if reference is not None:
+        assert expected == pytest.approx(reference, abs=1e-6)
+    uf = panel._FlatStructure.unstiffened_plate_buckling()['UF Pnt. 5  Lateral loaded plates']
+    assert uf == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.parametrize('name', ['stf_dist_between_lateral_supp', 'girder_dist_between_lateral_supp'])
+def test_lateral_support_distance_zero_is_refused(name):
+    with pytest.raises(ValueError, match=name):
+        _panel(GIRDER, s=700, t=20, l=3000, lg=6000, p=.025, sy=-20, **{name: 0})
+
+
+def test_least_maximum_finds_a_crossing_of_tiny_slopes():
+    from anybuckling.prescriptive.plates import _least_maximum
+    assert _least_maximum(lambda z: [1e-170 * z, -1e-170 * z], -1, 1) == 0

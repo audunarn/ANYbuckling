@@ -41,7 +41,7 @@ def _least_maximum(values, lowest, highest):
     points = [0.0, 1.0]     # as fractions of the interval
     for (a_first, a_last), (b_first, b_last) in itertools.combinations(zip(first, last), 2):
         difference_first, difference_last = a_first - b_first, a_last - b_last
-        if difference_first * difference_last < 0:
+        if (difference_first < 0 < difference_last) or (difference_last < 0 < difference_first):
             points.append(difference_first / (difference_first - difference_last))
     return min(max(values(lowest + point * (highest - lowest))) for point in points)
 
@@ -1847,22 +1847,22 @@ class AllStructure():
             math.sqrt(sx**2 + sy**2 - sx*sy + 3*tsd**2) for sx in (sig_x1, sig_x2) for sy in (sig_y1, sig_y2)
         )/fy*gammaM
 
-        #psi_x =max([0,(1-math.pow(sjsd/fy,2))/math.sqrt(1-3/4*math.pow(sysd/fy,2)-3*math.pow(tsd/fy,2))])
-        psi_x =max([0,(1-math.pow(sjsd/fy,2))/math.sqrt(1-3/4*math.pow(sysd/fy,2)-3*math.pow(tsd/fy,2))]) \
-            if 1-3/4*math.pow(sysd/fy,2)-3*math.pow(tsd/fy,2) > 0 else 0
-        psi_x_chk = (1-3/4*math.pow(sy1sd/fy,2)-3*math.pow(tsd/fy,2))>0
-
-        psi_y = max([0,(1-math.pow(sjsd/fy,2))/math.sqrt(1-3/4*math.pow(sxsd/fy,2)-3*math.pow(tsd/fy,2))]) \
-            if 1-3/4*math.pow(sxsd/fy,2)-3*math.pow(tsd/fy,2) > 0 else 0
-        psi_y_chk = (1 - 3 / 4 * math.pow(sxsd / fy, 2) - 3 * math.pow(tsd / fy, 2)) > 0
+        # Clause 5, (5.1)-(5.4). It is a yield check, so it is evaluated with the signed stresses at every corner of
+        # the panel, not with the sec. 6.8 stresses; the smallest resistance counts.
+        def pressure_resistance(sx, sy):
+            sj = math.sqrt(math.pow(sx,2) + math.pow(sy,2) - sx*sy + 3*math.pow(tsd,2))
+            root_x = 1-3/4*math.pow(sy/fy,2)-3*math.pow(tsd/fy,2)
+            root_y = 1-3/4*math.pow(sx/fy,2)-3*math.pow(tsd/fy,2)
+            if not (root_x > 0 and root_y > 0):
+                return -1
+            psi_x = max([0,(1-math.pow(sj/fy,2))/math.sqrt(root_x)])
+            psi_y = max([0,(1-math.pow(sj/fy,2))/math.sqrt(root_y)])
+            return 4 * fy / gammaM * math.pow(t / s,2) * (psi_y + math.pow(s / l, 2) * psi_x)
 
         if gammaM * s * l == 0:
             Psd_max_press = 0
         else:
-            if all([psi_x_chk, psi_y_chk]):
-                Psd_max_press = (4 * fy / gammaM * math.pow(t / s,2) * (psi_y + math.pow(s / l, 2) * psi_x))
-            else:
-                Psd_max_press = -1
+            Psd_max_press = min(pressure_resistance(sx, sy) for sx in {sig_x1, sig_x2} for sy in {sig_y1, sig_y2})
 
         if Psd_max_press <= 0:
             # The in-plane stresses leave no resistance to lateral pressure (psi_x, psi_y exhausted): a plate
