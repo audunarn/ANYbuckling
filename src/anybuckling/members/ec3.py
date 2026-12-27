@@ -90,7 +90,7 @@ def buckling_curves(section, s460, thick_box_welds):
         curve = ('a0' if s460 else 'a') if s.forming == HOT_FINISHED else 'c'
         return curve, curve
     if s.kind == 'welded box':
-        curve = 'c' if thick_box_welds and s.b / s.tf < 30 and s.h / s.tw < 30 else 'b'
+        curve = 'c' if thick_box_welds and min(s.b / s.tf, s.h / s.tw) < 30 else 'b'
         return curve, curve
     return 'c', 'c'
 
@@ -223,7 +223,9 @@ def _cross_section_factor(section, plastic, f, N, My, Mz):
             return y <= 1 - axial ** 1.7
         ry = y / min(1.0, (1 - axial) / (1 - 0.5 * aw))                                                 # (6.36), (6.39)
         if s.is_i:
-            rz = z / (1.0 if axial <= aw else 1 - ((axial - aw) / (1 - aw)) ** 2)                       # (6.37), (6.38)
+            # 1 - q^2 with q = (n - a)/(1 - a), written so that it is never rounded to zero
+            p = (1 - axial) / (1 - aw)
+            rz = z / (1.0 if axial <= aw else p * (2 - p))                      # (6.37), (6.38)
             return ry <= 1 and ry ** 2 + rz ** max(1.0, 5 * axial) <= 1                                 # (6.41)
         return ry + z / min(1.0, (1 - axial) / (1 - 0.5 * af)) <= 1                                     # (6.40), (6.41)
 
@@ -422,6 +424,8 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
     refusals = []
     if min(s.tw, s.tf) < 0.003:
         refusals.append('Plates thinner than 3 mm are outside EN 1993-1-1 (1.1.2)')
+    if fy < 215e6:
+        refusals.append('A yield strength below 215 MPa is outside EN 1993-1-1 (Table 3.1)')
     if fy > 460e6:
         refusals.append('A yield strength above 460 MPa is outside EN 1993-1-1')
     if any(not 0.5 * L <= value <= L for value in lengths.values()):
@@ -530,7 +534,8 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         moment = _tube_moment((My1, My2), (Mz1, Mz2), qz, L, math.hypot(My_max, Mz_max))
         steps.update({'Cm M': moment, 'kyy/Cmy': kyy})
         checks['beam-column (6.61)'] = worst + kyy * moment / (Wy * f1)
-    elif compression and (My_max > 0 or Mz_max > 0):
+    elif s.kind != 'tube' and My_max > 0 and Mz_max > 0 or compression and max(My_max, Mz_max) > 0:
+        # Also without compression, with N = 0: otherwise nothing combines lateral-torsional buckling with Mz
         cy, cz = equivalent_moment_factor(My1, My2, middle), equivalent_moment_factor(Mz1, Mz2, (Mz1 + Mz2) / 2)
         kyy, kyz, kzy, kzz = _interaction_factors(s, plastic, not held, (slenderness['y'], slenderness['z']),
                                                   (usage['y'], usage['z']), (cy, cz, cy))

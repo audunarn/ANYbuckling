@@ -36,8 +36,8 @@ The last column is the printed page number of the standard.
 Covered: rolled and welded doubly symmetric I-sections, round tubes and welded boxes, with axial force, end moments
 about both axes and a uniform load along z; T-sections with axial force only.
 
-Refused with a reason and without a usage factor: class 4 sections; T-sections in bending; yield strength above
-460 MPa; plates below 3 mm; buckling lengths outside 0.5 to 1.0 times the length (sway, supports between the ends);
+Refused with a reason and without a usage factor: class 4 sections; T-sections in bending; yield strength below
+215 or above 460 MPa; plates below 3 mm; buckling lengths outside 0.5 to 1.0 times the length (sway, supports between the ends);
 shear above half the plastic resistance; webs that need a shear buckling check; webs too
 thin to hold the compression flange in place; rolled sections outside Table 6.2;
 bending about z when z is the strong axis; a load height outside the section; moments about both axes when one of them
@@ -53,13 +53,18 @@ not covered, and neither is the web at supports and other points where a force i
 ## Choices where the standard leaves room
 
 * The class must hold along the whole member. With axial compression, a web is worst where My is smallest. An I-section
-  whose web is class 4 in pure compression is therefore refused if My is zero anywhere along the member.
+  whose web is class 4 in pure compression is therefore refused if My is zero anywhere along the member. For the same
+  reason the result can jump to a more severe class when a very small compression is added.
 * The web class follows from the exact plastic stress block for the ratio of axial force to moment. Flanges count as
   uniformly compressed. So do the webs of a box that is also bent about z.
 * The largest My and Mz are combined in the section check, also when they occur at different places.
 * The critical moment is calculated by an energy method for the actual moment diagram and load height, not with
   tabulated factors.
 * For an I-section, the first term of (6.62) uses the more severe of buckling about z and torsional buckling.
+* Table 6.2 gives two ratios for boxes with thick welds and does not say whether both must be below 30. One is enough
+  here, which gives the lower curve.
+* The combined check (6.61) and (6.62) is written for axial compression. It is also made without compression, with
+  N = 0, when there are moments about both axes. Nothing else would combine lateral-torsional buckling with Mz.
 * Annex B has one table for members that can twist and one for those that cannot. I-sections use the first one unless
   they are restrained. An unrestrained box always uses the larger factor of both, which is on the safe side for a box
   with a high torsional stiffness.

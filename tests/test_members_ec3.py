@@ -17,6 +17,7 @@ IPE300 = MemberSection.rolled_i(.3, .15, .0071, .0107, .015)
 IPE500 = MemberSection.rolled_i(.5, .2, .0102, .016, .021)
 WELDED = MemberSection.welded_i(.4, .25, .010, .014)            # flange c/t = 8.57: class 3 in S355
 TUBE = MemberSection.tube(.2191, .008, 'hot finished')
+HEB300 = MemberSection.rolled_i(.3, .3, .011, .019, .027)
 BOX = MemberSection.welded_box(.3, .2, .012, .012)
 TEE = MemberSection.tee(.1, .01, .15, .015)
 
@@ -59,6 +60,9 @@ def test_curves_change_exactly_at_the_limits_of_table_6_2():
 
 def test_box_with_thin_welds():
     assert ec3.buckling_curves(BOX, False, thick_box_welds=False) == ('b', 'b')
+    # one of the two ratios below 30 is enough
+    assert ec3.buckling_curves(MemberSection.welded_box(.6, .3, .019, .020), False, thick_box_welds=True) == ('c', 'c')
+    assert ec3.buckling_curves(MemberSection.welded_box(.6, .6, .020, .020), False, thick_box_welds=True) == ('b', 'b')
 
 
 # ---- section class
@@ -314,9 +318,40 @@ def test_interaction_for_every_table_row(section, W, L, restrained):
     assert r.checks['beam-column (6.62)'] == pytest.approx(nz + k[2] * my + k[3] * mz, rel=1e-6)
 
 
+@pytest.mark.parametrize('section, loads, expected', [
+    (MemberSection.rolled_i(.3, .15, .0071, .0107, .015), dict(L=6.0, My=(44e3, 44e3), Mz=(24e3, 24e3)), 1.117),
+    (HEB300, dict(L=10.0, qz=-22e3, load_height=.15, Mz=(1.2e5, 1.2e5)), 1.103),
+    (MemberSection.welded_box(.60, .15, .012, .020), dict(L=14.0, My=(6e5, 6e5), Mz=(1e5, 1e5)), None)])
+def test_lateral_buckling_with_bending_about_z_and_no_compression(section, loads, expected):
+    '''Tension or no axial force must not give a lower result than a compression of 1 N.'''
+    reference = run(section, N=-1.0, **loads).uf
+    assert expected is None or reference == pytest.approx(expected, abs=1e-3)
+    for N in (0.0, 1.0, 5e4):
+        assert run(section, N=N, **loads).uf == pytest.approx(reference, rel=1e-4)
+
+
+def test_no_jump_at_zero_axial_force():
+    for section in (HEB200, HEB300, BOX, TUBE):
+        for My in ((0, 0), (4e4, 4e4), (4e4, -2e4)):
+            for Mz in ((0, 0), (1e4, 1e4), (-1e4, 5e3)):
+                for held in (False, True):
+                    a, b = (run(section, L=6.0, N=N, My=My, Mz=Mz, torsionally_restrained=held).uf for N in (-1e-3, 0.0))
+                    assert a == pytest.approx(b, rel=1e-6, abs=1e-6)
+
+
+def test_axial_force_with_moments_of_rounding_size():
+    s = MemberSection.welded_i(0.41543020813571646, 0.20771510406785823, 0.02531672722927411, 0.04)
+    N = -3998385.076446686
+    reference = run(s, L=9.0, N=N).uf
+    assert run(s, L=9.0, N=N, My=(5.036169602510492e-13, 0), Mz=(0, 8.893066983713428e-15)).uf == pytest.approx(reference)
+    for i in range(200):
+        for m in (1e-14, 1e-10, 1e-6):
+            assert run(s, L=9.0, N=N * (1 + i / 1000), My=(m, 0), Mz=(0, m / 7)).uf == pytest.approx(reference * (1 + i / 1000), rel=1e-3)
+
+
 def test_slender_box_uses_the_table_for_members_that_twist():
     s = MemberSection.welded_box(.60, .15, .012, .020)
-    loads = dict(L=14.0, N=-1e5, My=(875e3, 875e3))
+    loads = dict(L=14.0, N=-1e5, My=(875e3, 875e3), thick_box_welds=False)
     r, held = run(s, **loads), run(s, torsionally_restrained=True, **loads)
     assert r.steps['chi LT'] < 1 and r.steps['kzy'] == pytest.approx(.981269, abs=1e-5)
     assert r.checks['beam-column (6.62)'] == r.uf == pytest.approx(1.060411, abs=1e-4)
@@ -659,7 +694,7 @@ def test_tension_gives_no_credit():
 
 @pytest.mark.parametrize('section, change, word', [
     (IPE500, dict(N=-1e5), 'class 4'), (TEE, dict(My=(1e3, 0)), 'T-section'), (TEE, dict(qz=1e3), 'T-section'),
-    (TEE, dict(Mz=(1e3, 0)), 'T-section'), (HEB200, dict(fy=500e6, N=-1e5), '460'),
+    (TEE, dict(Mz=(1e3, 0)), 'T-section'), (HEB200, dict(fy=500e6, N=-1e5), '460'), (HEB200, dict(fy=214.9e6, N=-1e5), '215'),
     (HEB200, dict(buckling_length_z=8.0, N=-1e5), 'buckling length'), (HEB200, dict(buckling_length_y=1.0, N=-1e5), 'buckling length'),
     (HEB200, dict(L=.3, My=(1e5, -1e5)), 'shear'), (HEB200, dict(L=.1, Mz=(5e4, -5e4)), 'shear'),
     (MemberSection.welded_i(.9, .3, .01, .02), dict(My=(1e5, 0)), 'shear buckling'),
