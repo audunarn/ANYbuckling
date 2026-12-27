@@ -1969,6 +1969,10 @@ class AllStructure():
         '''
         Buckling of the stiffened plate, sec. 7.
 
+        This evaluates the stresses given in unstf_pl_data only: where the end stresses change sign, one side of
+        them (unstiffened_plate_buckling() gives the compression side). plate_buckling() is the complete check, it
+        evaluates both sides and reports the larger usage factor.
+
         With a tensile axial force (N_Sd < 0) the yield resistance N_Rd replaces N_ks,Rd and N_kp,Rd in
         eq. (7.50)-(7.64) and no amplification 1/(1 - N_Sd/N_E) is applied, see _tension_section_usage.
         z* of a continuous member is varied as 7.7.1 allows, also when the axial force is tensile. This assumes
@@ -2366,6 +2370,10 @@ class AllStructure():
     def girder(self, unstf_pl_data = None, stf_pl_data = None, optmizing = False):
         '''
         Buckling of girder.
+
+        This evaluates the stresses given in unstf_pl_data only: where the end stresses change sign, one side of
+        them (unstiffened_plate_buckling() gives the compression side). plate_buckling() is the complete check, it
+        evaluates both sides and reports the larger usage factor.
 
         With a tensile girder force (N_y,Sd < 0) the yield resistance N_Rd replaces N_ks,Rd and N_kp,Rd in
         the interaction formulas and no amplification is applied, see _tension_section_usage.
