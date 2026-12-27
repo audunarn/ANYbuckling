@@ -1237,3 +1237,21 @@ def test_t3_a_perfect_plate_with_one_mode_follows_the_stable_branch(waves, slend
     assert result.ultimate_usage_factor == pytest.approx(one_mode_usage_factor(slenderness, 160), rel=1e-5)
     if (waves, slenderness) == (1, 80):
         assert result.ultimate_usage_factor == pytest.approx(0.763245, rel=1e-6)
+
+
+OLD_CONTROLS = dict(min_load_step=1e-4, load_step_cutback=0.5, max_load_step_cutbacks=12, use_accelerated_s3_continuation=False,
+                    continuation_refinement_tolerance=1e-5, continuation_refinement_max_iterations=10)
+
+
+@pytest.mark.parametrize('name, value', [
+    ('min_load_step', 0.01), ('load_step_cutback', 0.25), ('max_load_step_cutbacks', 5), ('use_accelerated_s3_continuation', True),
+    ('continuation_refinement_tolerance', 1e-3), ('continuation_refinement_max_iterations', 3)])
+def test_t4_former_controls_are_accepted_with_a_warning(name, value, recwarn):
+    config = S.S3SolverConfig(**{name: OLD_CONTROLS[name]})
+    assert config == S.S3SolverConfig() and not recwarn.list
+    with pytest.warns(DeprecationWarning, match=name) as record:
+        config = S.S3SolverConfig(**{name: value})
+    assert len(record) == 1 and record[0].filename == __file__
+    assert getattr(config, name) == value
+    panel = u3(1600, 800, 12, sx=150)
+    assert S.solve_u3_panel(panel, config).ultimate_usage_factor == solve(panel).ultimate_usage_factor

@@ -25,7 +25,8 @@ import json
 import math
 import random
 import statistics
-from dataclasses import asdict, dataclass, field, replace
+import warnings
+from dataclasses import asdict, dataclass, field, fields, replace
 from collections import OrderedDict
 from functools import cached_property
 from pathlib import Path
@@ -235,6 +236,17 @@ class U3PanelInput:
         return 0.5 * (self.transverse_stress_1 + self.transverse_stress_2)
 
 
+# Controls of the former load stepping.
+UNUSED_CONFIG_FIELDS = frozenset({
+    "min_load_step",
+    "load_step_cutback",
+    "max_load_step_cutbacks",
+    "use_accelerated_s3_continuation",
+    "continuation_refinement_tolerance",
+    "continuation_refinement_max_iterations",
+})
+
+
 @dataclass(frozen=True, kw_only=True)
 class S3SolverConfig:
     """Numerical and covered-domain controls for the reduced S3 solver.
@@ -283,16 +295,20 @@ class S3SolverConfig:
     s3_major_yield_reserve_factor: float = 1.0
     yield_utilization_limit: float = 1.0
     pressure_yield_limit: float = 1.0
-    # Sniped stiffeners: "puls" multiplies the transverse and shear stress by
-    # A / A_plate in the ultimate capacity, as PULS does; "mechanical" uses the
-    # applied stresses.  See ``_ultimate_load_panel``.
-    sniped_stress_convention: str = "puls"
     max_load_factor: float = 100.0
     # Load-factor step; the continuation also limits every step relative to the
     # local elastic factor and the current load, see ``_next_load_step``.
     initial_load_step: float = 0.5
     load_step_growth: float = 2.0
     max_load_step: float | None = None
+    # Without effect since the load path chooses its steps itself; still
+    # accepted, see ``__post_init__``.
+    min_load_step: float = 1.0e-4
+    load_step_cutback: float = 0.5
+    max_load_step_cutbacks: int = 12
+    use_accelerated_s3_continuation: bool = False
+    continuation_refinement_tolerance: float = 1.0e-5
+    continuation_refinement_max_iterations: int = 10
     newton_max_iterations: int = 40
     newton_tolerance: float = 1.0e-7
     min_aspect_ratio: float = 0.15
@@ -331,6 +347,23 @@ class S3SolverConfig:
     # Set it to False to use exactly the configured mode tuples (faster, but
     # the ultimate is then not converged for a/b > 1).
     auto_mode_count: bool = True
+    # Sniped stiffeners: "puls" multiplies the transverse and shear stress by
+    # A / A_plate in the ultimate capacity, as PULS does; "mechanical" uses the
+    # applied stresses.  See ``_ultimate_load_panel``.
+    sniped_stress_convention: str = "puls"
+
+    def __post_init__(self) -> None:
+        unused = [
+            item.name for item in fields(self)
+            if item.name in UNUSED_CONFIG_FIELDS and getattr(self, item.name) != item.default
+        ]
+        if unused:
+            # Level 3: the caller of the generated __init__.
+            warnings.warn(
+                f"S3SolverConfig: {', '.join(unused)} without effect; the load path chooses its steps itself",
+                DeprecationWarning,
+                stacklevel=3,
+            )
 
 
 @dataclass(frozen=True)
