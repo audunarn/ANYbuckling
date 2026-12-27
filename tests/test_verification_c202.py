@@ -661,6 +661,65 @@ def test_r1_axial_stress_in_ring_inertia(domain, a, m, x):
 
 
 # ---------------------------------------------------------------------------------------------------------
+# Review round 1: a design with a non-finite input or utilisation is never accepted
+# ---------------------------------------------------------------------------------------------------------
+LOADS = ['_sasd', '_smsd', '_tTsd', '_tQsd', '_psd', '_shsd']
+INPUTS = ['_E', '_v', '_mat_yield', '_mat_factor', '_delta0', '_panel_spacing', '_length_between_girders']
+CONE_FORCES = ['_cone_Nsd', '_cone_M1sd', '_cone_M2sd', '_cone_Tsd', '_cone_Q1sd', '_cone_Q2sd']
+
+
+def assert_refused(core, name):
+    for call in (lambda: core.get_utilization_factors(optimizing=True), core.get_utilization_factors):
+        with pytest.raises(ValueError, match='not a finite number.*' + name):
+            call()
+
+
+@pytest.mark.parametrize('value', [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize('domain', FULL + PANEL + [CONE])
+def test_r1_non_finite_input_is_refused(domain, value):
+    c = build(domain)
+    if domain == CONE:
+        c.set_conical_forces(Nsd=-100, M1sd=10, psd=-0.01)
+    else:
+        c.set_stresses(sasd=-20, smsd=5, psd=-0.01)
+    core = c._CylinderMain
+    before = core.get_utilization_factors()
+    shell = ['_radius', '_thk', '_dist_between_rings', '_tot_cyl_length', '_k_factor']
+    targets = [(core, name) for name in LOADS + INPUTS] + [(core._Shell, name) for name in shell]
+    if domain == CONE:
+        targets += [(core, name) for name in CONE_FORCES]
+        targets += [(core._Shell, name) for name in ('_cone_r1', '_cone_r2', '_cone_length', '_cone_alpha')]
+    for obj in (core._LongStf, core._RingStf, core._RingFrame):
+        targets += [] if obj is None else [(obj, name) for name in ('hw', 'tw', 'b', 'tf')]
+    for obj, name in targets:
+        old = getattr(obj, name)
+        setattr(obj, name, value)
+        assert_refused(core, name.strip('_'))
+        setattr(obj, name, old)
+    after = core.get_utilization_factors()
+    assert {k: v for k, v in after.items() if 'detailed' not in k} == \
+        {k: v for k, v in before.items() if 'detailed' not in k}
+
+
+@pytest.mark.parametrize('loads', [dict(psd=math.nan), dict(sasd=math.inf)])
+@pytest.mark.parametrize('method', ['column_buckling', 'unstiffened_shell', 'longitudinally_stiffened_shell'])
+def test_r1_non_finite_load_is_refused_by_the_separate_checks(method, loads):
+    c = build(FULL[1])
+    c.set_stresses(**loads)
+    with pytest.raises(ValueError, match='not a finite number'):
+        getattr(c._CylinderMain, method)()
+
+
+@pytest.mark.parametrize('optimizing', [True, False])
+def test_r1_undefined_utilisation_is_refused(monkeypatch, optimizing):
+    core = build(FULL[2])._CylinderMain
+    core.set_stresses_and_pressure({'sasd': -20e6, 'smsd': 0, 'tTsd': 0, 'tQsd': 0, 'psd': 0, 'shsd': 0})
+    monkeypatch.setattr(core, 'ring_stiffened_shell', lambda **kwargs: [math.nan, math.nan])
+    with pytest.raises(ValueError, match='Ring stiffened shell'):
+        core.get_utilization_factors(optimizing=optimizing)
+
+
+# ---------------------------------------------------------------------------------------------------------
 # V20: unit of the pressure in the force conversion
 # ---------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize('unit', ['m', None])

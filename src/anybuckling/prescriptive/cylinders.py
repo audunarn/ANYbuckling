@@ -458,10 +458,37 @@ class CylinderAndCurvedPlate():
     def _ring_frame_excluded(self, val):
         self.__ring_frame_excluded = val
 
+    def _assert_finite_input(self):
+        '''
+        Raises ValueError if a load, material or geometry value is nan or infinite. Comparisons with nan are False, so
+        such a value could otherwise pass a check that rejects UF > 1. Missing input (None) is handled by the checks.
+        '''
+        owners = [('', vars(self)), ('shell ', vars(self._Shell))]
+        for name, obj in (('longitudinal stiffener ', self._LongStf), ('ring stiffener ', self._RingStf),
+                          ('ring frame ', self._RingFrame)):
+            if obj is not None:
+                owners.append((name, {'hw': obj._web_height, 'tw': obj._web_th, 'b': obj._flange_width,
+                                      'tf': obj._flange_th, 'spacing': obj._spacing}))
+        for owner, values in owners:
+            for name, value in values.items():
+                if isinstance(value, (float, np.floating)) and not math.isfinite(value):
+                    raise ValueError('Input is not a finite number: ' + owner + name.strip('_') + ' = ' + str(value))
+
     def get_utilization_factors(self, optimizing = False, empty_result_dict = False):
         '''
-        If optimizing running time must be reduced.
+        Utilisation factors of all checks. If optimizing running time must be reduced: returns
+        (accepted, governing check, results) and stops at the first check that is not satisfied.
+
+        Raises ValueError when an input or a calculated utilisation factor is not a number: such a design has no valid
+        result and must not be accepted.
         '''
+        utilization = self._calculate_utilization_factors(optimizing=optimizing, empty_result_dict=empty_result_dict)
+        for key, value in (utilization[2] if isinstance(utilization, tuple) else utilization).items():
+            if isinstance(value, (float, np.floating)) and math.isnan(value):
+                raise ValueError('The utilisation factor is not a number: ' + key)
+        return utilization
+
+    def _calculate_utilization_factors(self, optimizing = False, empty_result_dict = False):
         # Local buckling of stiffeners
 
         results = {'Unstiffened shell': None,
@@ -631,8 +658,9 @@ class CylinderAndCurvedPlate():
 
     def shell_buckling(self):
         '''
-        Main sheet to calculate cylinder buckling.
+        Main sheet to calculate cylinder buckling. Every check uses this result, so the input is validated here.
         '''
+        self._assert_finite_input()
         stucture_objects = {'Unstiffened':self._Shell, 'Long Stiff.': self._LongStf, 'Ring Stiffeners': self._RingStf,
                             'Heavy ring Frame': self._RingFrame}
         stf_type = ['T', 'FB', 'T']
@@ -968,6 +996,7 @@ class CylinderAndCurvedPlate():
             'tot_cyl_length': shell.tot_cyl_length,
         }
 
+        self._assert_finite_input()
         equivalent_radius = shell.cone_equivalent_radius()
         equivalent_length = shell.cone_equivalent_length()
         r_min = min(shell.cone_r1, shell.cone_r2)
