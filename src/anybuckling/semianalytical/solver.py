@@ -415,15 +415,6 @@ class MembraneField:
 
 
 @dataclass(frozen=True)
-class CurvaturePoint:
-    x_fraction: float
-    y_fraction: float
-    d2x: np.ndarray
-    d2y: np.ndarray
-    dxy: np.ndarray
-
-
-@dataclass(frozen=True)
 class RitzRuntime:
     modes: Sequence[RitzMode]
     linear: np.ndarray
@@ -433,13 +424,6 @@ class RitzRuntime:
     imperfection: np.ndarray
     max_delta: np.ndarray
     geometric_coupling: dict[str, Any]
-    plate_curvature_points: tuple[CurvaturePoint, ...]
-    global_centerline_curvature_points: tuple[CurvaturePoint, ...]
-    plate_x_fractions: np.ndarray
-    plate_y_fractions: np.ndarray
-    plate_d2x: np.ndarray
-    plate_d2y: np.ndarray
-    plate_dxy: np.ndarray
     global_centerline_d2x: np.ndarray
     membrane: MembraneField | None = None
 
@@ -2784,59 +2768,50 @@ def _mode_linear_terms(
     return kx, ky, linear_stiffness, max(geometric_stiffness, 0.0), nonlinear_stiffness
 
 
-def _sin_cos_integral(sine_mode: int, cosine_mode: int, length: float) -> float:
-    """Return the Fourier integral int_0^L sin(p*pi*x/L) cos(q*pi*x/L) dx."""
+def _sin_cos_integrals(sine_modes: np.ndarray, cosine_modes: np.ndarray, length: float) -> np.ndarray:
+    """Return the Fourier integrals int_0^L sin(p*pi*x/L) cos(q*pi*x/L) dx."""
 
-    def harmonic_integral(harmonic: int) -> float:
-        if harmonic == 0 or harmonic % 2 == 0:
-            return 0.0
-        return 2.0 / harmonic
+    def harmonic_integrals(harmonics: np.ndarray) -> np.ndarray:
+        odd = harmonics % 2 != 0
+        return np.where(odd, 2.0 / np.where(odd, harmonics, 1), 0.0)
 
     return (
         0.5
         * length
         / math.pi
         * (
-            harmonic_integral(sine_mode + cosine_mode)
-            + harmonic_integral(sine_mode - cosine_mode)
+            harmonic_integrals(sine_modes + cosine_modes)
+            + harmonic_integrals(sine_modes - cosine_modes)
         )
     )
 
 
-def _rectangular_mode_shear_geometric_integral(
+def _shear_geometric_integrals(
     length: float,
     width: float,
-    first: RitzMode,
-    second: RitzMode,
-) -> float:
-    """Return symmetric unit-Nxy geometric coupling between Ritz modes."""
+    modes: Sequence[RitzMode],
+    first: np.ndarray,
+    second: np.ndarray,
+) -> np.ndarray:
+    """Return symmetric unit-Nxy geometric couplings between pairs of Ritz modes."""
 
+    m = np.asarray([mode.m for mode in modes], dtype=np.int64)
+    n = np.asarray([mode.n for mode in modes], dtype=np.int64)
+    kx = np.asarray([mode.kx for mode in modes], dtype=float)
+    ky = np.asarray([mode.ky for mode in modes], dtype=float)
     first_x_second_y = (
-        first.kx
-        * second.ky
-        * _sin_cos_integral(second.m, first.m, length)
-        * _sin_cos_integral(first.n, second.n, width)
+        kx[first]
+        * ky[second]
+        * _sin_cos_integrals(m[second], m[first], length)
+        * _sin_cos_integrals(n[first], n[second], width)
     )
     second_x_first_y = (
-        second.kx
-        * first.ky
-        * _sin_cos_integral(first.m, second.m, length)
-        * _sin_cos_integral(second.n, first.n, width)
+        kx[second]
+        * ky[first]
+        * _sin_cos_integrals(m[first], m[second], length)
+        * _sin_cos_integrals(n[second], n[first], width)
     )
     return first_x_second_y + second_x_first_y
-
-
-def _mode_shear_geometric_integral(
-    panel: S3PanelInput,
-    first: RitzMode,
-    second: RitzMode,
-) -> float:
-    return _rectangular_mode_shear_geometric_integral(
-        panel.length,
-        panel.width,
-        first,
-        second,
-    )
 
 
 _PARITY_COS_COS = 0
@@ -3032,7 +3007,10 @@ def build_membrane_field(
         elastic_modulus,
         poisson_ratio,
     )
-    energy_coupling = np.tensordot(energy_matrix, coupling, axes=1)
+    energy_sparse = sparse.csr_matrix(energy_matrix)
+    energy_coupling = np.asarray(
+        energy_sparse @ coupling.reshape(len(keys), -1)
+    ).reshape(coupling.shape)
 
     imperfection_array = np.asarray(imperfection, dtype=float)
     if imperfection_array.shape != (count,):
@@ -3089,7 +3067,7 @@ def build_membrane_field(
         edge_mean_axial_factors=edge_mean_axial_factors,
         coupling_rows=sparse.csr_matrix(coupling.reshape(-1, count)),
         coupling_flat_transposed=sparse.csr_matrix(coupling.reshape(coupling.shape[0], -1).T),
-        energy_sparse=sparse.csr_matrix(energy_matrix),
+        energy_sparse=energy_sparse,
     )
 
 
@@ -3743,22 +3721,18 @@ def _ritz_geometric_matrix(
             "family_terms": family_terms,
         }
 
-    coupled_terms = 0
-    for row, first in enumerate(modes):
-        for column in range(row + 1, len(modes)):
-            second = modes[column]
-            if first.family != second.family:
-                continue
-            coupling = (
-                signed_shear_resultant
-                * _mode_shear_geometric_integral(panel, first, second)
-            )
-            if abs(coupling) <= EPS:
-                continue
-            geometric[row, column] += coupling
-            geometric[column, row] += coupling
-            coupled_terms += 1
-            family_terms[first.family] = family_terms.get(first.family, 0) + 1
+    families = np.asarray([mode.family for mode in modes])
+    rows, columns = np.nonzero(np.triu(families[:, None] == families[None, :], 1))
+    coupling = signed_shear_resultant * _shear_geometric_integrals(
+        panel.length, panel.width, modes, rows, columns
+    )
+    kept = np.abs(coupling) > EPS
+    rows, columns, coupling = rows[kept], columns[kept], coupling[kept]
+    geometric[rows, columns] += coupling
+    geometric[columns, rows] += coupling
+    coupled_terms = len(rows)
+    for family in families[rows].tolist():
+        family_terms[family] = family_terms.get(family, 0) + 1
     return geometric, {
         "signed_shear_resultant": signed_shear_resultant,
         "coupled_terms": coupled_terms,
@@ -3766,45 +3740,23 @@ def _ritz_geometric_matrix(
     }
 
 
-def _curvature_point(
+def _global_centerline_curvatures(
+    panel: S3PanelInput | U3PanelInput,
     modes: Sequence[RitzMode],
-    x: float,
-    y: float,
-    x_fraction: float,
-    y_fraction: float,
-    family: str | Sequence[str] | None = None,
-) -> CurvaturePoint:
-    families = (
-        None
-        if family is None
-        else {family}
-        if isinstance(family, str)
-        else set(family)
-    )
-    d2x = []
-    d2y = []
-    dxy = []
-    for mode in modes:
-        if families is not None and mode.family not in families:
-            d2x.append(0.0)
-            d2y.append(0.0)
-            dxy.append(0.0)
+    x_fractions: Sequence[float],
+) -> np.ndarray:
+    """Return d2w/dx2 per unit global amplitude at mid-width, one row per station."""
+
+    curvatures = np.zeros((len(x_fractions), len(modes)))
+    for column, mode in enumerate(modes):
+        if mode.family not in GLOBAL_STABILITY_FAMILIES:
             continue
-        sin_x = math.sin(mode.kx * x)
         # Cylindrical modes (n == 0) are uniform across the width.
-        sin_y = math.sin(mode.ky * y) if mode.n > 0 else 1.0
-        cos_x = math.cos(mode.kx * x)
-        cos_y = math.cos(mode.ky * y)
-        d2x.append(-mode.kx * mode.kx * sin_x * sin_y)
-        d2y.append(-mode.ky * mode.ky * sin_x * sin_y)
-        dxy.append(mode.kx * mode.ky * cos_x * cos_y)
-    return CurvaturePoint(
-        x_fraction=x_fraction,
-        y_fraction=y_fraction,
-        d2x=np.asarray(d2x, dtype=float),
-        d2y=np.asarray(d2y, dtype=float),
-        dxy=np.asarray(dxy, dtype=float),
-    )
+        sin_y = math.sin(mode.ky * (0.5 * panel.width)) if mode.n > 0 else 1.0
+        for row, x_fraction in enumerate(x_fractions):
+            sin_x = math.sin(mode.kx * (panel.length * x_fraction))
+            curvatures[row, column] = -mode.kx * mode.kx * sin_x * sin_y
+    return curvatures
 
 
 _MEMBRANE_FIELD_CACHE: "OrderedDict[tuple, MembraneField | None]" = OrderedDict()
@@ -3881,36 +3833,6 @@ def _build_ritz_runtime(
         ],
         dtype=float,
     )
-    curvature_family = (
-        None
-        if isinstance(panel, U3PanelInput) or config.include_global_curvature_in_plate_yield
-        else "local"
-    )
-    plate_points = tuple(
-        _curvature_point(
-            modes,
-            panel.length * x_fraction,
-            panel.width * y_fraction,
-            x_fraction,
-            y_fraction,
-            family=curvature_family,
-        )
-        for x_fraction in config.hot_spot_grid
-        for y_fraction in config.hot_spot_grid
-    )
-    global_centerline_points = tuple(
-        _curvature_point(
-            modes,
-            panel.length * x_fraction,
-            0.5 * panel.width,
-            x_fraction,
-            0.5,
-            family=("global", "global-cylindrical"),
-        )
-        for x_fraction in config.hot_spot_grid
-    )
-    plate_x_fractions = np.asarray([point.x_fraction for point in plate_points], dtype=float)
-    plate_y_fractions = np.asarray([point.y_fraction for point in plate_points], dtype=float)
     membrane = _cached_membrane_field(
         modes,
         panel.length,
@@ -3930,18 +3852,7 @@ def _build_ritz_runtime(
         imperfection=np.asarray([mode.imperfection for mode in modes], dtype=float),
         max_delta=max_delta,
         geometric_coupling=coupling,
-        plate_curvature_points=plate_points,
-        global_centerline_curvature_points=global_centerline_points,
-        plate_x_fractions=plate_x_fractions,
-        plate_y_fractions=plate_y_fractions,
-        plate_d2x=np.vstack([point.d2x for point in plate_points]) if plate_points else np.zeros((0, len(modes))),
-        plate_d2y=np.vstack([point.d2y for point in plate_points]) if plate_points else np.zeros((0, len(modes))),
-        plate_dxy=np.vstack([point.dxy for point in plate_points]) if plate_points else np.zeros((0, len(modes))),
-        global_centerline_d2x=(
-            np.vstack([point.d2x for point in global_centerline_points])
-            if global_centerline_points
-            else np.zeros((0, len(modes)))
-        ),
+        global_centerline_d2x=_global_centerline_curvatures(panel, modes, config.hot_spot_grid),
         membrane=membrane,
     )
 
@@ -4381,23 +4292,15 @@ def _web_ritz_buckling(
     signed_shear_resultant = panel.shear_stress * panel.web_thickness
     coupled_terms = 0
     if abs(signed_shear_resultant) > EPS:
-        for row, first in enumerate(modes):
-            for column in range(row + 1, len(modes)):
-                second = modes[column]
-                coupling = (
-                    signed_shear_resultant
-                    * _rectangular_mode_shear_geometric_integral(
-                        panel.length,
-                        panel.stiffener_height,
-                        first,
-                        second,
-                    )
-                )
-                if abs(coupling) <= EPS:
-                    continue
-                geometric[row, column] += coupling
-                geometric[column, row] += coupling
-                coupled_terms += 1
+        rows, columns = np.triu_indices(len(modes), 1)
+        coupling = signed_shear_resultant * _shear_geometric_integrals(
+            panel.length, panel.stiffener_height, modes, rows, columns
+        )
+        kept = np.abs(coupling) > EPS
+        rows, columns, coupling = rows[kept], columns[kept], coupling[kept]
+        geometric[rows, columns] += coupling
+        geometric[columns, rows] += coupling
+        coupled_terms = len(rows)
 
     return _ritz_factor_summary(
         linear,
@@ -5459,7 +5362,8 @@ def _solve_stable_equilibrium(
     Newton also converges to saddle points of the potential energy.  When the
     tangent stiffness of the plate modes is not positive definite, the energy
     is minimised over the plate modes from the previous stable state, with the
-    global amplitudes held; the same is tried when Newton does not converge.  Global instability is a collapse and is left to
+    global amplitudes held; the same is tried when Newton does not converge.
+    Global instability is a collapse and is left to
     :func:`_continuation_stability_loss`.  The two are kept apart because the
     S3 local and global strip families contain the same shapes: a local
     amplitude with the opposite global amplitude has no net deflection, hence
@@ -5711,14 +5615,6 @@ def _mode_curvatures(
         d2y -= amplitude * mode.ky * mode.ky * sin_x * sin_y
         dxy += amplitude * mode.kx * mode.ky * cos_x * cos_y
     return d2x, d2y, dxy
-
-
-def _runtime_curvatures(point: CurvaturePoint, amplitudes: np.ndarray) -> tuple[float, float, float]:
-    return (
-        float(point.d2x @ amplitudes),
-        float(point.d2y @ amplitudes),
-        float(point.dxy @ amplitudes),
-    )
 
 
 def _pressure_stiffener_bending_moment(panel: S3PanelInput) -> float:
