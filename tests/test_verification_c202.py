@@ -219,6 +219,211 @@ def test_v01_cone_pressure_acts_at_every_station(N, p):
 
 
 # ---------------------------------------------------------------------------------------------------------
+# V02/V17: both bending extremes; net tension gives the yield utilisation
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('m', [140, -140])
+@pytest.mark.parametrize('domain', FULL + [CONE])
+def test_v02_tension_extreme_of_a_full_circumference(domain, m):
+    c = build(domain)
+    c.set_stresses(sasd=181, smsd=m)
+    # sigma_j = 181 + 140 = 321 at the tensioned generator, lambda_s = 0, fks = fy
+    expected = 321 * 1.15 / 355
+    if 'Ring' in domain:
+        # (2.2.9) with p = 0 adds a hoop stress midway between the rings
+        b = 3000 / (1.56 * math.sqrt(2000 * 20))
+        zeta = max(0, 2 * (math.sinh(b) * math.cos(b) + math.cosh(b) * math.sin(b)) /
+                   (math.sinh(2 * b) + math.sin(2 * b)))
+        alpha = area(RING) / (ring_leo(2000, 20, 3000) * 20)
+        h = alpha * zeta / (1 + alpha) * 0.3 * 321
+        expected = math.sqrt(321 ** 2 - 321 * h + h * h) * 1.15 / 355
+    assert shell_uf(c) == pytest.approx(expected, rel=1e-9)
+    assert not accepted(c)
+
+
+@pytest.mark.parametrize('domain', FULL + PANEL + [CONE])
+def test_v02_pure_tension_gives_yield_utilisation(domain):
+    c = build(domain, l=6000)                                                   # long bay: zeta = 0 in (2.2.10)
+    c.set_stresses(sasd=300)
+    assert shell_uf(c) == pytest.approx(300 * 1.15 / 355, rel=1e-6)
+
+
+def test_v17_trial_stress_through_zero_does_not_raise():
+    c = build('Unstiffened shell')
+    c.set_stresses(sasd=180, smsd=140)
+    assert shell_uf(c) == pytest.approx(320 * 1.15 / 355, rel=1e-9)
+
+
+@pytest.mark.parametrize('domain', FULL + PANEL + [CONE])
+def test_v17_unloaded_structure_has_zero_utilisation(domain):
+    c = build(domain)
+    c.set_stresses()
+    assert shell_uf(c) == 0
+    assert accepted(c)
+
+
+@pytest.mark.parametrize('a, m, tau, p', [(181, 140, 0, 0), (-60, 90, 20, -0.4), (-120, 60, 10, 0), (40, -100, 30, 0.3)])
+@pytest.mark.parametrize('full, panel', [(FULL[1], PANEL[1]), (FULL[3], PANEL[3])])
+def test_v02_full_cylinder_is_the_envelope_of_its_two_bending_extremes(full, panel, a, m, tau, p):
+    def ufs(domain, sm):
+        c = build(domain)
+        c.set_stresses(sasd=a, smsd=sm, tTsd=tau, psd=p)
+        res = c.get_buckling_results()
+        return res['Unstiffened shell'], res['Longitudinal stiffened shell']
+    tension, compression = ufs(panel, abs(m)), ufs(panel, -abs(m))
+    assert ufs(full, m) == pytest.approx([max(tension[0], compression[0]), max(tension[1], compression[1])], rel=1e-9)
+
+
+@pytest.mark.parametrize('a, m', [(-100, 60), (-100, -60), (80, -120), (150, 50)])
+def test_v02_panel_keeps_its_own_side(a, m):
+    expected = strength(355, panel_fe(2000, 20, 3000, 500), a, m, -0.3 * 2000 / 20, 15).uf
+    for domain in (PANEL[0], PANEL[1], PANEL[3]):
+        c = build(domain)
+        c.set_stresses(sasd=a, smsd=m, tTsd=15, psd=-0.3)
+        assert shell_uf(c) == pytest.approx(expected, rel=1e-9)
+
+
+def test_v02_longitudinal_stiffener_yields_at_the_tension_extreme():
+    stocky = Sec(100, 14, 120, 14)                                              # lambda_T <= 0.6
+    c = build(FULL[1], l=1500, S=stocky)
+    c.set_stresses(sasd=181, smsd=140)
+    # Uniaxial tension: sigma_j = |sigma_x| and fks = fy in (3.6.7), so se = s and the utilisation is that of yield.
+    assert torsion_ft(stocky, 20, 500, 1500, 355, 1.0) == 355
+    assert c.get_buckling_results()['Longitudinal stiffened shell'] == pytest.approx(321 * 1.15 / 355, rel=1e-9)
+
+
+def test_v02_ring_stress_at_the_tension_extreme():
+    c = build(FULL[2])
+    c.set_stresses(sasd=10, smsd=80, psd=-0.5)
+    alpha = area(RING) / (ring_leo(2000, 20, 3000) * 20)
+    rf = 2000 - 10 - 320
+    expected = (-0.5 * 2000 / 20 - 0.3 * 90) / (1 + alpha) * 2000 / rf          # (2.2.15) with sigma_x = 10 + 80
+    assert c._CylinderMain.shell_buckling()['shRsd'][0] == pytest.approx(expected, rel=1e-9)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# V03: axial and bending stress are clipped separately (3.2.4), (3.2.5)
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('a, m', [(-200, 15), (60, -200)])
+def test_v03_axial_and_bending_compression_are_not_cancelled(a, m):
+    c = build(PANEL[0], r=4000, t=16, l=2500, s=720)
+    c.set_stresses(sasd=a, smsd=m)
+    expected = strength(355, panel_fe(4000, 16, 2500, 720), a, m, 0, 0).uf
+    if a == -200:
+        assert expected == pytest.approx(1.027954, abs=1e-6)                    # independent reference value
+    assert shell_uf(c) == pytest.approx(expected, rel=1e-9)
+
+
+def test_v03_compression_cancelled_by_bending_uses_the_limit_of_3_2_2():
+    c = build(PANEL[0], r=4000, t=16, l=2500, s=720)
+    c.set_stresses(sasd=-200, smsd=200)
+    # sigma_j -> 0: gammaM sigma_j/fks -> 1.45*sigma_a0/fEa
+    assert shell_uf(c) == pytest.approx(1.45 * 200 / panel_fe(4000, 16, 2500, 720)[0], rel=1e-9)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# V06: rings are not axial members of the column section
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('domain', [FULL[2], FULL[3]])
+def test_v06_column_section_does_not_depend_on_the_rings(domain):
+    ufs = []
+    for ring in (Sec(150, 15, 60, 10), RING):
+        c = build(domain, r=1200, l=3000, L=120000, R=ring)
+        c.set_stresses(sasd=-60)
+        ufs.append(c.get_buckling_results()['Column stability UF'])
+    assert ufs[0] == pytest.approx(ufs[1], rel=1e-5)                            # zeta of (2.2.10) is about 1e-5
+    if domain == FULL[2]:
+        fe = cylinder_fe(1200, 20, 3000)
+        fak = 355 / math.sqrt(1 + (355 / fe[0]) ** 2)                           # (3.8.8) without hoop stress
+        A, I = column_section(1200, 20)
+        _, expected = hand_column(A, I, 120000, -60, 0, fak, strength(355, fe, -60, 0, 0, 0).gamma)
+        assert ufs[0] == pytest.approx(expected, rel=1e-5)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# V07: eta of (3.9.11) from one shell check
+# ---------------------------------------------------------------------------------------------------------
+def test_v07_torsional_strength_uses_fks_of_the_selected_shell_check():
+    sec = Sec(220, 10, 80, 12)
+    c = build(FULL[1], r=2200, l=4000, fy=235, S=sec, als=True)
+    c.set_stresses(sasd=-192, tTsd=10)
+    shell = strength(235, panel_fe(2200, 20, 4000, 500), -192, 0, 0, 10, als=True)
+    fT = torsion_ft(sec, 20, 500, 4000, 235, shell.j / shell.fks)
+    assert fT == pytest.approx(200.221, abs=0.01)                               # independent reference value
+    assert column_data(c)['fT'] == pytest.approx(fT, rel=1e-6)
+    _, uf = hand_stiffener(2200, 20, 4000, 500, sec, 235, shell, -192, 0, 0, 10, fT, als=True)
+    assert uf > 1
+    assert c.get_buckling_results()['Longitudinal stiffened shell'] == pytest.approx(uf, rel=1e-6)
+
+
+def test_v07_reference_stiffened_cylinder(cylinder_builder):
+    '''Hand value for the case pinned in test_cylinders.py.'''
+    bulb = Sec(232, 12, 49, 28, 'bulb')
+    s, tau, h = 680.367, 78.2986, -3.8934
+    shell = strength(355, panel_fe(6500, 19, 3300, s), -137.557, 0, h, tau)
+    fT = torsion_ft(bulb, 19, s, 3300, 355, shell.j / shell.fks)
+    _, uf = hand_stiffener(6500, 19, 3300, s, bulb, 355, shell, -137.557, 0, h, tau, fT)
+    assert cylinder_builder(FULL[1]).get_buckling_results()['Longitudinal stiffened shell'] == \
+        pytest.approx(uf, rel=1e-6)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# V08, V14: l/s < 1, the circular cylinder route (3.3.2) is used in all checks. V24: upper root of fak
+# ---------------------------------------------------------------------------------------------------------
+def test_v08_column_uses_material_factor_and_strength_of_the_selected_route():
+    c = build(FULL[1], r=2200, l=400, s=550, L=120000, k=2)
+    c.set_stresses(sasd=-61, tTsd=10)
+    fe = cylinder_fe(2200, 20, 400)
+    fak = bisect_fak(355, fe, 0, 0, 10)
+    A, I = column_section(2200, 20, STF, 25)
+    _, expected = hand_column(A, I, 240000, -61, 0, fak, strength(355, fe, -61, 0, 0, 10).gamma)
+    assert expected == pytest.approx(1.028639, rel=2e-3)                        # independent reference value
+    assert c.get_buckling_results()['Column stability UF'] == pytest.approx(expected, rel=2e-3)
+
+
+@pytest.mark.parametrize('kwargs', [dict(), dict(endcap=False), dict(r=1500, l=60000, L=60000)])
+def test_v08_v24_fak_is_the_upper_root_with_the_strengths_of_the_shell_check(kwargs):
+    c = build(FULL[2], **kwargs)
+    c.set_stresses(sasd=-40, smsd=25, tTsd=12, psd=-0.05)
+    r, l = kwargs.get('r', 2000), kwargs.get('l', 3000)
+    fe = cylinder_fe(r, 20, l, hydrostatic=not kwargs.get('endcap', True))
+    data = c._CylinderMain.unstiffened_shell()
+    h = -0.05 * r / 20
+    b = l / (1.56 * math.sqrt(r * 20))
+    assert b > 2.36                                                             # zeta = 0 in (2.2.9)
+    assert data['max axial stress - 3.4.2 Shell buckling'] == \
+        pytest.approx(bisect_fak(355, fe, -25, h, 12), rel=1e-9)
+
+
+def test_v24_curved_panel_fak_is_the_upper_root():
+    c = build(FULL[1])
+    c.set_stresses(sasd=-40, smsd=25, tTsd=12, psd=-0.05)
+    expected = bisect_fak(355, panel_fe(2000, 20, 3000, 500), -25, -5, 12)
+    assert c._CylinderMain.unstiffened_shell()['max axial stress - 3.3 Unstifffed curved panel'] == \
+        pytest.approx(expected, rel=1e-9)
+
+
+def test_v24_reference_stiffened_cylinder_column(cylinder_builder):
+    '''Hand value for the case pinned in test_cylinders.py.'''
+    fe = panel_fe(6500, 19, 3300, 680.367)
+    fak = bisect_fak(355, fe, 0, -3.8934, 78.2986)
+    A, I = column_section(6500, 19, Sec(232, 12, 49, 28, 'bulb'), 60)
+    _, expected = hand_column(A, I, 20000, -137.557, 0, fak,
+                              strength(355, fe, -137.557, 0, -3.8934, 78.2986).gamma)
+    assert cylinder_builder(FULL[1]).get_buckling_results()['Column stability UF'] == \
+        pytest.approx(expected, rel=1e-6)
+
+
+def test_v14_effective_width_uses_the_selected_route():
+    c = build(FULL[1], r=2200, l=400, s=550)
+    c.set_stresses(sasd=-100, tTsd=10)
+    shell = strength(355, cylinder_fe(2200, 20, 400), -100, 0, 0, 10)
+    fT = torsion_ft(STF, 20, 550, 400, 355, shell.j / shell.fks)
+    se, uf = hand_stiffener(2200, 20, 400, 550, STF, 355, shell, -100, 0, 0, 10, fT)
+    assert (se, uf) == pytest.approx((473.92, 0.369223), rel=1e-4)              # independent reference values
+    assert c.get_buckling_results()['Longitudinal stiffened shell'] == pytest.approx(uf, rel=1e-6)
+
+
+# ---------------------------------------------------------------------------------------------------------
 # V09: ring stress of longitudinally stiffened shells (2.2.5). V11: centroid with leo (Figure 1-2)
 # ---------------------------------------------------------------------------------------------------------
 def hand_ring_general(r, t, l, ring, p, alpha, sx, fr, As_st=0.0):
