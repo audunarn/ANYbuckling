@@ -427,3 +427,21 @@ def test_tensile_x_side_of_the_girder_keeps_the_equivalent_pressure_of_the_compr
     p0 = max(0.02 * per_length / l * 100,
              0.4 * per_length / (700 * (1 - s / lg)) * FY / E * (lg / l) ** 2 * 100)          # eq. (8.3)
     assert result['p0'] == pytest.approx(p0)
+
+
+# Review round 3, item 2 - the optimiser's early returns report under the same keys as the ordinary result
+@pytest.mark.parametrize('member, key, kwargs', [
+    ('Stiffener', 'Shear capacity', dict(s=512, t=36, l=2048, sx=-134, p=2.0, stf=(350, 16, 90, 12, 'T'),
+                                         stiffener_support='Sniped')),
+    ('Stiffener', 'Resistance between stiffeners', dict(s=800, t=12, l=3000, sy=200.0)),
+    ('Girder', 'Shear capacity', dict(domain=GIRDER, s=700, t=30, l=4000, lg=9000, p=0.5, gir=(300, 8, 90, 12, 'T'),
+                                      stf=(400, 20, 150, 20, 'T'))),
+])
+def test_early_return_of_the_optimiser_uses_the_result_keys(member, key, kwargs):
+    structure = _panel(**kwargs)._FlatStructure
+    ordinary = structure.plate_buckling()
+    optimising = structure.plate_buckling(optimizing=True)
+    assert ordinary[member][key] > 1
+    assert optimising[member][key] == pytest.approx(ordinary[member][key])
+    for name in ('Stiffener', 'Girder'):
+        assert set(optimising[name]) == set(ordinary[name])

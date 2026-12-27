@@ -1687,12 +1687,15 @@ class AllStructure():
         # no end stresses change sign). All quantities derived from a stress stay within its evaluation; the
         # largest usage factor of each result is reported.
         stiffener_ufs, girder_ufs = [], []
+        # the check that stopped an optimising run early, under the key of the ordinary result
+        result_keys = {'UF Shear force': 'Shear capacity', 'UF shear force': 'Shear capacity',
+                       'UF Plate resistance': 'Resistance between stiffeners'}
         for side_x, side_y in itertools.product(unstf_pl['member sigma_x'], unstf_pl['member sigma_y']):
             data = dict(unstf_pl, **side_x, **side_y)
             if self._Stiffener is not None:
                 stf_pla = self.stiffened_panel(unstf_pl_data=data, optimizing=optimizing)
                 if all([optimizing, type(stf_pla) == list]):
-                    return_dummy['Stiffener'][stf_pla[0]] = stf_pla[1]
+                    return_dummy['Stiffener'][result_keys[stf_pla[0]]] = stf_pla[1]
                     return return_dummy
                 continuous = self._stf_end_support == 'Continuous'
                 stiffener_ufs.append((
@@ -1703,7 +1706,7 @@ class AllStructure():
             if self._Girder is not None:
                 girder = self.girder(unstf_pl_data=data, stf_pl_data=stf_pla, optmizing=optimizing)
                 if all([optimizing, type(girder) == list]):
-                    return_dummy['Girder'][girder[0]] = girder[1]
+                    return_dummy['Girder'][result_keys[girder[0]]] = girder[1]
                     return return_dummy
                 continuous = self._girder_end_support == 'Continuous'
                 girder_ufs.append((girder['UF Cont. plate side' if continuous else 'UF Simplified plate side'],
