@@ -16,7 +16,7 @@ def helper_cylinder_stress_to_force_to_stress(stresses = None, forces = None, ge
     length_unit: 'm' -> geometry in metres, stresses in Pa; 'mm' -> geometry in millimetres, stresses in MPa.
     None infers the unit from the radius (below 100 means metres), the rule the conical branch already used.
     Forces scale by 1000 (kN -> N) in both units; moments by 1000 (kNm -> Nm) for metres and by 1e6
-    (kNm -> Nmm) for millimetres.
+    (kNm -> Nmm) for millimetres. The pressure psd is given in N/mm2 in both units.
     '''
 
     hw = 0 if hw is None else hw
@@ -44,6 +44,7 @@ def helper_cylinder_stress_to_force_to_stress(stresses = None, forces = None, ge
         length_unit = 'm' if abs(reference_radius) < 100 else 'mm'
     assert length_unit in ['m', 'mm'], "length_unit must be 'm' or 'mm'"
     moment_factor = 1000 if length_unit == 'm' else 1e6
+    pressure_factor = 1e6 if length_unit == 'm' else 1  # psd in N/mm2; stresses in Pa for metres, MPa for millimetres
     if forces is not None and stresses is None:
         if not conical:
             Nsd, Msd, Tsd, Qsd = forces
@@ -59,7 +60,6 @@ def helper_cylinder_stress_to_force_to_stress(stresses = None, forces = None, ge
             r = shell_radius if shell_radius not in [None, 0] else (cone_r1 + cone_r2) / 2
             cos_alpha = math.cos(math.radians(cone_alpha))
             te = shell_t * cos_alpha
-            pressure_factor = 1e6 if max(abs(shell_t), abs(r), abs(shell_lenght_l)) < 100 else 1
             pressure = psd * pressure_factor
             sasd = pressure * r / (2 * te) + Nsd / (2 * math.pi * r * te) * 1000
             smsd = math.sqrt(math.pow(M1sd, 2) + math.pow(M2sd, 2)) * moment_factor / (math.pi * math.pow(r, 2) * te)
@@ -79,7 +79,6 @@ def helper_cylinder_stress_to_force_to_stress(stresses = None, forces = None, ge
             r = shell_radius if shell_radius not in [None, 0] else (cone_r1 + cone_r2) / 2
             cos_alpha = math.cos(math.radians(cone_alpha))
             te = shell_t * cos_alpha
-            pressure_factor = 1e6 if max(abs(shell_t), abs(r), abs(shell_lenght_l)) < 100 else 1
             pressure = psd * pressure_factor
             sasd, smsd, tTsd, tQsd, shsd = stresses
             Nsd = (sasd - pressure * r / (2 * te)) * (2 * math.pi * r * te) / 1000

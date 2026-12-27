@@ -1,0 +1,218 @@
+'''
+Regression tests for the DNV-RP-C202 (January 2013) findings of the 2026-12-27 verification.
+
+Expected values come from hand calculations written here from the equations of the RP, or from a property the
+standard requires (a full cylinder is the envelope of its two bending extremes, rings are not axial members, fak is
+the axial stress at which sigma_j = fks). None of them is taken from the code. Units in the hand part: N, mm, MPa.
+'''
+import math
+from collections import namedtuple
+
+import pytest
+
+from anybuckling import CylStru
+from anybuckling.conversions import helper_cylinder_stress_to_force_to_stress
+from anybuckling.prescriptive.cylinders import CylinderAndCurvedPlate
+
+pytestmark = pytest.mark.filterwarnings('ignore:set_end_cap_pressure_included_in_stress')
+
+E, NU, G = 210000.0, 0.3, 80769.2
+FULL = ['Unstiffened shell', 'Longitudinal Stiffened shell', 'Ring Stiffened shell', 'Orthogonally Stiffened shell']
+PANEL = ['Unstiffened panel', 'Longitudinal Stiffened panel', 'Ring Stiffened panel', 'Orthogonally Stiffened panel']
+CONE = 'Unstiffened conical shell'
+Sec = namedtuple('Sec', 'h tw b tf kind', defaults=('T',))
+STF = Sec(160, 10, 80, 12)
+RING = Sec(300, 15, 150, 20)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Hand calculations straight from DNV-RP-C202 (2013)
+# ---------------------------------------------------------------------------------------------------------
+def coefficient(psi, xi, rho):
+    return math.hypot(psi, rho * xi)                                            # (3.3.2), (3.4.2), (3.6.4)
+
+
+def k_e(t, width):
+    return math.pi ** 2 * E / (12 * (1 - NU ** 2)) * (t / width) ** 2           # (3.3.1), (3.4.1), (3.6.3)
+
+
+def curvature(r, t, width):
+    return width ** 2 / (r * t) * math.sqrt(1 - NU ** 2)                        # (3.3.3), (3.4.3)
+
+
+def cylinder_fe(r, t, l, hydrostatic=False):
+    '''Table 3-2, (3.4.4), (3.4.5): fEa, fEm, fEh, fEt.'''
+    Z, k = curvature(r, t, l), k_e(t, l)
+    fea = coefficient(1, 0.702 * Z, 0.5 * (1 + r / (150 * t)) ** -0.5) * k
+    fem = coefficient(1, 0.702 * Z, 0.5 * (1 + r / (300 * t)) ** -0.5) * k
+    feh = coefficient(2 if hydrostatic else 4, 1.04 * math.sqrt(Z), 0.6) * k
+    fet = coefficient(5.34, 0.856 * Z ** 0.75, 0.6) * k
+    if l / r > 2.25 * math.sqrt(r / t):
+        feh = 0.25 * E * (t / r) ** 2
+    if l / r > 3.85 * math.sqrt(r / t):
+        fet = 0.25 * E * (t / r) ** 1.5
+    return fea, fem, feh, fet
+
+
+def panel_fe(r, t, l, s):
+    '''Table 3-1, one coefficient for axial and bending stress.'''
+    Z, k, q = curvature(r, t, s), k_e(t, s), s / l
+    fea = coefficient(4, 0.702 * Z, 0.5 * (1 + r / (150 * t)) ** -0.5) * k
+    feh = coefficient((1 + q ** 2) ** 2, 1.04 * q * math.sqrt(Z), 0.6) * k
+    fet = coefficient(5.34 + 4 * q ** 2, 0.856 * math.sqrt(q) * Z ** 0.75, 0.6) * k
+    return fea, fea, feh, fet
+
+
+def gamma_m(lam):
+    return 1.15 if lam < 0.5 else 0.85 + 0.6 * lam if lam <= 1 else 1.45        # (3.1.3)
+
+
+Point = namedtuple('Point', 'j fks gamma uf')
+
+
+def strength(fy, fe, a, m, h, tau, als=False):
+    '''One point of the shell, (3.1.1)-(3.2.6). ALS: gammaM divided by 1.15 (convention of the package).'''
+    x = a + m
+    j = math.sqrt(x * x - x * h + h * h + 3 * tau * tau)
+    lam2 = fy / j * (max(-a, 0) / fe[0] + max(-m, 0) / fe[1] + max(-h, 0) / fe[2] + tau / fe[3])
+    gamma = gamma_m(math.sqrt(lam2)) / (1.15 if als else 1)
+    fks = fy / math.sqrt(1 + lam2 ** 2)
+    return Point(j, fks, gamma, j * gamma / fks)
+
+
+def bisect_fak(fy, fe, m, h, tau):
+    '''fak by the search described in 3.8.2: largest compression with sigma_j <= fks; starts feasible at zero.'''
+    assert strength(fy, fe, 0, m, h, tau).j <= strength(fy, fe, 0, m, h, tau).fks
+    lo, hi = 0.0, fy
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        p = strength(fy, fe, -mid, m, h, tau)
+        lo, hi = (mid, hi) if p.j <= p.fks else (lo, mid)
+    return lo
+
+
+def area(sec):
+    return sec.h * sec.tw + sec.b * sec.tf
+
+
+def with_plate(sec, t, width):
+    '''Distance shell surface (outside) to centroid, and moment of inertia, with a plate flange of given width.'''
+    parts = [(width, t, t / 2), (sec.tw, sec.h, t + sec.h / 2), (sec.b, sec.tf, t + sec.h + sec.tf / 2)]
+    A = sum(b * d for b, d, _ in parts)
+    z = sum(b * d * y for b, d, y in parts) / A
+    return z, sum(b * d ** 3 / 12 + b * d * (y - z) ** 2 for b, d, y in parts)
+
+
+def torsion_ft(sec, t, pitch, lT, fy, eta):
+    '''(3.9.1)-(3.9.5), (3.9.10) for a flanged section; bulb: flange flush with one web side, eccentric by ef.'''
+    h, tw, b, tf, kind = sec
+    ef = 0 if kind == 'T' else (b - tw) / 2
+    It = (h * tw ** 3 + b * tf ** 3) / 3
+    Ipo = h * tw * (h ** 2 / 3 + tw ** 2 / 12) + b * tf * ((h + tf / 2) ** 2 + tf ** 2 / 12 + b ** 2 / 12 + ef ** 2)
+    Aw, Af = h * tw, b * tf
+    Iz = h * tw ** 3 / 12 + tf * b ** 3 / 12 + ef ** 2 * Aw * Af / (Aw + Af)
+    C = h / pitch * (t / tw) ** 3 * math.sqrt(max(0, 1 - eta))
+    beta = (3 * C + 0.2) / (C + 0.2)
+    fet = beta * G * It / Ipo + math.pi ** 2 * E * (h + tf / 2) ** 2 * Iz / (Ipo * lT ** 2)
+    lam = math.sqrt(fy / fet)
+    if lam <= 0.6:
+        return fy
+    q = 1 + 0.35 * (lam - 0.6) + lam ** 2
+    return fy * (q - math.sqrt(q ** 2 - 4 * lam ** 2)) / (2 * lam ** 2)
+
+
+def hand_stiffener(r, t, l, s, sec, fy, shell, a, m, h, tau, fT, als=False):
+    '''Panel stiffener buckling 3.6.3 at one point: se (3.6.7) and utilisation.'''
+    se = s * shell.fks * abs(a + m) / (shell.j * fy)
+    ratio = (area(sec) + s * t) / (area(sec) + se * t)                          # 3.6.3.1
+    _, I = with_plate(sec, t, se)
+    ac = 12 * (1 - NU ** 2) * I / (s * t ** 3)                                  # (3.6.6)
+    Z, k = curvature(r, t, l), k_e(t, l)
+    fea = coefficient((1 + ac) / (1 + area(sec) / (se * t)), 0.702 * Z, 0.5) * k
+    fet = coefficient(5.34 + 1.82 * (l / s) ** (4 / 3) * ac ** (1 / 3), 0.856 * Z ** 0.75, 0.6) * k
+    feh = coefficient(2 * (1 + math.sqrt(1 + ac)), 1.04 * math.sqrt(Z), 0.6) * k
+    return se, strength(fT, (fea, fea, feh, fet), a * ratio, m * ratio, h, tau, als).uf
+
+
+def column_section(r, t, sec=None, n=0):
+    '''Area and moment of inertia of the complete section (3.8.1), n equally spaced stiffeners inside.'''
+    A, I = 2 * math.pi * r * t, math.pi * r * t * (r ** 2 + t ** 2 / 4)
+    if n:
+        e = (sec.h * sec.tw * sec.h / 2 + sec.b * sec.tf * (sec.h + sec.tf / 2)) / area(sec)
+        I += n / 2 * area(sec) * (r - t / 2 - e) ** 2                           # own inertia (< 1e-4) neglected
+        A += n * area(sec)
+    return A, I
+
+
+def hand_column(A, I, kL, a, m, fak, gamma):
+    fE = math.pi ** 2 * E * I / (kL ** 2 * A)                                   # (3.8.3)
+    lam = math.sqrt(fak / fE)                                                   # (3.8.7)
+    fkc = (1 - 0.28 * lam ** 2) * fak if lam <= 1.34 else 0.9 * fak / lam ** 2  # (3.8.5), (3.8.6)
+    return fE, gamma * (-a / fkc + abs(m) / (1 - (-a) / fE) / fak)              # (3.8.2)
+
+
+def ring_leo(r, t, l):
+    b = l / (1.56 * math.sqrt(r * t))                                           # (2.2.11)
+    return l / b * (math.cosh(2 * b) - math.cos(2 * b)) / (math.sinh(2 * b) + math.sin(2 * b))  # (2.2.13)
+
+
+# ---------------------------------------------------------------------------------------------------------
+def build(domain, r=2000, t=20, l=3000, L=18000, s=500, k=1.0, fy=355, S=STF, R=RING, endcap=True, als=False, e=E):
+    c = CylStru(domain)
+    c.set_material(fy, e, 1.15, NU)
+    if domain == CONE:
+        c.set_conical_shell_geometry(1500, 3000, 4500, t)
+    else:
+        c.set_shell_geometry(r, t, l, L)
+        c.set_panel_spacing(s)
+        c.set_length_between_girder(l)
+    if 'Longitudinal' in domain or 'Orthogonally' in domain:
+        c.set_longitudinal_stiffener(*S, s)
+    if 'Ring' in domain:
+        c.set_ring_stiffener(*R, l)
+    if 'Orthogonally' in domain:
+        c.set_ring_girder(*R, l)
+    c.set_imperfection()
+    c.set_fabrication_method()
+    c.set_end_cap_pressure_included_in_stress(endcap)
+    c.set_uls_or_als('ALS' if als else 'ULS')
+    c.set_shell_buckling_parmeters(k)
+    return c
+
+
+def shell_uf(c):
+    res = c.get_buckling_results()
+    return res['Unstiffened shell'] if res['Unstiffened conical shell'] is None else res['Unstiffened conical shell']
+
+
+def accepted(c):
+    return c._CylinderMain.get_utilization_factors(optimizing=True)[0]
+
+
+def column_data(c):
+    return c._CylinderMain.column_buckling()
+
+
+# ---------------------------------------------------------------------------------------------------------
+# V20: unit of the pressure in the force conversion
+# ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('unit', ['m', None])
+def test_v20_length_unit_decides_the_pressure_unit(unit):
+    args = dict(geometry=9, CylinderAndCurvedPlate=CylinderAndCurvedPlate, conical=True, psd=-0.2, cone_alpha=0)
+    metre = helper_cylinder_stress_to_force_to_stress(forces=[0] * 6, shell_t=0.02, shell_radius=2,
+                                                      shell_lenght_l=100, length_unit=unit, **args)
+    millimetre = helper_cylinder_stress_to_force_to_stress(forces=[0] * 6, shell_t=20, shell_radius=2000,
+                                                           shell_lenght_l=100000, length_unit='mm', **args)
+    # (4.2.2) p r/(2 t) = -0.2*2000/40 = -10 MPa and (4.2.4) p r/t = -20 MPa
+    assert (metre[0], metre[4]) == pytest.approx((-10e6, -20e6))
+    assert (millimetre[0], millimetre[4]) == pytest.approx((-10, -20))
+    back = helper_cylinder_stress_to_force_to_stress(stresses=metre, shell_t=0.02, shell_radius=2,
+                                                     shell_lenght_l=100, length_unit=unit, **args)
+    assert back[0] == pytest.approx(0, abs=1e-6)                                # N excludes the end pressure
+
+
+def test_v20_explicit_millimetres_for_a_small_cone():
+    res = helper_cylinder_stress_to_force_to_stress(
+        forces=[0] * 6, shell_t=2, shell_radius=50, shell_lenght_l=80, length_unit='mm', geometry=9,
+        CylinderAndCurvedPlate=CylinderAndCurvedPlate, conical=True, psd=-0.2, cone_alpha=0)
+    assert (res[0], res[4]) == pytest.approx((-2.5, -5.0))
