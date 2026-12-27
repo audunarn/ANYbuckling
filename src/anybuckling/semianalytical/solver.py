@@ -245,7 +245,6 @@ class S3SolverConfig:
     flanged_local_plate_restraint_factor: float = 1.10
     s3_shear_buckling_capacity_factor: float = 0.75
     use_effective_stiffener_width: bool = False
-    sniped_eccentricity_factor: float = 1.2
     web_local_sniped_eccentricity_factor: float = 1.0
     torsional_imperfection_scale: float = 1.0
     torsional_restraint_factor: float = 0.65
@@ -4591,11 +4590,11 @@ def _stiffener_web_reference_compression(
 ) -> dict[str, Any]:
     """Return reference web-edge compression for the local web check.
 
-    The panel axial stress is the base proportional compression driver.  The
-    SI/PI yield branches keep the public sniped-stiffener axial eccentricity
-    moment.  The reduced web branch carries that contribution as an explicit
-    sensitivity factor so the assumption remains visible in diagnostics and
-    can be disabled for comparison without changing the SI/PI yield path.
+    The axial stress of the section is increased or relieved at the web root
+    and tip by the bending of a sniped stiffener, whose axial force enters at
+    the plate mid-plane (see :func:`_sniped_stiffener_moments`; first-order
+    moment ``N e``).  ``web_local_sniped_eccentricity_factor`` scales that
+    moment, so it can be disabled for comparison.
     """
 
     effective_axial = _stiffener_effective_axial_stress(
@@ -4604,29 +4603,24 @@ def _stiffener_web_reference_compression(
         stiffener_section,
         1.0,
     )
-    axial_compression = max(float(effective_axial["stress"]), 0.0)
-    sniped = _sniped_stiffener_eccentricity_moments(
-        panel,
-        gross_section,
-        stiffener_section,
-        1.0,
-        config,
+    axial_stress = float(effective_axial["stress"])
+    web_local_sniped_factor = max(float(config.web_local_sniped_eccentricity_factor), 0.0)
+    eccentricity = float(stiffener_section.centroid_from_plate_midplane)
+    moment = (
+        web_local_sniped_factor * panel.axial_stress * gross_section.area * eccentricity
+        if panel.stiffener_boundary == "Sniped"
+        else 0.0
     )
     web_coordinates = {
         "root": 0.5 * panel.plate_thickness,
         "tip": 0.5 * panel.plate_thickness + panel.stiffener_height,
     }
-    raw_absolute_moment = abs(float(sniped["absolute"]))
-    web_local_sniped_factor = max(float(config.web_local_sniped_eccentricity_factor), 0.0)
-    absolute_moment = raw_absolute_moment * web_local_sniped_factor
     edge_bending = {
-        edge: absolute_moment
-        * abs(coordinate - stiffener_section.centroid_from_plate_midplane)
-        / max(stiffener_section.inertia_x, EPS)
+        edge: moment * (eccentricity - coordinate) / max(stiffener_section.inertia_x, EPS)
         for edge, coordinate in web_coordinates.items()
     }
     edge_compression = {
-        edge: axial_compression + bending
+        edge: max(axial_stress + bending, 0.0)
         for edge, bending in edge_bending.items()
     }
     controlling_edge = max(edge_compression, key=edge_compression.get)
@@ -4637,9 +4631,8 @@ def _stiffener_web_reference_compression(
         "edge_compression": edge_compression,
         "edge_bending_stress": edge_bending,
         "effective_axial_stress": effective_axial,
-        "sniped_eccentricity_moment": sniped,
         "web_local_sniped_eccentricity_factor": web_local_sniped_factor,
-        "applied_sniped_eccentricity_moment": absolute_moment,
+        "applied_sniped_eccentricity_moment": moment,
     }
 
 
@@ -6025,33 +6018,137 @@ def u3_pressure_capacity_limit(panel: U3PanelInput) -> dict[str, float]:
     }
 
 
-def _sniped_stiffener_eccentricity_moments(
+def _sniped_stiffener_moments(
     panel: S3PanelInput,
     gross_section: S3SectionProperties,
     stiffener_section: S3SectionProperties,
     load_factor: float,
-    config: S3SolverConfig,
+    lateral_deformation: Mapping[str, Any],
 ) -> dict[str, float]:
-    """Return branch-signed axial eccentricity moments for sniped stiffeners."""
+    """Return the bending moments of a sniped stiffener with its attached plating.
 
-    compression = max(load_factor * panel.axial_stress, 0.0)
-    if panel.stiffener_boundary != "Sniped" or compression <= EPS:
+    Simply supported beam-column over the span.  Outside the snipe only the
+    plate carries stress, so the axial force ``N = sigma_x A`` (compression
+    positive) enters at the plate mid-plane, at the distance ``e`` from the
+    centroid.  Moments that compress the plate are positive:
+
+    * at the ends ``M = N e``;
+    * at midspan (secant formula) ``M = N e sec(u) + (p s L^2 / 8) 2 (sec(u) - 1) / u^2``
+      with ``u = (pi / 2) sqrt(r)``, where ``r`` is the load factor divided by
+      the global elastic factor (``N / N_E`` under axial load alone);
+    * the bow ``w0 = L / 1000`` in either direction, ``N_E w0 r / (1 - r)``.
+
+    Lateral pressure acts on the plate side.
+    """
+
+    eccentricity = float(stiffener_section.centroid_from_plate_midplane)
+    end_moment = load_factor * panel.axial_stress * gross_section.area * eccentricity
+    amplification = float(lateral_deformation["amplification"])
+    if math.isinf(amplification):
         return {
-            "absolute": 0.0,
-            "stiffener_induced": 0.0,
-            "plate_induced": 0.0,
+            "eccentricity": eccentricity,
+            "end": end_moment,
+            "eccentric_midspan": math.inf,
+            "pressure_midspan": math.inf,
+            "bow_midspan": math.inf,
         }
-    moment = (
-        config.sniped_eccentricity_factor
-        * abs(stiffener_section.centroid_from_plate_midplane)
-        * compression
-        * gross_section.area
-    )
+    # amplification = r / (1 - r)
+    parameter = 0.5 * math.pi * math.sqrt(amplification / (1.0 + amplification))
+    secant = 1.0 / math.cos(parameter)
+    pressure_factor = 2.0 * (secant - 1.0) / parameter**2 if parameter > 1.0e-4 else 1.0
     return {
-        "absolute": moment,
-        "stiffener_induced": -moment,
-        "plate_induced": moment,
+        "eccentricity": eccentricity,
+        "end": end_moment,
+        "eccentric_midspan": end_moment * secant,
+        "pressure_midspan": _pressure_stiffener_bending_moment(panel) * pressure_factor,
+        "bow_midspan": (
+            float(lateral_deformation["ideal_elastic_buckling_force"])
+            * float(lateral_deformation["assumed_imperfection"])
+            * amplification
+        ),
     }
+
+
+def _sniped_stiffener_yield_ratios(
+    panel: S3PanelInput,
+    gross_section: S3SectionProperties,
+    stiffener_section: S3SectionProperties,
+    load_factor: float,
+    effective_axial_stress: float,
+    torsional_stress: float,
+    lateral_deformation: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return the first-yield ratios of a sniped stiffener with its plating.
+
+    Checked are the snipe, where the plate alone carries the axial force
+    together with the transverse and shear stress (von Mises), and the end and
+    midspan sections of the beam-column of :func:`_sniped_stiffener_moments`:
+    the free edge of the stiffener, the plate surface and, with the transverse
+    and shear stress, the plate mid-plane.  Midspan is checked with both bow
+    directions, and with and without the lateral pressure, so that no load
+    relieves another that may be absent.
+    """
+
+    moments = _sniped_stiffener_moments(
+        panel, gross_section, stiffener_section, load_factor, lateral_deformation
+    )
+    shear = load_factor * panel.shear_stress
+    transverse_ends = [load_factor * panel.transverse_stress_1, load_factor * panel.transverse_stress_2]
+    transverse_mean = load_factor * panel.mean_transverse_stress
+    plate_only_stress = (
+        load_factor
+        * panel.axial_stress
+        * gross_section.area
+        / max(panel.width * panel.plate_thickness, EPS)
+    )
+    snipe_ratio = max(
+        _stress_von_mises(plate_only_stress, transverse, shear) for transverse in transverse_ends
+    ) / max(panel.yield_stress_plate, EPS)
+
+    result = {
+        "snipe": {"plate_stress": plate_only_stress, "ratio": snipe_ratio},
+        "moments": moments,
+        "stiffener_induced": 0.0,
+        "plate_induced": snipe_ratio,
+        "stiffener_moment": moments["end"],
+        "plate_moment": moments["end"],
+    }
+    if math.isinf(moments["bow_midspan"]):
+        return {**result, "stiffener_induced": math.inf, "plate_induced": math.inf}
+
+    end_axial_stress = load_factor * panel.axial_stress * gross_section.area / max(stiffener_section.area, EPS)
+    sections = [
+        (end_axial_stress, moments["end"], 0.0, transverse) for transverse in transverse_ends
+    ]
+    for pressure_moment in {0.0, moments["pressure_midspan"]}:
+        for bow_moment in {moments["bow_midspan"], -moments["bow_midspan"]}:
+            sections.append(
+                (
+                    effective_axial_stress,
+                    moments["eccentric_midspan"] + pressure_moment + bow_moment,
+                    torsional_stress,
+                    transverse_mean,
+                )
+            )
+
+    flange_critical_stress = _flange_outstand_critical_stress(panel)
+    inertia = max(stiffener_section.inertia_x, EPS)
+    for axial_stress, moment, torsional, transverse in sections:
+        edge_stress = axial_stress - moment / max(stiffener_section.top_section_modulus, EPS)
+        # The torsional stress has opposite signs at the two flange edges.
+        stiffener_ratio = (abs(edge_stress) + torsional) / max(panel.yield_stress_stiffener, EPS)
+        if flange_critical_stress is not None:
+            stiffener_ratio = max(stiffener_ratio, (edge_stress + torsional) / flange_critical_stress)
+        surface_stress = axial_stress + moment / max(stiffener_section.attached_plate_section_modulus, EPS)
+        middle_stress = axial_stress + moment * moments["eccentricity"] / inertia
+        plate_ratio = max(
+            abs(surface_stress), _stress_von_mises(middle_stress, transverse, shear)
+        ) / max(panel.yield_stress_plate, EPS)
+        if stiffener_ratio > result["stiffener_induced"]:
+            result.update({"stiffener_induced": stiffener_ratio, "stiffener_moment": moment})
+        if plate_ratio > result["plate_induced"]:
+            result.update({"plate_induced": plate_ratio, "plate_moment": moment})
+    return result
 
 
 def _stiffener_torsional_edge_distance(
@@ -6431,13 +6528,6 @@ def _stiffener_yield_ratios(
     runtime: RitzRuntime | None = None,
 ) -> dict[str, Any]:
     pressure_moment = _pressure_stiffener_bending_moment(panel)
-    sniped_moments = _sniped_stiffener_eccentricity_moments(
-        panel,
-        gross_section,
-        stiffener_section,
-        load_factor,
-        config,
-    )
     effective_axial = _stiffener_effective_axial_stress(
         panel,
         gross_section,
@@ -6477,12 +6567,21 @@ def _stiffener_yield_ratios(
     pi_deflection_stress = panel.elastic_modulus * stiffener_section.bottom_distance * max_curvature
     axial_stress = effective_axial["stress"]
     common_moment = pressure_moment + float(lateral_deformation["moment"])
-    si_moment_stress = (
-        common_moment + sniped_moments["stiffener_induced"]
-    ) / max(stiffener_section.top_section_modulus, EPS)
-    pi_moment_stress = (
-        -common_moment + sniped_moments["plate_induced"]
-    ) / max(stiffener_section.attached_plate_section_modulus, EPS)
+    sniped = None
+    si_moment, pi_moment = common_moment, -common_moment
+    if panel.stiffener_boundary == "Sniped":
+        sniped = _sniped_stiffener_yield_ratios(
+            panel,
+            gross_section,
+            stiffener_section,
+            load_factor,
+            axial_stress,
+            torsional_deformation["stress"],
+            lateral_deformation,
+        )
+        si_moment, pi_moment = -sniped["stiffener_moment"], sniped["plate_moment"]
+    si_moment_stress = si_moment / max(stiffener_section.top_section_modulus, EPS)
+    pi_moment_stress = pi_moment / max(stiffener_section.attached_plate_section_modulus, EPS)
     # The Ritz response deflection stresses stay diagnostic: the guide-style
     # Perry lateral-deformation moment (with its slenderness reduction)
     # carries the global bending in the SI/PI branches, while the cylindrical
@@ -6502,6 +6601,9 @@ def _stiffener_yield_ratios(
         pi_bending_stress,
         panel.yield_stress_plate,
     )
+    if sniped is not None:
+        si_stress = {**si_stress, "ratio": sniped["stiffener_induced"]}
+        pi_stress = {**pi_stress, "ratio": sniped["plate_induced"]}
     si_ratio = si_stress["ratio"]
     pi_ratio = pi_stress["ratio"]
     return {
@@ -6518,7 +6620,7 @@ def _stiffener_yield_ratios(
             "ritz_plate_deflection": -pi_deflection_stress,
         },
         "pressure_moment": pressure_moment,
-        "sniped_eccentricity_moment": sniped_moments,
+        "sniped_stiffener": sniped,
         "lateral_deformation_moment": lateral_deformation,
         "torsional_deformation_stress": torsional_deformation["stress"],
         "torsional_deformation": torsional_deformation,
@@ -6559,7 +6661,7 @@ def yield_utilization(
         "plate_induced_stress": stiffener_ratios["plate_induced_stress"],
         "signed_bending_stress": stiffener_ratios["signed_bending_stress"],
         "pressure_moment": stiffener_ratios["pressure_moment"],
-        "sniped_eccentricity_moment": stiffener_ratios["sniped_eccentricity_moment"],
+        "sniped_stiffener": stiffener_ratios["sniped_stiffener"],
         "lateral_deformation_moment": stiffener_ratios["lateral_deformation_moment"],
         "torsional_deformation_stress": stiffener_ratios["torsional_deformation_stress"],
         "torsional_deformation": stiffener_ratios["torsional_deformation"],

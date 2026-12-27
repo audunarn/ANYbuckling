@@ -290,3 +290,82 @@ def test_b7_flange_outstand_buckling_is_an_elastic_candidate(stf, outstand):
 def test_b7_a_flange_in_tension_does_not_buckle():
     result = S.solve_s3_panel(s3(3000, 700, 14, ('Angle', 300, 12, 400, 10), sx=-180))
     assert result.ultimate_usage_factor == pytest.approx(180 / 355, rel=0.02)
+
+
+# A2 / U4 / B9 -- sniped stiffeners ---------------------------------------------------------------------------------------
+SNIPED = [
+    ((3500, 800, 10), ('T-bar', 200, 12, 250, 20)),
+    ((3000, 600, 10), ('T-bar', 250, 10, 100, 15)),
+    ((2400, 700, 16), ('Flatbar', 200, 16, 0, 0)),
+    ((4000, 650, 14), ('Angle', 300, 11, 100, 16)),
+]
+
+
+def beam_column_usage_factor(panel):
+    '''First yield of the simply supported stiffener with its plate flange, axial force entering at the plate mid-plane.
+
+    Secant formula: M(L/2) = N e sec(u) + (q L^2 / 8) 2 (sec(u) - 1) / u^2 +- N w0 / (1 - N / N_E), u = pi/2 sqrt(N / N_E),
+    q = p s on the plate side, w0 = L / 1000; plate compression positive.  At the ends the plate alone carries N.'''
+    sec_ = section(panel)
+    length, sigma = panel.length, panel.axial_stress
+    euler = math.pi ** 2 * E * sec_.inertia / length ** 2
+
+    def ratio(factor):
+        force = factor * sigma * sec_.area
+        if force >= euler:
+            return math.inf
+        moments = [force * sec_.z]
+        for load in (0.0, panel.pressure * panel.stiffener_spacing):
+            if force > 0:
+                u = 0.5 * math.pi * math.sqrt(force / euler)
+                sec = 1 / math.cos(u)
+                bow = force * length / 1000 / (1 - force / euler)
+                middle = force * sec_.z * sec + load * length ** 2 / 8 * 2 * (sec - 1) / u ** 2
+            else:
+                bow, middle = 0.0, force * sec_.z + load * length ** 2 / 8
+            moments += [middle + bow, middle - bow]
+        stress = force / sec_.area
+        worst = max(max(abs(stress + m * sec_.bottom / sec_.inertia), abs(stress - m * sec_.top / sec_.inertia))
+                    for m in moments)
+        return max(worst, abs(force) / sec_.plate) / panel.yield_stress_plate
+
+    lo, hi = 0.0, 100.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if ratio(mid) < 1 else (lo, mid)
+    return 1 / lo
+
+
+@pytest.mark.parametrize('geometry, stf', SNIPED)
+@pytest.mark.parametrize('sx', [-240, -100, 100, 180])
+@pytest.mark.parametrize('p', [0.0, 0.05])
+def test_a2_sniped_stiffener_is_not_below_the_eccentric_beam_column(geometry, stf, sx, p):
+    panel = s3(*geometry, stf, sx=sx, p=p, end='Sniped')
+    result = S.solve_s3_panel(panel)
+    assert result.valid
+    assert result.ultimate_usage_factor >= beam_column_usage_factor(panel) * (1 - 5e-3)
+
+
+@pytest.mark.parametrize('geometry, stf', SNIPED)
+@pytest.mark.parametrize('p', [0.0, 0.05])
+def test_b9_sniped_stiffener_in_tension_is_the_eccentric_beam(geometry, stf, p):
+    '''No buckling: the usage factor is the first yield of the section, neither lower nor higher.'''
+    panel = s3(*geometry, stf, sx=-200, p=p, end='Sniped')
+    assert S.solve_s3_panel(panel).ultimate_usage_factor == pytest.approx(beam_column_usage_factor(panel), rel=5e-3)
+
+
+@pytest.mark.parametrize('sx, sy, tau', [(-200, 0, 0), (-150, 120, 0), (-150, 0, 90), (120, -120, 40), (90, 30, 60)])
+def test_a2_plate_alone_carries_the_axial_force_at_the_snipe(sx, sy, tau):
+    panel = s3(3000, 600, 14, ('T-bar', 250, 10, 100, 15), sx=sx, sy=sy, tau=tau, end='Sniped')
+    sec_ = section(panel)
+    plate = sx * sec_.area / sec_.plate
+    exact = math.sqrt(plate ** 2 - plate * sy + sy ** 2 + 3 * tau ** 2) / 355
+    assert S.solve_s3_panel(panel).ultimate_usage_factor >= exact * (1 - 2e-3)
+
+
+@pytest.mark.parametrize('geometry, stf', SNIPED)
+@pytest.mark.parametrize('sx', [-150, 60, 120])
+def test_u4_pressure_never_lowers_the_usage_factor_of_a_sniped_panel(geometry, stf, sx):
+    factors = [S.solve_s3_panel(s3(*geometry, stf, sx=sx, p=p, end='Sniped')).ultimate_usage_factor
+               for p in (0.0, 0.02, 0.04, 0.06)]
+    assert all(b >= a * (1 - 3e-3) for a, b in zip(factors, factors[1:]))
