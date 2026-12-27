@@ -405,3 +405,24 @@ def test_b4_without_pressure_the_raw_factor_is_scaled():
     result = _results(_flat(x=150))
     assert result['ultimate UF'] == result['ultimate UF raw'] * 1.15
     assert result['buckling UF'] == result['buckling UF raw'] * 1.15
+
+
+# ---------------------------------------------------------------- B6 plate bending under pressure
+
+def test_b6_plate_lateral_pressure_check():
+    s, t, span, p = 1000.0, 10.0, 3000.0, 0.3
+    result = _results(_flat(s=s, t=t, span=span, x=0.0, p=p))
+    # DNV-RP-C201 (5.1) without in-plane stresses (psi_x = psi_y = 1)
+    resistance = 4.0 * 355.0 / 1.15 * (t / s) ** 2 * (1.0 + (s / span) ** 2)
+    assert result['plate lateral pressure UF'] == pytest.approx(p / resistance)
+    assert result['plate lateral pressure OK'] is False
+    # separate check: not part of buckling/ultimate/selected UF
+    assert result['selected UF'] == result['ultimate UF'] < result['plate lateral pressure UF']
+
+
+def test_b6_no_pressure_and_yielded_plate():
+    result = _results(_flat(x=100))
+    assert result['plate lateral pressure UF'] == 0 and result['plate lateral pressure OK'] is True
+    # von Mises stress above yield leaves no lateral pressure resistance (psi = 0)
+    result = _results(_flat(x=400, p=0.01))
+    assert result['plate lateral pressure UF'] == INF and result['plate lateral pressure OK'] is False

@@ -187,6 +187,17 @@ class FlatStru():
             return float("inf"), float("inf"), solved.invalid_reason or "unsupported or invalid"
         return float(solved.buckling_usage_factor), float(solved.ultimate_usage_factor), ""
 
+    def _plate_lateral_pressure_uf(self):
+        '''Plate between stiffeners under lateral pressure, DNV-RP-C201 clause 5 (as in the RP-C201 path).'''
+        if not self._FlatStructure.lat_press * self._FlatStructure._lat_load_factor > 0:
+            return 0.0
+        try:
+            uf = self._FlatStructure.unstiffened_plate_buckling()['UF Pnt. 5  Lateral loaded plates']
+        except Exception:
+            return float("inf")
+        # With pressure a zero UF only comes from zero resistance (psi = 0, yield used by in-plane stresses).
+        return float(uf) if uf > 0 else float("inf")
+
     def _semi_analytical_buckling_results(self):
         self._ensure_puls_defaults()
         mat_fac = float(self._FlatStructure.Plate.mat_factor)
@@ -254,6 +265,9 @@ class FlatStru():
             "ultimate control UF raw": strength_diagnostics.get("ultimate_usage_factor", None),
         }
         api_result["selected UF"] = self._selected_buckling_uf(api_result)
+        plate_pressure_uf = self._plate_lateral_pressure_uf()
+        api_result["plate lateral pressure UF"] = plate_pressure_uf
+        api_result["plate lateral pressure OK"] = plate_pressure_uf <= 1.0
         return api_result
 
 
@@ -286,6 +300,9 @@ class FlatStru():
         Raw UFs are the solver values with the nominal yield stress. 'buckling UF' and 'ultimate UF' are the raw\n
         values times gamma_M; with lateral pressure (held fixed in the solve) each is the larger of that and the\n
         UF solved with fy / gamma_M, and the result is unavailable if that solve is refused.\n
+        'plate lateral pressure UF' / 'plate lateral pressure OK' is a separate check of plate bending under\n
+        lateral pressure (DNV-RP-C201 clause 5). It is not part of the buckling, ultimate or selected UF\n
+        (as in PULS), so it has to be checked in addition to them.\n
         :return: Buckling results for the selected method\n
         :rtype: dict
         '''
