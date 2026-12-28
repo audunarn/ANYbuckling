@@ -440,6 +440,55 @@ def test_the_lowest_pressure_counts_where_the_other_side_must_be_checked():
     assert changing.inputs['pressure'] == pytest.approx(46637.060255, rel=1e-9)
 
 
+def test_the_worst_pressure_can_lie_between_the_lowest_and_the_highest():
+    '''Just below p0 (29.3 kPa here) the opposite side counts with a web that the shear force has nearly used up.'''
+    section = StiffenerSection('T', 0.13, 0.006, 0.12, 0.008)
+    made = panel(5.0, 1.5, 0.022, sides=(stiffener(section, 1.5, (True, False)),) * 2)
+    load = lambda p, change=0: PanelLoad(-45e6, 167e6, 5e6, pressure=(p, change, 0))
+    changing, *even = check_panel(made, [load(22500, 15000)] + [load(p) for p in (15e3, 29e3, 29.3e3, 30e3)])
+    assert even[1].uf == pytest.approx(139.474092, rel=1e-6)
+    assert changing.uf >= max(result.uf for result in even)
+    assert 29.3e3 < changing.inputs['pressure'] < 29.31e3
+
+
+def test_the_worst_place_can_lie_between_the_ends():
+    '''The plate factor of 6.6 jumps where the stress ratio over the width passes -2, here between the two ends.'''
+    made = panel(2.0, 0.9, 0.006, sides=('girder', 'girder'))
+    changing, start, end, between = check_panel(made, [PanelLoad((-27.5e6, 85e6, 210e6), 0, (0, 0, -38.25e6))] + [
+        PanelLoad((mean, 0, 210e6), 0, (0, 0, -38.25e6)) for mean in (15e6, -70e6, -36e6)])
+    assert max(start.uf, end.uf) == pytest.approx(0.740503, abs=1e-6) and between.uf == pytest.approx(2.186728, abs=1e-6)
+    assert changing.uf >= between.uf
+
+
+def test_a_small_pressure_counts_where_the_stiffener_is_in_tension():
+    '''The moment of the tension about the plate acts against that of the pressure: 0 to 9 kPa and 0 to -9 kPa are both in the range.'''
+    for face, continues in itertools.product(('front', 'back'), ((True, True), (False, False))):
+        made = panel(2.5, sides=(stiffener(face=face, continues=continues),) * 2)
+        for sigma_x in (-250e6, -150e6, 100e6):
+            changing, *even = check_panel(made, [PanelLoad(sigma_x, -20e6, pressure=p, pressure_spread=s) for p, s in (
+                (0, 9e3), (0, 0), (100, 0), (-100, 0), (3e3, 0), (-3e3, 0), (9e3, 0), (-9e3, 0))])
+            for name in changing.checks:
+                assert changing.checks[name] >= max(result.checks[name] for result in even) * (1 - 1e-6), (face, continues, sigma_x, name)
+
+
+def test_no_place_in_a_panel_is_worse_than_the_result():
+    '''A close scan over the length, the width and the pressure, with every value at its own place in its range.'''
+    rng = np.random.default_rng(5)
+    for number in range(60):
+        long = rng.uniform(1.5, 5)
+        made = panel(long, rng.uniform(.5, .9), .012, sides=('girder', 'girder') if number % 3 == 0 else (stiffener(continues=(bool(number % 2),) * 2),) * 2)
+        x, y = rng.uniform(-1, 1, 3) * (60e6, 120e6, 120e6), rng.uniform(-1, 1, 3) * (30e6, 60e6, 60e6)
+        push, change = rng.uniform(10e3, 60e3), rng.uniform(0, 20e3)
+        whole, = check_panel(made, [PanelLoad(tuple(x), tuple(y), 10e6, pressure=(push, change, 0))])
+        if whole.status != 'calculated':
+            continue
+        steps = np.linspace(-.5, .5, 9)
+        places = check_panel(made, [PanelLoad((x[0] + a * x[1], 0, x[2]), (y[0] + b * y[2], y[1], 0), 10e6, pressure=push + c * change)
+                                    for a in steps for b in steps for c in (-.5, -.2, .2, .5)])
+        for name in whole.checks:
+            assert whole.checks[name] >= max(place.checks[name] for place in places) * (1 - 1e-9), (number, name)
+
+
 def test_the_plate_at_a_sniped_end_is_half_of_each_side():
     '''Hand value: sigma (1 + A_s / (s t)) gamma_M / f_y with s = (0.22 + 0.55) / 2.'''
     section = StiffenerSection('T', 0.15, 0.008, 0.08, 0.01)
@@ -447,6 +496,9 @@ def test_the_plate_at_a_sniped_end_is_half_of_each_side():
     result, = check_panel(made, [PanelLoad(-250e6)])
     assert result.checks[SNIPED_END] == pytest.approx(250 * (1 + 2000 / (385 * 20)) * 1.15 / 355, rel=1e-9)
     assert result.governing == SNIPED_END and result.uf == pytest.approx(1.020212, abs=1e-6)
+    lower, = check_panel(made, [PanelLoad(-20e6, -100e6)])         # here half of each side gives less than the wider side
+    x, y = 20 * (1 + 2000 / (385 * 20)), 100
+    assert lower.checks[SNIPED_END] == pytest.approx((x * x + y * y - x * y) ** .5 * 1.15 / 355, rel=1e-9)
     assert result.inputs['spacing'] == pytest.approx(0.385) and result.inputs['stiffener_support'] == 'Sniped'
 
 

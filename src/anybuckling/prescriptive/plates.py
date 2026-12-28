@@ -1716,6 +1716,7 @@ class AllStructure():
         # no end stresses change sign). All quantities derived from a stress stay within its evaluation; the
         # largest usage factor of each result is reported.
         stiffener_ufs, girder_ufs, sniped_end_ufs = [], [], []
+        self.pressures_p0 = []      # p0 of eq. (7.8) for each combination, N/mm2
         beta_used = 'not calculated'
         # the check that stopped an optimising run early, under the key of the ordinary result
         result_keys = {'UF Shear force': 'Shear capacity', 'UF shear force': 'Shear capacity',
@@ -1728,6 +1729,7 @@ class AllStructure():
                     return_dummy['Stiffener'][result_keys[stf_pla[0]]] = stf_pla[1]
                     return return_dummy
                 beta_used = stf_pla.get('torsional buckling beta', beta_used)
+                self.pressures_p0.append(stf_pla['p0'])
                 if 'UF sniped end plate' in stf_pla:
                     sniped_end_ufs.append(stf_pla['UF sniped end plate'])
                 continuous = self._stf_end_support == 'Continuous'
