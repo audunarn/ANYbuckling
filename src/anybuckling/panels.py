@@ -15,14 +15,16 @@ Units are N, m and Pa in all input and output. COMPRESSION is positive, as in th
     result, = check_panel(panel, [PanelLoad(sigma_x=(80e6, 10e6, 0.0), sigma_y=5e6, pressure=0.018e6)])
     result.passed, result.uf, result.governing, result.clause
 
-Rules that are not in the standard, and are on the safe side (also in ``PanelCheck.readings``):
+Rules that are not in the standard. All are on the safe side, except that a free short edge is calculated as held:
 
 * A stiffener that does not go on past both ends of the panel is calculated as continuous and as sniped.
-* A free short edge is calculated as held, and that is noted. A free long edge is refused.
+* A free short edge is calculated as held. That is not safe where the structure really ends, so the result has a note.
+  A free long edge is refused.
 * The pressure on the next span, which shortens the buckling length (7.74), is taken as zero.
 * The standard has terms for sigma_x that varies over the width and sigma_y that varies over the length of a stiffener's
   span. For the variation in the other direction the most compressive and the most tensile end are both calculated.
 * The wider of the plates on the two sides of a stiffener is its spacing.
+* A pressure that reaches zero within the panel acts on both sides, and a stress that is zero up to rounding is zero.
 * The highest usage factor of all these governs.
 '''
 import math
@@ -47,9 +49,9 @@ SNIPED_END = 'Plate: yield where the stiffener ends'
 
 #: Every check that a result can hold, with its clause in the standard.
 CLAUSES = {
-    PLATE: '5 (5.1)-(5.4), 6.2-6.6, 6.8',
+    PLATE: '5 (5.1)-(5.4), 6.2-6.6, 6.8, 6.9',
     PLATE_YIELD: '5 (5.1)-(5.4)',
-    BETWEEN: '7.4 (7.19)',
+    BETWEEN: '7.4 (7.18)-(7.19)',
     PLATE_SIDE: '7.7.1 (7.50)-(7.53) continuous, 7.7.2 (7.59)-(7.60) sniped',
     STIFFENER_SIDE: '7.7.1 (7.54)-(7.57) continuous, 7.7.2 (7.61)-(7.64) sniped',
     SHEAR: '7.8 (7.76)',
@@ -65,6 +67,9 @@ _SQUARE = 1e-6              # a free edge of a panel that is a square within thi
 _HELD = ('plate', 'girder')
 _EDGES = (*_HELD, 'free')
 _KINDS = ('T', 'L', 'L-bulb', 'FB')
+_LARGEST = {'length': 200.0, 'width': 100.0, 'other_width': 100.0, 'thickness': 0.5, 'hw': 5.0, 'tw': 0.5, 'bf': 5.0, 'tf': 0.5}     # m
+_LARGEST_STRESS = 1e12
+_ROUNDING = 1e-12
 _BETAS = ('1.0', 'eq. 7.35 (stocky plates)')
 
 
@@ -72,12 +77,39 @@ class PanelInputError(ValueError):
     '''Input that is missing, not a finite number, physically impossible or of the wrong kind.'''
 
 
-def _number(value, name, low=None):
-    if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value):
+def _number(value, name, low=None, high=None):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise PanelInputError(f'{name} must be a finite number, not {value!r}')
+    try:
+        value = float(value)
+    except (OverflowError, ValueError) as error:
+        raise PanelInputError(f'{name} is outside the range of numbers') from error
+    if not math.isfinite(value):
         raise PanelInputError(f'{name} must be a finite number, not {value!r}')
     if low is not None and not value > low:
-        raise PanelInputError(f'{name} must be above {low:g}, not {value!r}')
-    return float(value)
+        raise PanelInputError(f'{name} must be above {low:g}, not {value:g}')
+    if high is not None and value > high:
+        raise PanelInputError(f'{name} must be at most {high:g} m, not {value:g}')
+    return value
+
+
+def _size(value, name):
+    '''A length in m. The limits refuse values in mm.'''
+    return _number(value, name, 0, _LARGEST[name])
+
+
+def _stress(value, name):
+    value = _number(value, name)
+    if abs(value) > _LARGEST_STRESS:
+        raise PanelInputError(f'{name} must be in Pa, at most {_LARGEST_STRESS:g}, not {value:g}')
+    return value
+
+
+def _several(values, name):
+    try:
+        return tuple(values)
+    except TypeError as error:
+        raise PanelInputError(f'{name} must be a list, not {values!r}') from error
 
 
 def _set(target, **values):
@@ -100,13 +132,13 @@ class StiffenerSection:
     def __post_init__(self):
         if self.kind not in _KINDS:
             raise PanelInputError(f'kind of stiffener must be one of {", ".join(map(repr, _KINDS))}, not {self.kind!r}')
-        _set(self, hw=_number(self.hw, 'hw', 0), tw=_number(self.tw, 'tw', 0))
+        _set(self, hw=_size(self.hw, 'hw'), tw=_size(self.tw, 'tw'))
         if self.kind == 'FB':
-            if self.bf or self.tf:
+            if _number(self.bf, 'bf') or _number(self.tf, 'tf'):
                 raise PanelInputError('a flat bar has no flange: bf and tf must be 0')
             _set(self, bf=0.0, tf=0.0)
             return
-        _set(self, bf=_number(self.bf, 'bf', 0), tf=_number(self.tf, 'tf', 0))
+        _set(self, bf=_size(self.bf, 'bf'), tf=_size(self.tf, 'tf'))
         if self.bf < self.tw:
             raise PanelInputError('the flange (bf) must be at least as wide as the web is thick (tw)')
 
@@ -137,7 +169,7 @@ class EdgeStiffener:
     def __post_init__(self):
         if not isinstance(self.section, StiffenerSection):
             raise PanelInputError(f'section must be a StiffenerSection, not {self.section!r}')
-        _set(self, other_width=_number(self.other_width, 'other_width', 0))
+        _set(self, other_width=_size(self.other_width, 'other_width'))
         if not isinstance(self.continues, (tuple, list)) or len(self.continues) != 2 or \
                 not all(isinstance(item, bool) for item in self.continues):
             raise PanelInputError(f'continues must be two of True or False, not {self.continues!r}')
@@ -165,8 +197,8 @@ class Panel:
     fy: float
 
     def __post_init__(self):
-        _set(self, **{name: _number(getattr(self, name), name, 0) for name in ('length', 'width', 'thickness', 'fy')})
-        _set(self, E=_number(self.E, 'E [Pa]', 0), nu=_number(self.nu, 'nu'))
+        _set(self, **{name: _size(getattr(self, name), name) for name in ('length', 'width', 'thickness')})
+        _set(self, fy=_number(self.fy, 'fy [Pa]', 0), E=_number(self.E, 'E [Pa]', 0), nu=_number(self.nu, 'nu'))
         if not 0 <= self.nu < 0.5:
             raise PanelInputError(f'nu must be at least 0 and below 0.5, not {self.nu!r}')
         for name, value, low, high in (('E', self.E, 1e9, 1e13), ('fy', self.fy, 1e6, 1e10)):
@@ -205,8 +237,8 @@ class PanelLoad:
             values = tuple(value) if isinstance(value, (tuple, list)) else (value, 0.0, 0.0)
             if len(values) != 3:
                 raise PanelInputError(f'{name} must be a mean, or (mean, change over the length, change over the width)')
-            _set(self, **{name: tuple(_number(item, name) for item in values)})
-        _set(self, pressure_spread=_number(self.pressure_spread, 'pressure_spread'))
+            _set(self, **{name: tuple(_stress(item, name) for item in values)})
+        _set(self, pressure_spread=_stress(self.pressure_spread, 'pressure_spread'))
         if self.pressure_spread < 0:
             raise PanelInputError('pressure_spread must be at least 0')
 
@@ -228,6 +260,7 @@ class PanelCheck:
     status is 'calculated' or 'refused'. A refused panel has no usage factor (uf is None) and has not passed.
 
     checks holds the usage factor of each check (limit 1.0; infinite where no resistance is left), named as in CLAUSES.
+    Where the shear force uses up the web, the interaction (7.7) has no resistance left: uf is infinite and the shear governs.
     What was not checked is in not_checked: passed does not speak for it.
     inputs: the stresses, geometry and end condition that govern, in SI units; its 'stiffener' is the EdgeStiffener.
     '''
@@ -282,7 +315,7 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
     '''
     if not isinstance(panel, Panel):
         raise PanelInputError(f'panel must be a Panel, not {panel!r}')
-    loads = tuple(loads)
+    loads = _several(loads, 'loads')
     if not all(isinstance(load, PanelLoad) for load in loads):
         raise PanelInputError('loads must be PanelLoad objects')
     gamma_M = _number(gamma_M, 'gamma_M', 0)
@@ -301,7 +334,7 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
 
 def check_panels(panels, loads, **options):
     '''check_panel for many panels: loads[i] are the load cases of panels[i].'''
-    panels, loads = tuple(panels), tuple(loads)
+    panels, loads = _several(panels, 'panels'), _several(loads, 'loads')
     if len(panels) != len(loads):
         raise PanelInputError(f'{len(panels)} panels, but loads for {len(loads)}')
     return tuple(check_panel(panel, own, **options) for panel, own in zip(panels, loads))
@@ -333,6 +366,17 @@ def _models(panel, gamma_M, beta):
             yield made, item, along, support
 
 
+def _both(one, two, scale):
+    '''
+    The stresses at two opposite edges, zero where only rounding is left of the sum. FlatStru gives a plate in tension the
+    resistance for compression if one end is exactly zero, so that a zero next to tension becomes a tension that is nothing.
+    '''
+    one, two = (0.0 if abs(value) <= _ROUNDING * scale else value for value in (one, two))
+    if max(one, two) == 0.0 > min(one, two):
+        one, two = (value or min(one, two) * _CLOSE for value in (one, two))
+    return one, two
+
+
 def _stresses(load, along, ends):
     '''
     The load as FlatStru takes it: x at both sides, y at both ends, shear, pressure towards the front and its spread.
@@ -342,8 +386,8 @@ def _stresses(load, along, ends):
     '''
     x, y = (load.sigma_x, load.sigma_y) if along else (load.sigma_y, load.sigma_x)
     own, other = (1, 2) if along else (2, 1)        # index of the change along x and along y
-    x1, x2 = (x[0] + sign * x[other] / 2 + ends[0] * abs(x[own]) / 2 for sign in (-1, 1))
-    y1, y2 = (y[0] + sign * y[own] / 2 + ends[1] * abs(y[other]) / 2 for sign in (-1, 1))
+    x1, x2 = _both(*(x[0] + sign * x[other] / 2 + ends[0] * abs(x[own]) / 2 for sign in (-1, 1)), sum(map(abs, x)))
+    y1, y2 = _both(*(y[0] + sign * y[own] / 2 + ends[1] * abs(y[other]) / 2 for sign in (-1, 1)), sum(map(abs, y)))
     shear = abs(load.tau_xy[0]) + (abs(load.tau_xy[1]) + abs(load.tau_xy[2])) / 2
     spread = (abs(load.pressure[1]) + abs(load.pressure[2])) / 2 + load.pressure_spread
     return x1, x2, y1, y2, shear, load.pressure[0], spread
@@ -362,7 +406,7 @@ def _check(panel, models, load, gamma_M, about):
         for ends in _ends(load, along):
             x1, x2, y1, y2, shear, push, spread = _stresses(load, along, ends)
             pressure, front = abs(push) + spread, item is None or item.face == 'front'
-            side = 'both sides' if spread > abs(push) else 'plate side' if (push >= 0) == front else 'stiffener side'
+            side = 'both sides' if spread > 0 and spread >= abs(push) * (1 - _CLOSE) else 'plate side' if (push >= 0) == front else 'stiffener side'
             try:
                 made.set_stresses(pressure=pressure / 1e6, sigma_x1=x1 / 1e6, sigma_x2=x2 / 1e6, sigma_y1=y1 / 1e6,
                                   sigma_y2=y2 / 1e6, tau_xy=shear / 1e6)
@@ -373,12 +417,15 @@ def _check(panel, models, load, gamma_M, about):
             local = results['Local buckling']
             if item is not None:
                 betas[local['Torsional buckling beta']] = None
-            for name, value in _named(results, support).items():
+            found = _named(results, support)
+            for name, value in found.items():
                 if not value >= 0:              # also NaN
                     return _refused('no-valid-number', f"the check '{name}' gave no valid number", about)
                 kept[name] = max(value, kept.get(name, 0.0))
                 if value > uf:
                     uf, governing = value, name
+                    if value == math.inf and name in (PLATE_SIDE, STIFFENER_SIDE) and found[SHEAR] >= 1:
+                        governing = SHEAR
                     span, width = (panel.length, panel.width) if along else (panel.width, panel.length)
                     inputs = dict(sigma_x1=x1, sigma_x2=x2, sigma_y1=y1, sigma_y2=y2, tau_xy=shear, pressure=pressure,
                                   pressure_side=side if pressure else '', stiffener=item, stiffener_support=support, span=span,

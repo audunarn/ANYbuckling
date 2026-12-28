@@ -131,8 +131,9 @@ print(result.passed, result.uf, result.governing, result.clause, result.notes)
 - A stress is a mean, or (mean, change over the length, change over the width).
 - A stiffener that does not go on past both ends is calculated as continuous and
   as sniped; the higher usage factor counts.
-- A free short edge is calculated as held, with a note. These are refused, with
-  a code, a reason and the clause: a free long edge, a stiffener that nothing
+- A free short edge is calculated as held, with a note: that is not safe where
+  the structure really ends. These are refused, with a code, a reason and the
+  clause if there is one: a free long edge, a stiffener that nothing
   carries, a span shorter than the spacing (3.6) and webs and flanges beyond
   9.1.1. The web limit (9.2) is also used for flat bars.
 - `checks` holds every usage factor by name, `CLAUSES` the clause of each name.

@@ -344,3 +344,64 @@ def test_input_cannot_be_changed_afterwards():
     for item in (TEE, stiffener(), panel(), SAME):
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(item, dataclasses.fields(item)[0].name, 1)
+
+
+# --- review findings ---------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('mean, change, spread', [(0.0045e6, 0.001e6, 0.004e6), (0.3e6 - 0.2e6, 0.2e6, 0.0), (-0.0045e6, 0.001e6, 0.004e6)])
+@pytest.mark.parametrize('noise', [-1e-13, 0.0, 1e-13])
+def test_a_pressure_that_just_reaches_zero_acts_on_both_sides(mean, change, spread, noise):
+    made = panel(6.0, sides=(stiffener(face='back'),) * 2)
+    result, = check_panel(made, [PanelLoad(55e6, pressure=(mean * (1 + noise), change, 0), pressure_spread=spread)])
+    assert result.inputs['pressure_side'] == 'both sides'
+    if spread:
+        assert result.uf == pytest.approx(1.0019318843242138, rel=1e-9)
+
+
+@pytest.mark.parametrize('noise', [-1e-14, 0.0, 1e-14])
+def test_an_end_without_stress_next_to_tension(noise):
+    '''FlatStru takes the resistance for compression when one end is exactly zero, and the usage factor jumps there.'''
+    plate = panel(3.0, 2.0, sides=('plate',) * 2)
+    result, = check_panel(plate, [PanelLoad(0, (-20.7e6 * (1 + noise), 40.2e6, 1.2e6))])
+    beside, = check_panel(plate, [PanelLoad(0, (-20.8e6, 40.2e6, 1.2e6))])
+    assert result.uf == pytest.approx(0.134112676056338, rel=1e-6) and beside.uf == pytest.approx(result.uf, rel=1e-2)
+    turned, = check_panel(plate, [PanelLoad((-20.7e6 * (1 + noise), 1.2e6, 40.2e6))])
+    assert turned.uf < 0.15
+
+
+@pytest.mark.parametrize('noise', [-1e-14, 0.0, 1e-14])
+def test_an_end_without_stress_next_to_compression_is_not_tension(noise):
+    '''FlatStru also calculates the tensile side where the stress changes sign, and rounding is no change of sign.'''
+    result, = check_panel(panel(), [PanelLoad((30e6 * (1 + noise), 0, 60e6), 89.7e6, 5e6, 0.0896e6)])
+    assert result.uf == pytest.approx(flat(700, 3000, side='plate side', sigma_x1=0, sigma_x2=60, sigma_y1=89.7, sigma_y2=89.7, tau_xy=5,
+                                           pressure=0.0896), rel=1e-9)
+
+
+@pytest.mark.parametrize('make', [
+    lambda: PanelLoad(10**400), lambda: PanelLoad((1e308, 1e308, 1e308)), lambda: PanelLoad(pressure_spread=1e13), lambda: check_panel(panel(), None), lambda: check_panels(None, []), lambda: check_panels([panel()], [None]),
+    lambda: panel(length=1e308), lambda: panel(width=700.0, length=3000.0), lambda: panel(thickness=12.0), lambda: StiffenerSection('T', 200.0, 8.0, 100.0, 10.0),
+    lambda: stiffener(other_width=700e3), lambda: StiffenerSection('FB', 0.15, 0.012, bf=[]), lambda: StiffenerSection('FB', 0.15, 0.012, bf=False),
+    lambda: StiffenerSection('FB', 0.15, 0.012, tf=None)])
+def test_more_input_that_is_refused(make):
+    with pytest.raises(PanelInputError):
+        make()
+
+
+@pytest.mark.parametrize('load', [PanelLoad(1e12), PanelLoad(-1e12, 1e12), PanelLoad(pressure=1e12), PanelLoad(tau_xy=1e12), PanelLoad((0, 0, 1e12))])
+def test_absurd_loads_never_pass(load):
+    for made in (panel(), panel(sides=('plate',) * 2), panel(sides=(stiffener(continues=(False, False)),) * 2)):
+        result, = check_panel(made, [load])
+        assert not result.passed and (result.status == 'refused') == (result.uf is None) == bool(result.refusals)
+
+
+def test_shear_that_uses_up_the_web_is_named_as_the_cause():
+    result, = check_panel(panel(), [PanelLoad(pressure=0.3e6)])
+    assert result.uf == math.inf and result.checks[SHEAR] == pytest.approx(1.0520379024846174, rel=1e-9)
+    assert result.governing == SHEAR and result.clause == '7.8 (7.76)'
+
+
+def test_clauses_name_every_equation_that_can_govern():
+    assert '6.9' in CLAUSES[PLATE]                  # stresses that vary, combined
+    assert CLAUSES[BETWEEN] == '7.4 (7.18)-(7.19)'
+    shear, = check_panel(panel(), [PanelLoad(tau_xy=20e6)])
+    assert shear.checks[BETWEEN] == pytest.approx(20 * math.sqrt(3) * 1.15 / 355, rel=1e-12)        # (7.18)
