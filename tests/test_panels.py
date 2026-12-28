@@ -458,6 +458,19 @@ def test_the_worst_place_can_lie_between_the_ends():
         PanelLoad((mean, 0, 210e6), 0, (0, 0, -38.25e6)) for mean in (15e6, -70e6, -36e6)])
     assert max(start.uf, end.uf) == pytest.approx(0.740503, abs=1e-6) and between.uf == pytest.approx(2.186728, abs=1e-6)
     assert changing.uf >= between.uf
+    turned, = check_panel(made, [PanelLoad((-27.5e6, 85e6, -210e6), 0, (0, 0, -38.25e6))])
+    assert turned.uf == pytest.approx(changing.uf, rel=1e-9)
+
+
+@pytest.mark.parametrize('length, width, thickness, x, y, pressure, name', [
+    (3.8, 0.7, 0.012, (23e6, -173e6, 142e6), (40e6, -62e6, -65e6), (18e3, 29e3, 0), PLATE_SIDE),
+    (3.8, 0.7, 0.012, (23e6, -173e6, -142e6), (40e6, 62e6, -65e6), (18e3, 29e3, 0), PLATE_SIDE)])
+def test_the_place_where_a_side_goes_into_tension_counts(length, width, thickness, x, y, pressure, name):
+    '''The stress is 0 at one side and 142 MPa at the other there; neither end of the panel is as bad.'''
+    made = panel(length, width, thickness)
+    changing, there = check_panel(made, [PanelLoad(x, y, pressure=pressure), PanelLoad((71e6, 0, x[2]), y, pressure=pressure)])
+    assert there.checks[name] == pytest.approx(24.51, abs=.01)
+    assert changing.checks[name] >= there.checks[name] * (1 - 1e-9)
 
 
 def test_a_small_pressure_counts_where_the_stiffener_is_in_tension():

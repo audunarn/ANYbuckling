@@ -438,7 +438,7 @@ def _pressures(load, front):
     highest, lowest = abs(push) + spread, abs(push) - spread
     if lowest < -_ROUNDING * highest:
         # The moment from a tension in the stiffener acts against that of the pressure, so the smallest pressure counts too.
-        return [(highest, 'both sides'), (0.0, 'plate side'), (0.0, 'stiffener side')]
+        return [(highest, 'both sides'), (0.0, 'both sides')]
     side = 'plate side' if (push >= 0) == front else 'stiffener side'
     return [(highest, side), (max(lowest, 0.0), side)] if spread else [(highest, side)]
 
