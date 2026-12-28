@@ -3551,7 +3551,9 @@ def _mode_mixtures(weights: Sequence[float]) -> list[tuple[tuple[int, float], ..
     shares of a mixture add up to 1.  All extreme combinations are returned: every
     share is zero or at its limit, except one that takes the rest.  With one
     mode of weight 1 and another one of weight t these are mode 1 and
-    ``t mode_2 +- (1 - t) mode_1``.
+    ``t mode_2 +- (1 - t) mode_1``.  Where the limits of a group add up to 1
+    the group itself is such a combination and nobody takes a rest; within
+    round-off (``tolerance``) its shares are scaled to the sum 1.
 
     With more modes, combinations of two modes alone would not do: which mode
     is the lowest, or has weight 1, changes with the input, and a mixture with
@@ -3560,6 +3562,10 @@ def _mode_mixtures(weights: Sequence[float]) -> list[tuple[tuple[int, float], ..
     they coincide with another one.
     """
 
+    # Two cases at one limit overlap within the tolerance: which side of the
+    # limit a sum falls on is then without effect, and the same shape found
+    # twice is removed by the caller.
+    tolerance = 1.0e-12
     count = len(weights)
     full = [index for index in range(count) if weights[index] >= 1.0]
     partial = [index for index in range(count) if weights[index] < 1.0]
@@ -3567,13 +3573,18 @@ def _mode_mixtures(weights: Sequence[float]) -> list[tuple[tuple[int, float], ..
     for size in range(1, len(partial) + 1):
         for group in itertools.combinations(partial, size):
             rest = 1.0 - sum(weights[index] for index in group)
-            if rest <= 1.0e-9:
-                continue
-            for index in range(count):
-                if index in group or weights[index] < rest:
-                    continue
-                shares = [(item, weights[item]) for item in group] + [(index, rest)]
-                for signs in itertools.product((1.0, -1.0), repeat=size):
+            limits = [(item, weights[item]) for item in group]
+            combinations = []
+            if abs(rest) <= tolerance:
+                combinations.append([(item, value / (1.0 - rest)) for item, value in limits])
+            if rest > 0.0:
+                combinations.extend(
+                    limits + [(index, rest)]
+                    for index in range(count)
+                    if index not in group and weights[index] >= rest - tolerance
+                )
+            for shares in combinations:
+                for signs in itertools.product((1.0, -1.0), repeat=len(shares) - 1):
                     mixtures.append(
                         tuple((item, sign * value) for (item, value), sign in zip(shares, (*signs, 1.0)))
                     )

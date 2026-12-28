@@ -1302,3 +1302,83 @@ def test_t5_yield_in_the_first_step_on_the_branch_is_located():
     assert result.ultimate_usage_factor == pytest.approx(one_mode_usage_factor(slenderness, 354.4), rel=2e-6)
     assert result.ultimate_usage_factor == pytest.approx(0.999509, abs=1e-6)
     assert result.diagnostics['final_yield_utilization']['max'] == pytest.approx(1, abs=1e-6)
+
+
+# Review round 4 (specs/sa-r5.md) -------------------------------------------------------------------------------------------
+def extreme_shares(weights, slack=1e-9):
+    '''Extreme points of {0 <= s <= weights, sum s = 1} by brute force: all shares but one are zero or at the limit.'''
+    from itertools import product
+    points = []
+    for free in range(len(weights)):
+        others = [i for i in range(len(weights)) if i != free]
+        for limit in product((0, 1), repeat=len(others)):
+            share = np.zeros(len(weights))
+            share[others] = np.asarray(weights)[others] * limit
+            share[free] = 1 - share.sum()
+            if -slack <= share[free] <= weights[free] + slack:
+                points.append(share)
+    return np.array([p * signs for p in points for signs in product((1, -1), repeat=len(weights))])
+
+
+def set_distance(first, second):
+    '''Hausdorff distance of two sets of vectors, largest component.'''
+    distance = np.abs(np.asarray(first)[:, None] - np.asarray(second)[None]).max(axis=2)
+    return max(distance.min(axis=0).max(), distance.min(axis=1).max())
+
+
+STEPS = [0.0] + [sign * step for step in (1e-15, 1e-13, 1e-12, 2e-12, 1e-11, 1e-10, 9e-10, 1e-9, 1.1e-9, 1e-8, 1e-6)
+                 for sign in (1, -1)]
+
+
+@pytest.mark.parametrize('boundary', ['rest = 0', 'rest = weight', 'weight = 1', 'weight = 0'])
+def test_u1_no_extreme_mixture_is_lost_at_a_boundary(boundary):
+    '''The set of mixtures moves with the limits of the shares: at most by the change of a limit (3 x for round-off).'''
+    import random
+    r = random.Random(boundary)
+    for _ in range(40):
+        weights = [1.0] + [r.uniform(0.05, 0.95) for _ in range(r.choice([2, 3, 4]))]
+        if boundary == 'rest = 0':  # two or more limits add up to 1
+            count = r.randint(2, len(weights) - 1)
+            total = sum(weights[1:count + 1])
+            weights[1:count + 1] = [value / total for value in weights[1:count + 1]]
+        elif boundary == 'rest = weight':
+            weights[2] = 1 - weights[1]
+        else:
+            weights[1] = 1.0 if boundary == 'weight = 1' else 0.0
+        reference = extreme_shares(weights)
+        for step in STEPS:
+            changed = [weights[0], min(1.0, max(0.0, weights[1] + step))] + weights[2:]
+            shares = []
+            for terms in S._mode_mixtures(changed):
+                share = np.zeros(len(weights))
+                for index, value in terms:
+                    share[index] = value
+                assert np.abs(share).sum() == pytest.approx(1, abs=1e-12)
+                assert np.all(np.abs(share) <= np.array(changed) + 2e-12)
+                shares += [share, -share]
+            assert set_distance(shares, reference) <= 3 * abs(step) + 1e-14, (weights, step)
+
+
+ZERO_REST = u3(3400, 800, 800 / 39, sx=260, sy=103.29632370079725, p=.2)
+
+
+@pytest.mark.parametrize('step', [0, 1e-9, -1e-9, 2.6e-7, -2.6e-7])
+def test_u1_a_mixture_without_a_rest_is_solved(step):
+    '''Modes 1 and 3 with largest shares that add up to 1 - 5e-10.  Review: independent equilibrium and membrane yield 1.032678.'''
+    panel = replace(ZERO_REST, transverse_stress_1=ZERO_REST.transverse_stress_1 + step,
+                    transverse_stress_2=ZERO_REST.transverse_stress_2 + step)
+    assert solve(panel).ultimate_usage_factor == pytest.approx(1.032678, rel=5e-4)
+
+
+def test_u1_imperfections_of_a_panel_are_continuous_where_the_rest_vanishes():
+    '''The same through the whole choice of the shapes: weighting, scaling, both signs and removal of equal ones.
+
+    A share changes by about 1 / (0.04 sx) = 0.1 per MPa.'''
+    def shapes(step):
+        panel = replace(ZERO_REST, transverse_stress_1=ZERO_REST.transverse_stress_1 + step,
+                        transverse_stress_2=ZERO_REST.transverse_stress_2 + step)
+        config = S.S3SolverConfig(auto_mode_count=False, longitudinal_modes=tuple(range(1, 10)), transverse_modes=(1, 2))
+        return S._plate_imperfection_shapes(panel, S.build_u3_ritz_modes(panel, config, ()), 'plate', 1.0)
+    reference = shapes(1e-5)
+    for step in (1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 0, -1e-10, -1e-9, -1e-8, -1e-7, -1e-6, -1e-5):
+        assert set_distance(shapes(step), reference) <= 0.3 * abs(step - 1e-5) + 1e-9
