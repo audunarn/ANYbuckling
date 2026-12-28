@@ -98,3 +98,134 @@ def tripping_factor(length, spacing, plate, stiffener, plate_stress, stiffener_s
                     best = min(best, (1 / value, m))
                     break
     return best
+
+
+# --- stresses that vary along the span and over the height ----------------------------------------------------------
+
+def _web_work(spacing, plate, stiffener, parts=(8, 6, 4)):
+    '''Work (without wave numbers) of the stress profiles of a beam: plate along and across; axial stress s(x) of the stiffener and
+    M(x) (z - z_c) / I, moment positive when it compresses the flange; web shear in equilibrium with s' and M'; vertical web stress in
+    equilibrium with M'' (load from the plate).  Area, centroid, second moment, plate edge line and web top as well.'''
+    kind, height, web, width, flange = stiffener
+    flanged = kind != 'Flatbar' and width > 0
+    flange = flange if flanged else 0
+    np_, nw, nf = parts
+    areas, levels = np.array([spacing * plate, height * web, width * flange]), np.array([0, (plate + height) / 2, plate / 2 + height + flange / 2])
+    area = areas.sum()
+    zc = areas @ levels / area
+    inertia = areas @ (levels - zc) ** 2 + (spacing * plate ** 3 + web * height ** 3 + width * flange ** 3) / 12
+    end = plate / 2 + height
+    points, weights = np.polynomial.legendre.leggauss(8)
+    above = lambda z: web * (end - z) + areas[2]
+    first = lambda z: web * ((end ** 2 - z ** 2) / 2 - zc * (end - z)) + areas[2] * (levels[2] - zc)
+    carried = lambda z: (first(z + (points + 1) / 2 * (end - z)) * weights).sum() / 2 * (end - z)
+    y = 0.5 * (1 - np.cos(np.linspace(0, math.pi, np_ + 1))) * spacing
+    strips = [(i, i + 1, y[i + 1] - y[i], 0, 0, 0, 'plate', 0) for i in range(np_)]
+    count, last = np_ + 1, 0
+    for i in range(nw):
+        links = plate / 2 if i == 0 else 0, -flange / 2 if flanged and i == nw - 1 else 0
+        strips.append((last, count, height / nw, 90, *links, 'web', plate / 2 + i * height / nw))
+        count, last = count + 1, count
+    top = last
+    for side in ((0, 180) if kind == 'T-bar' else (0,)) if flanged else ():
+        last, pieces = top, nf // 2 if kind == 'T-bar' else nf
+        for _ in range(pieces):
+            strips.append((last, count, (width / 2 if kind == 'T-bar' else width - web / 2) / pieces, side, 0, 0, 'flange', levels[2]))
+            count, last = count + 1, count
+    work = {name: np.zeros((4 * count, 4 * count)) for name in ('plate', 'across', 's', 's1', 'm', 'm1', 'm2')}
+    for i, j, breadth, angle, low, high, part, start in strips:
+        c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        turn, link = np.zeros((8, 8)), np.eye(8)
+        for a, offset in ((0, low), (4, high)):
+            turn[a, a] = turn[a + 3, a + 3] = 1
+            turn[a + 1:a + 3, a + 1:a + 3] = [[c, s], [-s, c]]
+            link[a + 1, a + 3] = -offset
+        change, at = turn @ link, np.ix_(*[np.r_[4 * i:4 * i + 4, 4 * j:4 * j + 4]] * 2)
+        for g, weight in zip((points + 1) / 2, weights / 2 * breadth):
+            w, slope, v = np.zeros((3, 8))
+            w[[2, 3, 6, 7]] = 1 - 3 * g ** 2 + 2 * g ** 3, breadth * (g - 2 * g ** 2 + g ** 3), 3 * g ** 2 - 2 * g ** 3, breadth * (g ** 3 - g ** 2)
+            slope[[2, 3, 6, 7]] = 6 * (g ** 2 - g) / breadth, 1 - 4 * g + 3 * g ** 2, 6 * (g - g ** 2) / breadth, 3 * g ** 2 - 2 * g
+            v[[1, 5]] = 1 - g, g
+            w, slope, v = w @ change, slope @ change, v @ change
+            along = weight * (np.outer(w, w) + np.outer(v, v))
+            if part == 'plate':
+                work['plate'][at] += plate * along
+                work['across'][at] += plate * weight * np.outer(slope, slope)
+                continue
+            z, thickness = (start + g * breadth, web) if part == 'web' else (start, flange)
+            work['s'][at] += thickness * along
+            work['m'][at] += thickness * (z - zc) / inertia * along
+            if part == 'web':
+                work['s1'][at] += weight * above(z) * np.outer(w, slope)
+                work['m1'][at] += weight * first(z) / inertia * np.outer(w, slope)
+                work['m2'][at] += weight * carried(z) / inertia * np.outer(slope, slope)
+    return work, area, zc, inertia, np_, top
+
+
+def clamped_moment(load, length, u, x):
+    '''Moment of a clamped span under the lateral load from the plate side, flange compression positive, at the frames q L^2 / 12;
+    u = pi / 2 sqrt(N / N_E), 0 or in compression.'''
+    z = 1 - 2 * x / length
+    shape = 1.5 * z ** 2 - 0.5 if u < 1e-3 else 3 * (1 - u * np.cos(u * z) / math.sin(u)) / u ** 2
+    return load * length ** 2 / 12 * shape
+
+
+class CoupledStrips:
+    '''Lowest load factor on sigma_x and sigma_y (linear along the span) of a continuous panel with the pressure held; the half-waves
+    couple through the stresses.  Dense eigenvalues, so the lowest mode of any kind.'''
+
+    def __init__(self, length, spacing, plate, stiffener, waves):
+        self.length, self.spacing, self.plate = length, spacing, plate
+        self.work, self.area, self.zc, self.inertia, edge, self.top = _web_work(spacing, plate, stiffener)
+        self.k = np.array(list(waves)) * math.pi / length
+        blocks = [strip_model(spacing, plate, stiffener, k)[0][0] for k in self.k]
+        size = blocks[0].shape[0]
+        self.sides = []
+        for neighbour in (-1, 1):
+            tie = np.eye(size)
+            tie[4 * edge:4 * edge + 4] = 0
+            tie[range(4 * edge, 4 * edge + 4), range(4)] = neighbour
+            tie = np.delete(tie, range(4 * edge, 4 * edge + 4), axis=1)
+            stiffness = np.zeros((tie.shape[1] * len(self.k),) * 2)
+            for i, block in enumerate(blocks):
+                at = slice(i * tie.shape[1], (i + 1) * tie.shape[1])
+                stiffness[at, at] = tie.T @ block @ tie
+            self.sides.append((stiffness, {name: tie.T @ matrix @ tie for name, matrix in self.work.items()}))
+        points, weights = np.polynomial.legendre.leggauss(4 * len(self.k) + 16)
+        self.x, self.weights = (points + 1) / 2 * length, weights  # 2 / L times the integral over the span
+
+    def _geometric(self, work, plate, across, axial, axial_slope, moment, slope, curvature):
+        c, s = np.cos(np.outer(self.k, self.x)) * self.k[:, None], np.sin(np.outer(self.k, self.x))
+        over = lambda f, a, b: (a * f * self.weights) @ b.T
+        crossed = np.kron(over(axial_slope, c, s), work['s1']) + np.kron(over(slope, c, s), work['m1'])
+        return (np.kron(over(plate - moment * self.zc / self.inertia, c, c), work['plate']) + np.kron(over(across, s, s), work['across'])
+                + np.kron(over(axial, c, c), work['s']) + np.kron(over(moment, c, c), work['m']) + np.kron(over(curvature, s, s), work['m2'])
+                + crossed + crossed.T)
+
+    def lowest(self, factor, sx, sy1, sy2, load):
+        '''Lowest eigenvalue of stiffness less work at a load factor; ``load`` per length, positive on the plate side.'''
+        one, length = np.ones_like(self.x), self.length
+        across = factor * (sy1 + (sy2 - sy1) * self.x / length)
+        share = NU * self.spacing * self.plate / self.area
+        euler = math.pi ** 2 * E * self.inertia / length ** 2
+        u = math.pi / 2 * math.sqrt(factor * sx * self.area / euler)
+        moment = lambda x: clamped_moment(load, length, u, x)
+        h = 1e-3 * length
+        slope = (moment(self.x + h) - moment(self.x - h)) / 2 / h
+        curvature = (moment(self.x + h) - 2 * moment(self.x) + moment(self.x - h)) / h ** 2
+        fields = (factor * sx + (NU - share) * across, across, factor * sx - share * across, -share * factor * (sy2 - sy1) / length * one,
+                  moment(self.x), slope, curvature)
+        lowest = []
+        for stiffness, work in self.sides:
+            size = 1 / np.sqrt(np.diag(stiffness))
+            matrix = (stiffness - self._geometric(work, *fields)) * np.outer(size, size)
+            lowest.append(eigh(matrix, eigvals_only=True, subset_by_index=[0, 0])[0])
+        return min(lowest)
+
+    def factor(self, upper, sx, sy1=0.0, sy2=None, load=0.0, steps=14):
+        sy2 = sy1 if sy2 is None else sy2
+        low, high = 0.0, upper
+        for _ in range(steps):
+            middle = 0.5 * (low + high)
+            low, high = (middle, high) if self.lowest(middle, sx, sy1, sy2, load) > 0 else (low, middle)
+        return 0.5 * (low + high)

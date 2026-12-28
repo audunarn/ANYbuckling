@@ -307,14 +307,16 @@ def warping_stress(panel, m, stress, critical):
 
 
 def test_tripping_stress_has_the_half_waves_of_the_mode():
+    '''The mode that buckles first has the stress of the rule; other half-wave numbers count where theirs is larger (round 1, item 3).'''
     waves = set()
     for length in (2000, 3000, 4500, 6000, 9000):
         panel = s3(length, 810, 45, ('T-bar', 330, 12, 100, 15), sx=220)
         torsion = S._stiffener_torsional_deformation_stress(panel, S.build_section_properties(panel), 220.0, S.S3SolverConfig())
         mode = reference(panel)
         waves.add(mode['half_waves'])
-        assert torsion['half_waves'] == mode['half_waves']
-        assert torsion['stress'] == pytest.approx(warping_stress(panel, mode['half_waves'], 220.0, mode['critical_stress']), rel=1e-9)
+        expected = warping_stress(panel, mode['half_waves'], 220.0, mode['critical_stress'])
+        assert torsion['wave_stresses'][mode['half_waves'] - 1] == pytest.approx(expected, rel=1e-9)
+        assert expected <= torsion['stress'] < 1.6 * expected
     assert len(waves) >= 3
 
 

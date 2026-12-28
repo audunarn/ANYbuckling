@@ -30,7 +30,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from collections import OrderedDict
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, MutableMapping, NamedTuple, Sequence
 
 import numpy as np
 from scipy import sparse
@@ -1667,6 +1667,11 @@ def _design_yield_usage(
     With pressure the design usage factor is solved with ``fy / gamma_M``;
     divided by gamma_M it is on the scale of the other one, and the larger
     of both counts.  None (refused) when that panel cannot be solved.
+
+    The yield stress does not act on tripping, which the pressure also
+    drives.  There the stiffness is divided by gamma_M, which is the same as
+    ``gamma_M`` times the pressure and a factor of at least gamma_M on the
+    other stresses.
     """
 
     solved_ends = []
@@ -1681,7 +1686,23 @@ def _design_yield_usage(
     design = _usage_factors(_anystructure_envelope_result(solved_ends))
     if design is None:
         return None
-    return max(usage[0], design[0] * acceptance_limit), max(usage[1], design[1] * acceptance_limit)
+    tripping = max(
+        (_design_tripping_usage(panel, config, acceptance_limit) for _, panel in panels if isinstance(panel, S3PanelInput)),
+        default=0.0,
+    )
+    return (
+        max(usage[0], design[0] * acceptance_limit, tripping),
+        max(usage[1], design[1] * acceptance_limit, tripping),
+    )
+
+
+def _design_tripping_usage(panel: S3PanelInput, config: S3SolverConfig, acceptance_limit: float) -> float:
+    """Return the usage factor of tripping with the lateral pressure divided by ``acceptance_limit``."""
+
+    panel = replace(panel, pressure=panel.pressure / acceptance_limit)
+    loaded = {panel, _ultimate_load_panel(panel, build_section_properties(panel), config)[0]}
+    candidates = [_stiffener_torsional_buckling(item, config) for item in loaded]
+    return max((1.0 / item["factor"] for item in candidates if item is not None), default=0.0)
 
 
 def predict_anystructure_uf(
@@ -5051,15 +5072,43 @@ def _stiffener_torsional_buckling(
     panel: S3PanelInput,
     config: S3SolverConfig | None = None,
 ) -> dict[str, float] | None:
-    """Return the tripping candidate under the axial compression of the stiffener."""
+    """Return the tripping candidate of the stiffener.
+
+    The lowest factor of one half-wave number under the mean stress
+    (:func:`_stiffener_torsional_reference`) and, where the stress varies along
+    the span, of the coupled half-waves under the real stresses with the
+    lateral pressure held (:class:`_CoupledTripping`).
+    """
 
     compression = max(
         panel.axial_stress + _tripping_transverse_strain_stress(panel, build_section_properties(panel)), 0.0
     )
-    if compression <= EPS:
-        return None
-    reference = _stiffener_torsional_reference(panel, config or S3SolverConfig())
-    return {"factor": reference["critical_stress"] / compression, **reference}
+    config = config or S3SolverConfig()
+    single = None
+    if compression > EPS:
+        reference = _stiffener_torsional_reference(panel, config)
+        single = {"factor": reference["critical_stress"] / compression, **reference}
+    model = _coupled_tripping(panel)
+    if model is None:
+        return single
+    if single is not None:
+        upper = single["factor"]
+    else:
+        # Beyond yield of the plate under its mean stress no factor matters.
+        nominal = _stress_von_mises(panel.axial_stress, panel.mean_transverse_stress, panel.shear_stress)
+        upper = min(config.max_load_factor, panel.yield_stress_plate / max(nominal, EPS))
+    coupled = model.factor(upper, _tripping_pressure_signs(panel, config), config.torsional_restraint_factor)
+    if coupled is None:
+        return single
+    factor, half_waves = coupled
+    return {
+        **_stiffener_torsional_reference(panel, config),
+        # Zero (tripped by the pressure alone) must stay a candidate of the elastic factors.
+        "factor": max(factor, 2.0 * EPS),
+        "critical_stress": factor * compression,
+        "effective_length": panel.length / half_waves,
+        "half_waves": half_waves,
+    }
 
 
 def _plate_rotational_restraint(
@@ -5112,10 +5161,18 @@ def _plate_rotational_restraint(
     return np.where(buckled, 0.0, np.maximum(restraint, 0.0))
 
 
+def _cubic_shape(length: float, y: np.ndarray) -> np.ndarray:
+    """Return the cubic interpolation at y = 0 ... 1 of value and slope at both ends of a strip, one row per place."""
+
+    return np.array(
+        [1 - 3 * y**2 + 2 * y**3, length * (y - 2 * y**2 + y**3), 3 * y**2 - 2 * y**3, length * (y**3 - y**2)]
+    ).T
+
+
 def _tripping_matrices(
     panel: S3PanelInput,
     wave_numbers: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, bool]:
+) -> tuple[np.ndarray, np.ndarray, bool, dict[str, np.ndarray | float]]:
     """Return stiffness and work of a unit stress of a stiffener without rotational restraint.
 
     Unknown amplitudes of ``sin(k x)``: rotation of the plate at the
@@ -5125,8 +5182,17 @@ def _tripping_matrices(
     height in two strips, cubic in each; half of the plate and of the flange
     thickness are rigid.  The flange bends sideways together with the
     axial strain this causes in the whole section (unsymmetric bending), so a
-    one-sided flange also moves the stiffener vertically.  The last value
+    one-sided flange also moves the stiffener vertically.  The third value
     tells whether the flange is one-sided.
+
+    The last value holds, without the wave numbers, the work of the stresses
+    of a beam with the axial stress ``s(x)`` in the stiffener and the moment
+    ``M(x)`` (flange compression positive), for :class:`_CoupledTripping`:
+    ``axial`` and ``bending`` of the longitudinal stress ``s`` and
+    ``M (z - z_c) / I``; ``axial_shear`` and ``bending_shear`` of the shear flow
+    in the web that balances ``s'`` and ``M'`` (first index: slope along x);
+    ``vertical`` of the vertical stress in the web that balances the change of
+    this shear flow, ``M''``: the load comes from the plate.
     """
 
     nu, modulus = panel.poisson_ratio, panel.elastic_modulus
@@ -5159,7 +5225,7 @@ def _tripping_matrices(
     points, weights = np.polynomial.legendre.leggauss(5)
     y, weights = 0.5 * (points + 1.0), 0.25 * height * weights
     strip = 0.5 * height
-    shape = np.array([1 - 3 * y**2 + 2 * y**3, strip * (y - 2 * y**2 + y**3), 3 * y**2 - 2 * y**3, strip * (y**3 - y**2)])
+    shape = _cubic_shape(strip, y).T
     slope = np.array(
         [6 * (y**2 - y), strip * (1 - 4 * y + 3 * y**2), 6 * (y - y**2), strip * (3 * y**2 - 2 * y)]
     ) / strip
@@ -5195,11 +5261,90 @@ def _tripping_matrices(
     work[2, 3] -= first
     work[3, 2] -= first
     work[3, 3] += area
-    return stiffness, k2 * work, one_sided
+
+    # Fibres of the web in both strips; area and first moment about the
+    # centroid of what lies above them, and the integral of the latter.
+    top = 0.5 * plate + height
+    lever = levels[2] - centroid
+    above, moment, vertical, position = [], [], [], []
+    for start in (0.0, strip):
+        z = 0.5 * plate + start + strip * y
+        rest = top - z
+        above.append(web * rest + flange_area)
+        moment.append(web * rest * (0.5 * (top + z) - centroid) + flange_area * lever)
+        vertical.append(web * rest**2 * ((2.0 * top + z) / 6.0 - 0.5 * centroid) + flange_area * lever * rest)
+        position.append(z - centroid)
+
+    def weighted(left: np.ndarray, values: Sequence[np.ndarray], right: np.ndarray) -> np.ndarray:
+        return sum(
+            ends.T @ ((left * weights * value) @ right.T) @ ends
+            for ends, value in zip((levels_of_web[:4], levels_of_web[2:]), values)
+        )
+
+    bending_work = web * weighted(shape, position, shape)
+    bending_work[1, 1] += flange_area * lever
+    bending_work[2, 2] += second * lever
+    bending_work[2, 3] -= first * lever
+    bending_work[3, 2] -= first * lever
+    varying = {
+        "axial": work,
+        "bending": bending_work / inertia,
+        "axial_shear": weighted(shape, above, slope),
+        "bending_shear": weighted(shape, moment, slope) / inertia,
+        "vertical": weighted(slope, vertical, slope) / inertia,
+        "plate_level": -centroid / inertia,
+        # Sideways movement of the web from the root to the top, nine places.
+        "web_movement": np.concatenate([_cubic_shape(strip, part) @ ends for ends, part in (
+            (levels_of_web[:4], np.array([0.0, 0.25, 0.5, 0.75])),
+            (levels_of_web[2:], np.array([0.0, 0.25, 0.5, 0.75, 1.0])),
+        )]),
+    }
+    return stiffness, k2 * work, one_sided, varying
 
 
-def _tripping_critical_stress(stiffness: np.ndarray, work: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
-    """Return the critical stress as a function of the rotational restraint.
+class _TrippingShapes(NamedTuple):
+    """Shapes over the height for every half-wave number, see :func:`_tripping_critical_stress`."""
+
+    unit: np.ndarray
+    vectors: np.ndarray
+    energy: np.ndarray
+    moved: np.ndarray
+    web: np.ndarray
+
+    def flange_share(self, restraint: np.ndarray) -> np.ndarray:
+        """Return the sideways movement at the top of the web relative to the largest over its height.
+
+        1 in tripping; small where the web bulges between plate and flange.
+        """
+
+        a, b, _ = self.shares(restraint)
+        movement = np.abs(self.web[:, :, 0] + a[:, None] * self.web[:, :, 1] + b[:, None] * self.web[:, :, 2])
+        return movement[:, -1] / np.max(movement, axis=1)
+
+    def shares(self, restraint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return the shares of the second and third vector and the rotation of the plate."""
+
+        loss = 1.0 + restraint * self.unit[:, 0, 0]
+        a = -restraint * self.unit[:, 0, 1] / loss
+        free_rotation = self.vectors[:, 0, 0] + a * self.vectors[:, 0, 1]
+        return a, -restraint * free_rotation / loss, free_rotation / loss
+
+    @staticmethod
+    def quadratic(form: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return (
+            form[:, 0, 0] + a * a * form[:, 1, 1] + b * b * form[:, 2, 2]
+            + 2.0 * (a * form[:, 0, 1] + b * form[:, 0, 2] + a * b * form[:, 1, 2])
+        )
+
+    def critical(self, restraint: np.ndarray) -> np.ndarray:
+        a, b, rotation = self.shares(restraint)
+        return (self.quadratic(self.energy, a, b) + restraint * rotation**2) / self.quadratic(self.moved, a, b)
+
+
+def _tripping_critical_stress(
+    stiffness: np.ndarray, work: np.ndarray, web_movement: np.ndarray
+) -> _TrippingShapes:
+    """Return the shapes that give the critical stress as a function of the rotational restraint.
 
     ``stiffness`` is without restraint; the last axis of the restraint and of
     the result is the half-wave number.  The stress is the Rayleigh quotient of
@@ -5222,25 +5367,17 @@ def _tripping_critical_stress(stiffness: np.ndarray, work: np.ndarray) -> Callab
     iterated = inverse @ (sideways @ unit)
     vectors = np.stack([iterated[:, :, 1], iterated[:, :, 0], unit[:, :, 0]], axis=2)
     energy, moved = (np.swapaxes(vectors, 1, 2) @ matrix @ vectors for matrix in (stiffness, work))
+    return _TrippingShapes(unit, vectors, energy, moved, web_movement @ vectors)
 
-    def quadratic(form: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
-        return (
-            form[:, 0, 0] + a * a * form[:, 1, 1] + b * b * form[:, 2, 2]
-            + 2.0 * (a * form[:, 0, 1] + b * form[:, 0, 2] + a * b * form[:, 1, 2])
-        )
 
-    def critical(restraint: np.ndarray) -> np.ndarray:
-        loss = 1.0 + restraint * unit[:, 0, 0]
-        a = -restraint * unit[:, 0, 1] / loss
-        free_rotation = vectors[:, 0, 0] + a * vectors[:, 0, 1]
-        b = -restraint * free_rotation / loss
-        return (quadratic(energy, a, b) + restraint * (free_rotation / loss) ** 2) / quadratic(moved, a, b)
+def _tripping_half_wave_count(panel: S3PanelInput) -> int:
+    """Return the number of half-waves over the span: the shortest is two thirds of the web height."""
 
-    return critical
+    return max(3, math.ceil(1.5 * panel.length / panel.stiffener_height))
 
 
 @lru_cache(maxsize=32)
-def _tripping_stresses(panel: S3PanelInput, stiffener_stress: float) -> np.ndarray:
+def _tripping_stresses(panel: S3PanelInput, stiffener_stress: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the critical stiffener stress for 1, 2, 3 ... half-waves over the span.
 
     The shortest half-wave is two thirds of the web height: shorter ones are
@@ -5250,7 +5387,10 @@ def _tripping_stresses(panel: S3PanelInput, stiffener_stress: float) -> np.ndarr
     ``stiffener_stress`` the compression of the stiffener there.  The plate
     loses its stiffness with the same load factor: for every half-wave number
     the root of ``critical stress(plate at the factor) = factor x stress`` is
-    found.  The left side falls and the right side rises, so there is one.
+    found.  The left side falls and the right side rises, so there is one.  The
+    second array has the critical stresses for the plate as it is at the lowest
+    root: equal there, higher for the other half-wave numbers; the third array
+    has the :meth:`_TrippingShapes.flange_share` of their shapes.
 
     Shear uses up the plate like the interaction ``s / s_cr + (tau / tau_cr)^2``
     of long plates: it is entered as the transverse compression with the same
@@ -5263,10 +5403,10 @@ def _tripping_stresses(panel: S3PanelInput, stiffener_stress: float) -> np.ndarr
     """
 
     length, spacing, plate = panel.length, panel.stiffener_spacing, panel.plate_thickness
-    count = max(3, math.ceil(1.5 * length / panel.stiffener_height))
+    count = _tripping_half_wave_count(panel)
     waves = np.arange(1, count + 1)
     k = waves * math.pi / length
-    stiffness, work, one_sided = _tripping_matrices(panel, k)
+    stiffness, work, one_sided, varying = _tripping_matrices(panel, k)
     rigidity = _plate_bending_rigidity(panel)
     across = (math.pi / spacing) ** 2
     ends = (panel.transverse_stress_1, panel.transverse_stress_2)
@@ -5281,33 +5421,48 @@ def _tripping_stresses(panel: S3PanelInput, stiffener_stress: float) -> np.ndarr
         if not alike:
             # Neighbouring stiffeners move opposite ways: the plate bends as a beam between them.
             case[:, 3, 3] += 24.0 * rigidity / spacing**3
-        cases.append((alike, _tripping_critical_stress(case, work)))
+        cases.append((alike, _tripping_critical_stress(case, work, varying["web_movement"])))
+
+    def restraint_at(factor: np.ndarray, alike: bool) -> np.ndarray:
+        return _plate_rotational_restraint(
+            rigidity,
+            spacing,
+            k,
+            factor * panel.axial_stress * plate,
+            factor * transverse * plate + factor**2 * shear_share * plate_buckling,
+            alike,
+        )
 
     def critical(factor: np.ndarray | None) -> np.ndarray:
         values = []
         for alike, stress in cases:
-            if factor is None:
-                restraint = np.full((1, count), 1.0e9 * rigidity / spacing)
-            else:
-                restraint = _plate_rotational_restraint(
-                    rigidity,
-                    spacing,
-                    k,
-                    factor * panel.axial_stress * plate,
-                    factor * transverse * plate + factor**2 * shear_share * plate_buckling,
-                    alike,
-                )
-            values.append(stress(restraint))
+            restraint = (
+                np.full((1, count), 1.0e9 * rigidity / spacing) if factor is None else restraint_at(factor, alike)
+            )
+            values.append(stress.critical(restraint))
         return np.min(values, axis=0)
+
+    def flange_share(factor: float | None) -> np.ndarray:
+        return np.max(
+            [
+                stress.flange_share(
+                    np.zeros(count) if factor is None else restraint_at(np.full((1, count), factor), alike)[0]
+                )
+                for alike, stress in cases
+            ],
+            axis=0,
+        )
 
     if stiffener_stress <= EPS:
         loaded = panel.axial_stress > EPS or max(ends) > EPS or shear is not None
         if not loaded:
             result = critical(np.zeros((1, count)))[0]
         else:
-            result = np.min([stress(np.zeros(count)) for _, stress in cases], axis=0)
-        result.setflags(write=False)
-        return result
+            result = np.min([stress.critical(np.zeros(count)) for _, stress in cases], axis=0)
+        share = flange_share(None if loaded else 0.0)
+        for item in (result, share):
+            item.setflags(write=False)
+        return result, result, share
 
     low, high = np.zeros(count), critical(None)[0] / stiffener_stress
     parts = np.arange(1, 16)[:, None] / 16.0
@@ -5318,8 +5473,294 @@ def _tripping_stresses(panel: S3PanelInput, stiffener_stress: float) -> np.ndarr
         grid = np.vstack([low, factors, high])
         low, high = grid[below, columns], grid[below + 1, columns]
     result = low * stiffener_stress
-    result.setflags(write=False)
-    return result
+    lowest = int(np.argmin(low))
+    together = critical(np.full((1, count), low[lowest]))[0]
+    together[lowest] = result[lowest]
+    share = flange_share(float(low[lowest]))
+    for item in (result, together, share):
+        item.setflags(write=False)
+    return result, together, share
+
+
+def _stiffener_moment_field(
+    panel: S3PanelInput,
+    section: S3SectionProperties,
+    load_factor: float,
+    pressure_sign: float,
+    x: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the moment of the stiffener with its plating at x / L and its first two derivatives by x.
+
+    Flange compression positive.  Moment of the lateral pressure
+    (``pressure_sign`` 1 on the plate side, -1 on the stiffener side, 0
+    absent), amplified by the axial force as in
+    :func:`_continuous_stiffener_yield_ratios` and
+    :func:`_sniped_stiffener_yield_ratios`.  Sniped stiffeners also have the
+    moments of the eccentric axial force and of the released transverse strain,
+    first order as in :func:`_elastic_flange_stress`: their growth relieves the
+    flange in compression and fades in tension.
+    """
+
+    length = panel.length
+    euler_force = math.pi**2 * panel.elastic_modulus * section.inertia_x / length**2
+    force = load_factor * panel.axial_stress * section.area
+    ratio = min(force / euler_force, 1.0 - 1.0e-6)
+    parameter = math.copysign(0.5 * math.pi * math.sqrt(abs(ratio)), ratio)
+    square = 4.0 * math.copysign(parameter**2, parameter)
+    pressure = pressure_sign * panel.pressure * panel.width
+    odd = _beam_column_end_difference_shape(parameter, x)
+    if panel.stiffener_boundary == "Cont":
+        largest = -pressure * length**2 / 12.0
+        shape = _clamped_beam_column_shape(parameter, x)
+        return largest * shape, largest * 6.0 * odd / length, -largest * (square * shape + 12.0) / length**2
+
+    eccentricity = section.centroid_from_plate_midplane
+    release = load_factor * panel.poisson_ratio * section.plate_area * eccentricity
+    ends = [
+        release * transverse - force * eccentricity
+        for transverse in (panel.transverse_stress_1, panel.transverse_stress_2)
+    ]
+    even, share = _beam_column_shapes(parameter, x)
+    midspan = -pressure * length**2 / 8.0
+    slope = 4.0 * odd
+    if abs(parameter) > 1.0e-4:
+        u = abs(parameter)
+        midspan *= 2.0 * abs(1.0 / (math.cos(u) if parameter > 0.0 else math.cosh(min(u, 700.0))) - 1.0) / u**2
+        slope = slope * (math.tan(u) if parameter > 0.0 else math.tanh(u)) / u
+    return (
+        ends[0] + (ends[1] - ends[0]) * x + midspan * share,
+        (ends[1] - ends[0] - pressure * length**2 / 8.0 * slope) / length,
+        pressure * even,
+    )
+
+
+@lru_cache(maxsize=256)
+def _gauss_stations(count: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return places and weights for the integral from 0 to 1."""
+
+    points, weights = np.polynomial.legendre.leggauss(count)
+    return 0.5 * (points + 1.0), 0.5 * weights
+
+
+class _CoupledTripping:
+    """Tripping of a stiffener whose stress varies along the span and over its height.
+
+    Same stiffener, plate and shapes over the height as
+    :func:`_tripping_stresses`, one amplitude ``a_m`` (sideways movement of the
+    flange) for every half-wave number.  The stresses are those of the beam:
+    axial stress with the transverse stress of the section, moment of
+    :func:`_stiffener_moment_field`, and the shear and vertical stresses in the
+    web that keep them in equilibrium.  Where they vary the half-waves couple,
+    so the mode can gather where the flange is compressed most:
+
+        A(l) a = 0,   A = E + C(l) - G(l),
+
+    ``E`` stiffness, ``G`` work of the stresses at the load factor ``l`` and
+    ``C`` the restraint from the plate with the membrane stresses of each
+    station.  The factor ``l`` multiplies the in-plane stresses; the lateral
+    pressure is held, as everywhere in this solver.
+    """
+
+    def __init__(self, panel: S3PanelInput) -> None:
+        self.panel = panel
+        self.section = build_section_properties(panel)
+        length, spacing = panel.length, panel.stiffener_spacing
+        count = _tripping_half_wave_count(panel)
+        self.waves = np.arange(1, count + 1)
+        self.k = self.waves * math.pi / length
+        stiffness, work, one_sided, self.varying = _tripping_matrices(panel, self.k)
+        self.rigidity = _plate_bending_rigidity(panel)
+        across = (math.pi / spacing) ** 2
+        shear = _plate_strip_shear_buckling(panel, length, spacing, panel.plate_thickness, panel.shear_stress)
+        self.shear_force = (
+            0.0
+            if shear is None
+            else self.rigidity * (np.square(self.k) + across) ** 2 / across / shear["factor"] ** 2
+        )
+        self.cases = []
+        for alike in (False, True) if one_sided else (False,):
+            case = stiffness.copy()
+            if not alike:
+                case[:, 3, 3] += 24.0 * self.rigidity / spacing**3
+            self.cases.append((alike, _tripping_critical_stress(case, work, self.varying["web_movement"])))
+        self.x, weights = _gauss_stations(2 * count + 8)
+        phase = np.outer(self.x, self.waves) * math.pi
+        scale = np.sqrt(2.0 * weights)[:, None]
+        self.sine, self.slope = scale * np.sin(phase), scale * self.k * np.cos(phase)
+        self.transverse = panel.transverse_stress_1 + (panel.transverse_stress_2 - panel.transverse_stress_1) * self.x
+        self.strain_share = _transverse_strain_shares(panel, self.section)[0]
+        # The restraint is calculated at a few places and linear between them.
+        places = np.linspace(0.0, 1.0, self.PLACES)
+        self.between = np.stack([np.interp(self.x, places, row) for row in np.eye(self.PLACES)], axis=1)
+        self.everywhere = np.concatenate([self.x, places])
+        self.transverse_at_places = (
+            panel.transverse_stress_1 + (panel.transverse_stress_2 - panel.transverse_stress_1) * places
+        )[:, None]
+        phase = np.outer(self.waves, _CONTINUOUS_STATIONS) * math.pi
+        self.curvature = np.square(self.k)[:, None] * np.stack([np.sin(phase), np.cos(phase)])
+        self.crests = _tripping_stress_shape(self.waves[:, None], _CONTINUOUS_STATIONS)
+
+    PLACES = 11
+
+    def matrices(
+        self, load_factor: float, shed_stress: float, pressure_sign: float
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Return stiffness with restraint, work of the stresses and mean restraint, for neighbours moving opposite and alike."""
+
+        panel, plate = self.panel, self.panel.plate_thickness
+        moment, moment_slope, moment_curvature = _stiffener_moment_field(
+            panel, self.section, load_factor, pressure_sign, self.everywhere
+        )
+        stations = len(self.x)
+        plate_force = (load_factor * panel.axial_stress + self.varying["plate_level"] * moment[stations:]) * plate
+        moment, moment_slope, moment_curvature = moment[:stations], moment_slope[:stations], moment_curvature[:stations]
+        axial = load_factor * (panel.axial_stress + self.strain_share * self.transverse) + shed_stress
+        axial_slope = (
+            load_factor
+            * self.strain_share
+            * (panel.transverse_stress_2 - panel.transverse_stress_1)
+            / panel.length
+        )
+        integral = lambda values, left, right: (left * values[:, None]).T @ right
+        fields = [
+            (integral(axial, self.slope, self.slope), "axial"),
+            (integral(moment, self.slope, self.slope), "bending"),
+            (integral(moment_curvature, self.sine, self.sine), "vertical"),
+        ]
+        crossed = [(integral(moment_slope, self.slope, self.sine), "bending_shear")]
+        if axial_slope != 0.0:
+            crossed.append((axial_slope * (self.slope.T @ self.sine), "axial_shear"))
+
+        result = []
+        for alike, shapes in self.cases:
+            restraint = _plate_rotational_restraint(
+                self.rigidity,
+                panel.stiffener_spacing,
+                self.k,
+                plate_force[:, None],
+                load_factor * self.transverse_at_places * plate + load_factor**2 * self.shear_force,
+                alike,
+            )
+            held = np.sqrt(self.between @ restraint) * self.sine
+            mean_restraint = np.sum(held**2, axis=0)
+            a, b, rotation = shapes.shares(mean_restraint)
+            vectors = shapes.vectors[:, :, 0] + a[:, None] * shapes.vectors[:, :, 1] + b[:, None] * shapes.vectors[:, :, 2]
+            vectors[:, 0] = rotation
+            flange = vectors[:, 1].copy()
+            vectors /= flange[:, None]
+            stiffness = np.diag(shapes.quadratic(shapes.energy, a, b) / flange**2) + (held.T @ held) * np.outer(
+                vectors[:, 0], vectors[:, 0]
+            )
+            work = sum(
+                values * (vectors @ self.varying[name] @ vectors.T) for values, name in fields
+            )
+            for values, name in crossed:
+                part = values * (vectors @ self.varying[name] @ vectors.T)
+                work = work + part + part.T
+            result.append((stiffness, work, mean_restraint))
+        return result
+
+    def lowest(self, load_factor: float, pressure_sign: float, scale: float) -> tuple[float, int]:
+        """Return the lowest eigenvalue of ``A`` relative to its stiffness, and the main half-wave number of its shape."""
+
+        lowest = math.inf, 1
+        for stiffness, work, _ in self.matrices(load_factor, 0.0, pressure_sign):
+            size = 1.0 / np.sqrt(scale * np.diag(stiffness))
+            values, shapes = np.linalg.eigh((scale * stiffness - work) * np.outer(size, size))
+            if values[0] < lowest[0]:
+                lowest = float(values[0]), int(np.argmax(np.abs(shapes[:, 0] * size * self.k))) + 1
+        return lowest
+
+    def factor(self, upper: float, pressure_signs: Sequence[float], scale: float) -> tuple[float, int] | None:
+        """Return the lowest load factor below ``upper`` with ``A`` singular, and the half-wave number; None without one.
+
+        Zero when the pressure alone makes the stiffener trip.  The lowest
+        energy is concave in the loads, so an ``A`` that is positive at both
+        ends is positive between them.
+        """
+
+        found = None
+        for sign in pressure_signs:
+            high, waves = self.lowest(upper, sign, scale)
+            if high > 0.0:
+                continue
+            low, start = self.lowest(0.0, sign, scale)
+            if low <= 0.0:
+                return 0.0, start
+            left, right, side = 0.0, upper, 0
+            for _ in range(60):
+                if right - left <= 1.0e-10 * right:
+                    break
+                trial = left + low * (right - left) / (low - high)
+                trial = min(max(trial, left + 1.0e-3 * (right - left)), right - 1.0e-3 * (right - left))
+                value, trial_waves = self.lowest(trial, sign, scale)
+                if value > 0.0:
+                    left, low = trial, value
+                    high *= 0.5 if side > 0 else 1.0
+                    side = 1
+                else:
+                    right, high, waves = trial, value, trial_waves
+                    low *= 0.5 if side < 0 else 1.0
+                    side = -1
+                if abs(value) < 1.0e-12:
+                    break
+            upper = left
+            found = left, waves
+        return found
+
+    def warping_stress(
+        self,
+        load_factor: float,
+        shed_stress: float,
+        pressure_signs: Sequence[float],
+        scale: float,
+        amplitudes: np.ndarray,
+    ) -> np.ndarray | None:
+        """Return the envelope of the warping stress at ``_CONTINUOUS_STATIONS``; None when the stiffener has tripped.
+
+        ``amplitudes`` are the initial sideways movements of the flange times
+        ``E`` and the distance of its edge.  Each half-wave number is imperfect
+        on its own, and the largest stress counts: ``(E + C - G) a = G a_0``.
+        Between the outer crests the envelope of the waves counts, as in
+        :func:`_tripping_stress_shape`.
+        """
+
+        largest = np.zeros(len(_CONTINUOUS_STATIONS))
+        for sign in pressure_signs:
+            for (stiffness, work, restraint), (_, shapes) in zip(self.matrices(load_factor, shed_stress, sign), self.cases):
+                try:
+                    np.linalg.cholesky(scale * stiffness - work)
+                except np.linalg.LinAlgError:
+                    return None
+                initial = amplitudes * shapes.flange_share(restraint)
+                response = np.linalg.solve(scale * stiffness - work, work * initial).T
+                sine, cosine = response @ self.curvature
+                largest = np.maximum(largest, np.max(np.sqrt(sine**2 + cosine**2) * self.crests, axis=0))
+        return largest
+
+
+@lru_cache(maxsize=32)
+def _coupled_tripping(panel: S3PanelInput) -> _CoupledTripping | None:
+    """Return the model for stresses that vary along the span; None when one half-wave number at a time is exact.
+
+    That is so without pressure and with a uniform transverse stress; the
+    eccentric axial force of sniped stiffeners is then left out, see
+    :func:`_stiffener_torsional_reference`.
+    """
+
+    if panel.pressure <= 0.0 and panel.transverse_stress_1 == panel.transverse_stress_2:
+        return None
+    return _CoupledTripping(panel)
+
+
+def _tripping_pressure_signs(panel: S3PanelInput, config: S3SolverConfig) -> tuple[float, ...]:
+    """Return the directions of the pressure in the span: 1 plate side, -1 stiffener side, 0 absent."""
+
+    signs = (0.0,) if panel.transverse_stress_1 != panel.transverse_stress_2 else ()
+    if panel.pressure <= 0.0:
+        return signs
+    both = panel.stiffener_boundary == "Cont" and config.continuous_pressure_side == "both"
+    return PRESSURE_SIDE_SIGNS["both" if both else panel.pressure_side] + signs
 
 
 def _stiffener_torsional_reference(panel: S3PanelInput, config: S3SolverConfig) -> dict[str, Any]:
@@ -5337,7 +5778,7 @@ def _stiffener_torsional_reference(panel: S3PanelInput, config: S3SolverConfig) 
     """
 
     stress = panel.axial_stress + _tripping_transverse_strain_stress(panel, build_section_properties(panel))
-    stresses = _tripping_stresses(panel, max(stress, 0.0))
+    stresses, _, _ = _tripping_stresses(panel, max(stress, 0.0))
     index = int(np.argmin(stresses))
     return {
         "critical_stress": config.torsional_restraint_factor * float(stresses[index]),
@@ -7388,10 +7829,9 @@ def _sniped_stiffener_yield_ratios(
     stiffener_section: S3SectionProperties,
     load_factor: float,
     effective_axial_stress: float,
-    torsional_stress: float,
+    torsional: Mapping[str, Any],
     column_force: float,
     global_elastic_factor: float | None,
-    torsional_half_waves: int = 1,
 ) -> dict[str, Any]:
     """Return the first-yield ratios of a sniped stiffener with its plating.
 
@@ -7475,17 +7915,17 @@ def _sniped_stiffener_yield_ratios(
             moment = moment + end_difference * _beam_column_end_difference_shape(moments["parameter"], x)
         axial = end_axial_stress + shed * half_wave + stiffener_share * transverse
         # The torsional stress has opposite signs at the two flange edges.
-        torsional = torsional_stress * _tripping_stress_shape(torsional_half_waves, x)
+        warping = _tripping_stress_envelope(torsional, x)
         edge = axial - moment / max(stiffener_section.top_section_modulus, EPS)
         outer = axial + moment / max(stiffener_section.attached_plate_section_modulus, EPS)
         root = axial + moment * (moments["eccentricity"] - 0.5 * panel.plate_thickness) / inertia
         checks = [
-            np.abs(edge + torsional) / stiffener_yield,
-            np.abs(edge - torsional) / stiffener_yield,
+            np.abs(edge + warping) / stiffener_yield,
+            np.abs(edge - warping) / stiffener_yield,
             np.abs(root) / stiffener_yield,
         ]
         if flange_critical_stress is not None:
-            checks.append((edge + torsional) / flange_critical_stress)
+            checks.append((edge + warping) / flange_critical_stress)
         # The von Mises stress is convex in the axial stress, so the two plate
         # surfaces bound the plate mid-plane.
         checks.extend(
@@ -7620,7 +8060,7 @@ def _continuous_stiffener_yield_ratios(
     stiffener_section: S3SectionProperties,
     load_factor: float,
     force_stress: float,
-    torsional: Mapping[str, float],
+    torsional: Mapping[str, Any],
     bow_moment: float,
     column_force: float,
     pressure_side: str = "both",
@@ -7634,7 +8074,7 @@ def _continuous_stiffener_yield_ratios(
     * the bow, amplified up to global buckling, which alternates from span to
       span: ``bow_moment`` sin(pi x / L), nothing at the frames;
     * the warping stress of tripping on its half-waves, nothing at the frames
-      (:func:`_tripping_stress_shape`).
+      (:func:`_tripping_stress_envelope`).
 
     The pressure may act on either side or be absent in the span considered,
     and the bow has both directions.  The moments therefore add with either
@@ -7646,12 +8086,8 @@ def _continuous_stiffener_yield_ratios(
 
     uniform = panel.transverse_stress_1 == panel.transverse_stress_2
     pressure_moment = _pressure_stiffener_bending_moment(panel)
-    # Several half-waves reach their first crest where the pressure moment is not at a peak.
-    x = (
-        _CONTINUOUS_SECTIONS
-        if uniform and (pressure_moment <= 0.0 or (torsional["half_waves"] == 1 and pressure_side == "both"))
-        else _CONTINUOUS_STATIONS
-    )
+    # The stress of tripping can be largest where the pressure moment is not at a peak.
+    x = _CONTINUOUS_SECTIONS if uniform and pressure_moment <= 0.0 else _CONTINUOUS_STATIONS
     transverse = load_factor * (
         panel.transverse_stress_1 + (panel.transverse_stress_2 - panel.transverse_stress_1) * x
     )
@@ -7674,7 +8110,7 @@ def _continuous_stiffener_yield_ratios(
             # Pressure on the plate side compresses the flange at the frames.
             signed = pressure_moment * shape * (-1.0 if pressure_side == "plate" else 1.0)
             moments = (signed + bow, signed - bow, bow, -bow)
-    warping = torsional["stress"] * _tripping_stress_shape(torsional["half_waves"], x)
+    warping = _tripping_stress_envelope(torsional, x)
     top_modulus = max(stiffener_section.top_section_modulus, EPS)
     plate_modulus = max(stiffener_section.attached_plate_section_modulus, EPS)
     # Positive where the root is on the plate side of the centroid.
@@ -7754,7 +8190,9 @@ def _stiffener_torsional_deformation_stress(
     stiffener_section: S3SectionProperties,
     effective_axial_stress: float,
     config: S3SolverConfig,
-) -> dict[str, float]:
+    load_factor: float | None = None,
+    shed_stress: float = 0.0,
+) -> dict[str, Any]:
     """Return the SI-only torsional deformation stress used in stiffener yield.
 
     The stiffener rotates about its connection with the plate by
@@ -7766,56 +8204,101 @@ def _stiffener_torsional_deformation_stress(
     ``sigma_w = E y_w (t_f / 2 + h_w) Phi_0 (m pi / l)^2 (1 / (1 - r) - 1)`` of
     DNV-CG-0128 and IACS CSR, with ``Phi_0 = 1e-4 l / (m h_w)``.
 
-    ``m`` and the reference stress are those of the mode that buckles first
-    (:func:`_stiffener_torsional_reference`).
+    The rules take the ``m`` that buckles first.  Two half-wave numbers with
+    nearly the same critical stress have very different warping stresses, so
+    the stress would jump with the smallest change of a dimension.  Therefore
+    every ``m`` counts with its own critical stress, the plate being as it is
+    when the first one buckles (:func:`_tripping_stresses`), and the largest
+    stress of every section is used: ``wave_stresses`` holds the crests,
+    :func:`_tripping_stress_envelope` gives the stress along the span.  The
+    initial movement ``Phi_0 z_f`` is the largest one over the height; in short
+    waves that is the web, and the flange has only its share of it.
+
+    With ``load_factor`` the stresses that vary along the span are added,
+    ``varying_stress`` from :meth:`_CoupledTripping.warping_stress` with the
+    plate at this load; ``shed_stress`` is the compression that the buckled
+    plate has shed into the stiffener.  ``tripped`` tells that no equilibrium
+    is left.
     """
 
     axial_compression = max(effective_axial_stress, 0.0)
-    if axial_compression <= EPS:
-        return {
-            "stress": 0.0,
-            "edge_distance": 0.0,
-            "flange_distance": 0.0,
-            "half_waves": 1,
-            "effective_length": panel.length,
-            "imperfection_rotation": 0.0,
-            "reference_stress": 0.0,
-            "stress_ratio": 0.0,
-        }
-
-    # Also without applied axial compression: the buckled plating sheds
-    # compression into the stiffener.
-    torsional = _stiffener_torsional_reference(panel, config)
-    reference_stress = torsional["critical_stress"]
-    stress_ratio = min(axial_compression / max(reference_stress, EPS), 1.0 - 1.0e-6)
     edge_distance = _stiffener_torsional_edge_distance(panel, stiffener_section)
-    half_waves = torsional["half_waves"]
-    effective_length = torsional["effective_length"]
-    imperfection_rotation = (
-        config.torsional_imperfection_scale * 1.0e-4 * effective_length / max(panel.stiffener_height, EPS)
-    )
-    wave_number = math.pi / max(effective_length, EPS)
     flange_thickness = 0.0 if panel.stiffener_type == "Flatbar" else panel.flange_thickness
     flange_distance = panel.stiffener_height + 0.5 * flange_thickness
-    stress = (
-        panel.elastic_modulus
-        * edge_distance
-        * flange_distance
-        * imperfection_rotation
-        * wave_number**2
-        * stress_ratio
-        / (1.0 - stress_ratio)
-    )
-    return {
-        "stress": stress,
+    result: dict[str, Any] = {
+        "stress": 0.0,
         "edge_distance": edge_distance,
         "flange_distance": flange_distance,
-        "half_waves": half_waves,
-        "effective_length": effective_length,
-        "imperfection_rotation": imperfection_rotation,
-        "reference_stress": reference_stress,
-        "stress_ratio": stress_ratio,
+        "half_waves": 1,
+        "effective_length": panel.length,
+        "imperfection_rotation": 0.0,
+        "reference_stress": 0.0,
+        "stress_ratio": 0.0,
+        "wave_stresses": (),
+        "varying_stress": None,
+        "tripped": False,
     }
+
+    def flange_stress(waves: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the initial rotation and the warping stress at the crests that it alone would have."""
+
+        lengths = panel.length / waves
+        rotation = config.torsional_imperfection_scale * 1.0e-4 * lengths / max(panel.stiffener_height, EPS)
+        return rotation, (
+            panel.elastic_modulus * edge_distance * flange_distance * rotation * (math.pi / lengths) ** 2
+        )
+
+    if axial_compression > EPS:
+        # Also without applied axial compression: the buckled plating sheds
+        # compression into the stiffener.
+        applied = panel.axial_stress + _tripping_transverse_strain_stress(panel, build_section_properties(panel))
+        _, critical, share = _tripping_stresses(panel, max(applied, 0.0))
+        critical = config.torsional_restraint_factor * critical
+        ratios = np.minimum(axial_compression / np.maximum(critical, EPS), 1.0 - 1.0e-6)
+        waves = np.arange(1, len(critical) + 1)
+        rotation, crests = flange_stress(waves)
+        stresses = share * crests * ratios / (1.0 - ratios)
+        largest = int(np.argmax(stresses))
+        result.update(
+            stress=float(stresses[largest]),
+            half_waves=largest + 1,
+            effective_length=panel.length / (largest + 1),
+            imperfection_rotation=float(rotation[largest]),
+            reference_stress=float(critical[largest]),
+            stress_ratio=float(ratios[largest]),
+            wave_stresses=tuple(stresses.tolist()),
+        )
+
+    model = None if load_factor is None else _coupled_tripping(panel)
+    if model is not None:
+        varying = model.warping_stress(
+            load_factor,
+            shed_stress,
+            _tripping_pressure_signs(panel, config),
+            config.torsional_restraint_factor,
+            flange_stress(model.waves)[1] / np.square(model.k),
+        )
+        if varying is None:
+            result.update(stress=math.inf, tripped=True)
+        else:
+            result.update(stress=max(result["stress"], float(np.max(varying))), varying_stress=tuple(varying.tolist()))
+    return result
+
+
+def _tripping_stress_envelope(torsional: Mapping[str, Any], x: np.ndarray) -> np.ndarray:
+    """Return the largest warping stress of tripping at x / L, see :func:`_stiffener_torsional_deformation_stress`."""
+
+    stress = np.zeros(np.shape(x))
+    crests = np.asarray(torsional["wave_stresses"])
+    if len(crests):
+        # Only half-wave numbers whose crest is above those of all lower and all higher ones can govern:
+        # a lower one reaches its crest later, a higher one earlier.
+        waves = np.flatnonzero(crests >= np.maximum.accumulate(crests[::-1])[::-1]) + 1
+        for half_waves in waves:
+            stress = np.maximum(stress, crests[half_waves - 1] * _tripping_stress_shape(half_waves, x))
+    if torsional["varying_stress"] is not None:
+        stress = np.maximum(stress, np.interp(x, _CONTINUOUS_STATIONS, torsional["varying_stress"]))
+    return stress
 
 
 def _plate_membrane_field(
@@ -8221,6 +8704,8 @@ def _stiffener_yield_ratios(
         effective_axial["force_stress"]
         + load_factor * _tripping_transverse_strain_stress(panel, stiffener_section),
         config,
+        load_factor,
+        effective_axial["membrane_shed_stress"],
     )
     lateral_deformation = _stiffener_lateral_deformation_moment(
         panel,
@@ -8260,10 +8745,9 @@ def _stiffener_yield_ratios(
             stiffener_section,
             load_factor,
             effective_axial["force_stress"],
-            torsional_deformation["stress"],
+            torsional_deformation,
             column_force,
             global_elastic_factor,
-            torsional_deformation["half_waves"],
         )
         si_moment, pi_moment = -sniped["stiffener_moment"], sniped["plate_moment"]
         axial_stress = effective_axial["stress"]
@@ -8295,6 +8779,8 @@ def _stiffener_yield_ratios(
         si_moment, pi_moment = si_stress["moment"], pi_stress["moment"]
     si_moment_stress = si_moment / max(stiffener_section.top_section_modulus, EPS)
     pi_moment_stress = pi_moment / max(stiffener_section.attached_plate_section_modulus, EPS)
+    if torsional_deformation["tripped"]:
+        si_stress = {**si_stress, "ratio": math.inf}
     si_ratio = si_stress["ratio"]
     pi_ratio = pi_stress["ratio"]
     return {

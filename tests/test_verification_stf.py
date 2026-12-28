@@ -59,12 +59,14 @@ def continuous_usage(panel, result):
     plate = stiffener + NU * transverse
     pressure = np.abs(panel.pressure * panel.stiffener_spacing * panel.length ** 2 / 12 * shape)
     bow = state['lateral_deformation_moment']['moment'] * np.sin(math.pi * x)
-    # warping stress of the tripping imperfection, sin(m pi x / L), the envelope between the outer crests
+    # warping stress of the tripping imperfection: sin(m pi x / L), the envelope between the outer crests, largest of all m; and the
+    # one of the coupled half-waves (test_verification_trip.py and test_verification_trip_r1.py check their size)
     torsion = state['torsional_deformation']
-    r = max(stiffener.mean(), 0) / torsion['reference_stress'] if torsion['reference_stress'] else 0
-    wave = panel.length / torsion['half_waves']
-    warping = (E * torsion['edge_distance'] * torsion['flange_distance'] * torsion['imperfection_rotation']
-               * (math.pi / wave) ** 2 * (1 / (1 - r) - 1)) * np.sin(math.pi * np.minimum(np.minimum(x, 1 - x) * panel.length / wave, 0.5))
+    warping = np.zeros_like(x)
+    for m, crest in enumerate(torsion['wave_stresses'], 1):
+        warping = np.maximum(warping, crest * np.sin(math.pi * np.minimum(np.minimum(x, 1 - x) * m, 0.5)))
+    if torsion['varying_stress'] is not None:
+        warping = np.maximum(warping, np.interp(x, np.linspace(0, 1, 41), torsion['varying_stress']))
     fys, fyp = panel.yield_stress_stiffener, panel.yield_stress_plate
     usage = {}
     for name, moments in (('support', pressure), ('any', pressure + bow)):
