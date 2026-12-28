@@ -379,7 +379,7 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
 
 def _warned(result, limits):
     '''
-    The result with a warning where a lower pressure, below p0, has a higher usage factor, by at least 0.1 %.
+    The result with a warning where a lower pressure, below p0, has a higher usage factor, by more than about 0.1 %.
 
     p0 is taken with the stresses and the pressure of the load; which p0 are close is decided with that value.
     '''
@@ -388,16 +388,10 @@ def _warned(result, limits):
     higher = [(p0, below) for p0, below, above in limits if below > max(result.uf, above) * (1 + 10 * _NEXT_TO_P0)]
     if not higher:
         return result
-    ends = list(dict.fromkeys(f'{_rounded_down(p0 / 1e3):g}' for p0 in (min(higher)[0], max(higher)[0])))
-    text = (f"the pressure is close above {' to '.join(ends)} kPa, the limit p0 of the standard (7.8): below it the opposite side of "
-            f'the plate counts too, and the usage factor is up to {max(below for _p0, below in higher):.3f} and not {result.uf:.3f}')
+    ends = list(dict.fromkeys(f'{p0 / 1e3:.4g}' for p0 in (min(higher)[0], max(higher)[0])))
+    text = (f"the pressure is above p0, the limit of the standard (7.8), but close to it (about {' to '.join(ends)} kPa): below p0 the "
+            f'opposite side of the plate counts too, and the usage factor is up to {max(below for _p0, below in higher):.4g} and not {result.uf:.4g}')
     return replace(result, warnings=(*result.warnings, text))
-
-
-def _rounded_down(value):
-    '''To four digits, so that a limit below a pressure is not shown above it.'''
-    unit = 10.0 ** (math.floor(math.log10(value)) - 3)
-    return math.floor(value / unit) * unit
 
 
 def check_panels(panels, loads, **options):
