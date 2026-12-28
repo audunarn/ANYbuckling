@@ -5,6 +5,7 @@ plates according to DNV standards.
 Calculation methods:
 
 * Prescriptive flat-plate buckling  - DNV-RP-C201 (:class:`FlatStru`)
+* A plate panel of a larger structure: which checks apply - DNV-RP-C201 (:mod:`anybuckling.panels`)
 * Prescriptive cylinder buckling    - DNV-RP-C202 (:class:`CylStru`)
 * Semi-analytical S3/U3 panel solver (:mod:`anybuckling.semianalytical`)
 * Optional runner for the DNV PULS Excel sheet (:mod:`anybuckling.puls`)

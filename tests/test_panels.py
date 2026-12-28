@@ -1,0 +1,346 @@
+'''How a panel is checked (anybuckling.panels): the hand calculations, and one test or more for each rule.'''
+import dataclasses
+import itertools
+import math
+
+import pytest
+
+from anybuckling import FlatStru
+from anybuckling import panels
+from anybuckling.panels import (BETWEEN, CLAUSES, PLATE, PLATE_SIDE, PLATE_YIELD, SHEAR, SNIPED_END, STIFFENER_SIDE, EdgeStiffener, Panel,
+                                PanelInputError, PanelLoad, StiffenerSection, check_panel, check_panels, panel_refusals)
+
+TEE = StiffenerSection('T', 0.200, 0.008, 0.100, 0.010)
+BAR = StiffenerSection('FB', 0.150, 0.012)
+ON = (True, True)
+
+
+def stiffener(section=TEE, other_width=0.7, continues=ON, face='front'):
+    return EdgeStiffener(section, other_width, continues, face)
+
+
+def panel(length=3.0, width=0.7, thickness=0.012, ends=('girder', 'girder'), sides=None, E=210e9, nu=0.3, fy=355e6):
+    return Panel(length, width, thickness, ends, (stiffener(), stiffener()) if sides is None else sides, E, nu, fy)
+
+
+def flat(spacing, span, support='Continuous', side='both sides', thickness=12, section=(200, 8, 100, 10, 'T'), **stresses):
+    '''The same check with FlatStru directly, in mm and MPa.'''
+    made = FlatStru('Flat plate, stiffened')
+    made.set_material(mat_yield=355, emodule=210000, material_factor=1.15, poisson=0.3)
+    made.set_plate_geometry(spacing=spacing, thickness=thickness, span=span)
+    made.set_stiffener(*section)
+    made.set_stresses(**stresses)
+    made.set_buckling_parameters(stiffener_support=support, min_lat_press_adj_span=0, pressure_side=side)
+    results = made.get_buckling_results()
+    return max(results['Plate']['Plate buckling'], *results['Stiffener'].values(), results['Local buckling'].get('Sniped end plate yield', 0))
+
+
+# Hand calculation to the text of the standard, made without looking at the program (beta 1.0, f_ET by (7.31), I_z with the
+# web). The first is sniped; the others continuous.
+@pytest.mark.parametrize('made, load, uf, governing', [
+    (panel(4.0, 0.7, 0.010, ('girder', 'plate'), (stiffener(continues=(False, False)), 'plate')),
+     PanelLoad(130.6369073e6, 23.00018131e6, 0.48590251e6, 0.01809945e6), 2.5424167315739927, PLATE_SIDE),
+    (panel(), PanelLoad(114.4829940e6, 7.37790625e6, 0.04483141e6, 0.01809945e6), 0.7901635300286349, PLATE_SIDE),
+    (panel(2.777777999, 0.625, 0.006, sides=(stiffener(StiffenerSection('T', 0.120, 0.007, 0.025, 0.007), 0.625),) * 2, fy=235e6),
+     PanelLoad(12.14154852e6, 2.83436336e6, 0.20245084e6, 0.01407735e6), 0.9086088547579746, PLATE_SIDE)])
+def test_hand_calculation(made, load, uf, governing):
+    result, = check_panel(made, [load])
+    assert result.status == 'calculated' and result.governing == governing
+    assert result.uf == pytest.approx(uf, rel=1e-8)
+
+
+def test_the_other_checks_of_the_hand_calculation():
+    made = panel(4.0, 0.7, 0.010, sides=(stiffener(continues=(False, False)),) * 2)
+    result, = check_panel(made, [PanelLoad(130.6369073e6, 23.00018131e6, 0.48590251e6, 0.01809945e6)])
+    assert result.checks[BETWEEN] == pytest.approx(0.39327, abs=5e-6)
+    assert result.checks[SNIPED_END] == pytest.approx(0.54695, abs=5e-6)
+    assert result.checks[PLATE_YIELD] == pytest.approx(0.39130, abs=5e-6)
+    assert result.inputs['stiffener_support'] == 'Sniped'
+
+
+def test_plate_without_stiffeners():
+    # hand calculation: transverse (6.12) 0.14995 governs over longitudinal, shear, the combination and yield
+    made = Panel(2.5, 2.0, 0.006, ('girder', 'plate'), ('plate', 'plate'), 210e9, 0.3, 235e6)
+    result, = check_panel(made, [PanelLoad(1.13727807e6, 4.89517289e6, 0.13018853e6)])
+    assert result.uf == pytest.approx(0.14995, abs=5e-6)
+    assert (set(result.checks), result.governing) == ({PLATE}, PLATE)
+    assert result.inputs['stiffener'] is None and (result.inputs['spacing'], result.inputs['span']) == (2.0, 2.5)
+    assert 'torsional buckling beta (7.5.2)' not in result.readings
+
+
+# --- end conditions ----------------------------------------------------------------------------------------------------
+
+LOAD = dict(sigma_x1=60, sigma_x2=60, sigma_y1=20, sigma_y2=20, tau_xy=10, pressure=0.02)
+SAME = PanelLoad(60e6, 20e6, 10e6, 0.02e6)
+
+
+@pytest.mark.parametrize('continues', [(False, False), (True, False), (False, True)])
+def test_a_stiffener_that_ends_is_calculated_both_ways(continues):
+    result, = check_panel(panel(sides=(stiffener(continues=continues),) * 2), [SAME])
+    both = [flat(700, 3000, support, 'plate side', **LOAD) for support in ('Continuous', 'Sniped')]
+    assert both[0] != both[1] and result.uf == pytest.approx(max(both), rel=1e-12)
+    assert result.notes == (panels.BOTH_ENDS,) and SNIPED_END in result.checks
+
+
+def test_a_stiffener_that_goes_on_is_continuous_only():
+    result, = check_panel(panel(), [SAME])
+    assert result.uf == pytest.approx(flat(700, 3000, 'Continuous', 'plate side', **LOAD), rel=1e-12)
+    assert result.notes == () and SNIPED_END not in result.checks
+
+
+def test_continuous_can_govern_for_a_stiffener_that_ends():
+    # tension along the stiffener and a high pressure: the support moment of the continuous member counts
+    made = panel(sides=(stiffener(StiffenerSection('T', 0.250, 0.010, 0.050, 0.010), continues=(False, False)),) * 2)
+    found = {check_panel(made, [PanelLoad(sx * 1e6, sy * 1e6, 0, p * 1e6)])[0].inputs['stiffener_support']
+             for sx in (-150, -50, 0, 50, 150) for sy in (-50, 0, 50) for p in (0.02, 0.1, -0.1)}
+    assert found == {'Continuous', 'Sniped'}
+
+
+def test_no_pressure_on_the_next_span():
+    result, = check_panel(panel(), [SAME])
+    made = FlatStru('Flat plate, stiffened')
+    made.set_material(355, 210000, 1.15, 0.3)
+    made.set_plate_geometry(700, 12, 3000)
+    made.set_stiffener(200, 8, 100, 10, 'T')
+    made.set_stresses(**LOAD)
+    made.set_buckling_parameters(pressure_side='plate side')        # the same pressure on the next span
+    assert result.uf > made.get_buckling_results()['Stiffener']['Overpressure plate side']
+    assert result.readings['pressure on the next span (7.74)'] == 0.0
+
+
+# --- free edges --------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('ends', [('free', 'girder'), ('girder', 'free')])
+def test_a_free_end_is_calculated_as_held_and_as_sniped(ends):
+    free, = check_panel(panel(ends=ends), [SAME])                                  # continues says True: a free end wins
+    ending, = check_panel(panel(sides=(stiffener(continues=(False, False)),) * 2), [SAME])
+    assert free.checks == ending.checks
+    assert free.notes == (panels.BOTH_ENDS, panels.FREE_END)
+
+
+def test_a_plate_alone_with_a_free_end_says_so():
+    result, = check_panel(panel(ends=('plate', 'free'), sides=('plate', 'plate')), [SAME])
+    assert result.status == 'calculated' and result.notes == (panels.FREE_END,)
+
+
+@pytest.mark.parametrize('made, codes', [
+    (dict(sides=('free', 'plate')), ['free-long-edge']),
+    (dict(length=0.7, ends=('free', 'plate'), sides=('plate', 'plate')), ['free-long-edge']),        # a square has no short side
+    (dict(ends=('free', 'free')), ['stiffener-free-at-both-ends']),
+    (dict(length=0.7, ends=(stiffener(), 'plate')), ['stiffener-not-carried']),
+    (dict(sides=(stiffener(other_width=3.1), 'plate')), ['span-shorter-than-spacing']),
+    (dict(ends=(stiffener(), 'plate'), sides=('plate', 'plate')), ['span-shorter-than-spacing']),
+    (dict(sides=('free', stiffener(other_width=3.1))), ['free-long-edge', 'span-shorter-than-spacing'])])
+def test_refused_panels(made, codes):
+    made = panel(**made)
+    refusals = panel_refusals(made)
+    assert [item.code for item in refusals] == codes and all(item.text == str(item) for item in refusals)
+    for result in check_panel(made, [SAME, PanelLoad()]):
+        assert (result.status, result.uf, result.passed, result.checks) == ('refused', None, False, {})
+        assert result.refusals == refusals
+
+
+# --- 9.1 ---------------------------------------------------------------------------------------------------------------
+
+EPS = math.sqrt(235 / 355)
+
+
+@pytest.mark.parametrize('kind, sizes, limit, clause', [
+    ('T', lambda x: (x, 0.008, 0.100, 0.012), 42 * 0.008 * EPS, '9.1.1 (9.2)'),
+    ('FB', lambda x: (x, 0.008), 42 * 0.008 * EPS, '9.1.1 (9.2)'),
+    ('T', lambda x: (0.2, 0.008, 2 * x + 0.008, 0.006), 14 * 0.006 * EPS, '9.1.1 (9.1)'),
+    ('L', lambda x: (0.2, 0.008, x + 0.004, 0.006), 14 * 0.006 * EPS, '9.1.1 (9.1)'),
+    ('L-bulb', lambda x: (0.2, 0.008, x + 0.004, 0.006), 14 * 0.006 * EPS, '9.1.1 (9.1)')])
+def test_slenderness_limits(kind, sizes, limit, clause):
+    within, beyond = (panel(sides=(stiffener(StiffenerSection(kind, *sizes(limit * factor))),) * 2) for factor in (1 - 1e-6, 1 + 1e-6))
+    assert panel_refusals(within) == ()
+    refusal, = panel_refusals(beyond)
+    assert (refusal.code, refusal.clause) == ('stiffener-too-slender', clause)
+    assert f'largest {limit * 1e3:.4g} mm' in refusal.text
+
+
+@pytest.mark.parametrize('section', [TEE, BAR, StiffenerSection('L', 0.25, 0.012, 0.09, 0.016), StiffenerSection('L-bulb', 0.26, 0.012, 0.049, 0.028)])
+def test_slenderness_agrees_with_the_older_functions(section):
+    made = FlatStru('Flat plate, stiffened')
+    made.set_material(355, 210000, 1.15, 0.3)
+    made.set_plate_geometry(700, 12, 3000)
+    made.set_stiffener(section.hw * 1e3, section.tw * 1e3, section.bf * 1e3, section.tf * 1e3, section.kind)
+    made.set_stresses()
+    made.set_buckling_parameters()
+    parts = section.slenderness(355e6)
+    assert made.Stiffeners.buckling_local_stiffener()[1] == pytest.approx(max(size / limit for _part, size, limit, _eq in parts), rel=1e-12)
+    if section.kind != 'FB':                    # which gives 0 for a flat bar
+        assert made.get_buckling_results()['Local buckling']['Stiffener'] == pytest.approx([limit * 1e3 for _p, _s, limit, _eq in parts], rel=1e-12)
+
+
+# --- stresses that vary --------------------------------------------------------------------------------------------------
+
+def ends_of(mean, change):
+    return mean - change / 2, mean + change / 2
+
+
+def test_variation_with_a_term_in_the_standard():
+    result, = check_panel(panel(), [PanelLoad((60e6, 0, 20e6), (20e6, -8e6, 0), 10e6, 0.02e6)])
+    (x1, x2), (y1, y2) = ends_of(60, 20), ends_of(20, -8)
+    expected = flat(700, 3000, side='plate side', sigma_x1=x1, sigma_x2=x2, sigma_y1=y1, sigma_y2=y2, tau_xy=10, pressure=0.02)
+    assert result.uf == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.parametrize('x, y, p', itertools.product((60, -60), (20, -20), (0.02, 0.0)))
+def test_variation_without_a_term_takes_the_worst_end(x, y, p):
+    result, = check_panel(panel(), [PanelLoad((x * 1e6, -30e6, 0), (y * 1e6, 0, 12e6), 0, p * 1e6)])
+    corners = [flat(700, 3000, side='plate side', sigma_x1=a, sigma_x2=a, sigma_y1=b, sigma_y2=b, tau_xy=0, pressure=p)
+               for a in (x - 15, x + 15) for b in (y - 6, y + 6)]
+    assert result.uf == pytest.approx(max(corners), rel=1e-12)
+
+
+def test_shear_and_pressure_count_with_their_largest_value():
+    result, = check_panel(panel(), [PanelLoad(60e6, 20e6, (-10e6, 4e6, -2e6), (0.02e6, 0.004e6, 0.002e6), 0.001e6)])
+    assert result.uf == pytest.approx(flat(700, 3000, side='plate side', **dict(LOAD, tau_xy=13, pressure=0.024)), rel=1e-12)
+    assert result.inputs['tau_xy'] == pytest.approx(13e6) and result.inputs['pressure'] == pytest.approx(0.024e6)
+
+
+@pytest.mark.parametrize('push, face, side', [(1, 'front', 'plate side'), (-1, 'front', 'stiffener side'), (1, 'back', 'stiffener side'),
+                                              (-1, 'back', 'plate side')])
+def test_side_of_the_pressure(push, face, side):
+    result, = check_panel(panel(sides=(stiffener(face=face),) * 2), [PanelLoad(60e6, 20e6, 10e6, push * 0.02e6)])
+    assert result.uf == pytest.approx(flat(700, 3000, side=side, **LOAD), rel=1e-12) and result.inputs['pressure_side'] == side
+
+
+def test_pressure_that_can_change_sign_acts_on_both_sides():
+    result, = check_panel(panel(), [PanelLoad(60e6, 20e6, 10e6, 0.004e6, 0.016e6)])
+    assert result.uf == pytest.approx(flat(700, 3000, side='both sides', **LOAD), rel=1e-12)
+    assert result.inputs['pressure_side'] == 'both sides'
+
+
+# --- which plate and stiffener ---------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('other, spacing', [(0.9, 900), (0.5, 700)])
+def test_the_wider_plate_is_the_spacing(other, spacing):
+    result, = check_panel(panel(sides=(stiffener(other_width=other), 'plate')), [SAME])
+    assert result.uf == pytest.approx(flat(spacing, 3000, side='plate side', **LOAD), rel=1e-12)
+    assert result.inputs['spacing'] == spacing / 1e3 and result.inputs['span'] == 3.0
+
+
+def test_the_worse_of_two_stiffeners_governs():
+    small = StiffenerSection('T', 0.150, 0.008, 0.080, 0.010)
+    for sides in ((stiffener(), stiffener(small)), (stiffener(small), stiffener())):
+        result, = check_panel(panel(sides=sides), [SAME])
+        assert result.inputs['stiffener'].section == small
+        assert result.uf == pytest.approx(flat(700, 3000, side='plate side', section=(150, 8, 80, 10, 'T'), **LOAD), rel=1e-12)
+
+
+def test_stiffeners_across_a_square_panel_turn_the_stresses():
+    along, = check_panel(panel(0.7), [PanelLoad((60e6, 3e6, 9e6), (20e6, 5e6, 7e6), (10e6, 1e6, 2e6), 0.02e6)])
+    across, = check_panel(panel(0.7, ends=(stiffener(),) * 2, sides=('girder',) * 2),
+                          [PanelLoad((20e6, 7e6, 5e6), (60e6, 9e6, 3e6), (10e6, 2e6, 1e6), 0.02e6)])
+    assert along.checks == across.checks and along.uf > 0
+
+
+def test_worst_ends_of_a_stiffener_across_the_panel():
+    # sigma_y acts along the stiffener here; only the change that the standard has no term for is calculated at both ends
+    made = panel(0.7, ends=(stiffener(),) * 2, sides=('girder',) * 2)
+    result, = check_panel(made, [PanelLoad((-20e6, 12e6, 0), (-60e6, 0, -30e6), 0, 0.02e6)])
+    corners = [flat(700, 700, side='plate side', sigma_x1=a, sigma_x2=a, sigma_y1=b, sigma_y2=b, tau_xy=0, pressure=0.02)
+               for a in (-75, -45) for b in (-26, -14)]
+    assert result.uf == pytest.approx(max(corners), rel=1e-12) and corners.index(max(corners)) != 3
+
+
+def test_every_check_keeps_its_highest_value():
+    small = StiffenerSection('T', 0.150, 0.008, 0.080, 0.010)
+    one, two = (check_panel(panel(sides=(stiffener(section),) * 2), [SAME])[0].checks for section in (TEE, small))
+    for sides in ((stiffener(), stiffener(small)), (stiffener(small), stiffener())):
+        assert check_panel(panel(sides=sides), [SAME])[0].checks == {name: max(one[name], two[name]) for name in one}
+
+
+def test_material_factor():
+    one, more = (check_panel(panel(sides=('plate', 'plate')), [PanelLoad(60e6)], gamma_M=factor)[0] for factor in (1.0, 1.3))
+    assert more.uf == pytest.approx(1.3 * one.uf, rel=1e-12) and more.readings == {'gamma_M': 1.3}
+
+
+# --- the result ---------------------------------------------------------------------------------------------------------
+
+def test_names_clauses_and_edition():
+    made = panel(sides=(stiffener(continues=(False, True)),) * 2)
+    result, = check_panel(made, [SAME])
+    assert set(result.checks) == {PLATE_YIELD, BETWEEN, PLATE_SIDE, STIFFENER_SIDE, SHEAR, SNIPED_END} == set(CLAUSES) - {PLATE}
+    assert result.uf == max(result.checks.values()) == result.checks[result.governing] and result.clause == CLAUSES[result.governing]
+    assert result.edition == 'DNV-RP-C201, October 2010'
+    assert result.readings == {'gamma_M': 1.15, 'torsional buckling beta (7.5.2)': '1.0', 'pressure on the next span (7.74)': 0.0, 'fabrication': 'welded'}
+
+
+def test_the_girder_is_named_as_not_checked():
+    assert check_panel(panel(), [SAME])[0].not_checked == (panels.GIRDER,)
+    assert check_panel(panel(ends=('plate', 'plate')), [SAME])[0].not_checked == ()
+
+
+def test_passed():
+    ok, over = check_panel(panel(), [PanelLoad(10e6), PanelLoad(300e6)])
+    assert ok.passed and ok.uf < 1 and not over.passed and over.uf > 1
+
+
+def test_no_resistance_left_fails_with_an_infinite_factor():
+    result, = check_panel(panel(), [PanelLoad(60e6, pressure=20e6)])
+    assert result.status == 'calculated' and result.uf == math.inf and not result.passed
+
+
+def test_beta_is_a_choice():
+    stocky, = check_panel(panel(), [SAME], torsional_buckling_beta='eq. 7.35 (stocky plates)')
+    assert stocky.uf < check_panel(panel(), [SAME])[0].uf
+    assert stocky.readings['torsional buckling beta (7.5.2)'] == 'eq. 7.35 (stocky plates)'
+
+
+def test_load_cases_do_not_influence_each_other():
+    made = panel(sides=(stiffener(continues=(False, True)), stiffener(BAR, 0.6, face='back')))
+    loads = [PanelLoad((sx * 1e6, 5e6, -9e6), (sy * 1e6, 3e6, 4e6), 10e6, p * 1e6)
+             for sx, sy, p in itertools.product((-80, 0, 90), (-20, 30), (-0.03, 0, 0.05))]
+    together = check_panel(made, loads)
+    assert together == tuple(check_panel(made, [load])[0] for load in loads)
+    assert together[::-1] == check_panel(made, loads[::-1])
+
+
+def test_many_panels():
+    many = [panel(), panel(sides=('free', 'plate')), panel(sides=('plate', 'plate'))]
+    loads = [[SAME, PanelLoad()], [SAME], []]
+    assert check_panels(many, loads, gamma_M=1.0) == tuple(check_panel(one, own, gamma_M=1.0) for one, own in zip(many, loads))
+    assert [len(own) for own in check_panels(many, loads)] == [2, 1, 0]
+    with pytest.raises(PanelInputError, match='3 panels, but loads for 2'):
+        check_panels(many, loads[:2])
+
+
+@pytest.mark.parametrize('answer, code', [(ValueError('x'), 'no-result'), (ZeroDivisionError('x'), 'no-result'), (math.nan, 'no-valid-number'),
+                                          (-0.1, 'no-valid-number')])
+def test_a_calculation_without_a_valid_number_is_refused(monkeypatch, answer, code):
+    whole = FlatStru.get_buckling_results
+
+    def broken(self):
+        if isinstance(answer, Exception):
+            raise answer
+        results = whole(self)
+        results['Stiffener']['Shear capacity'] = answer
+        return results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', broken)
+    result, = check_panel(panel(), [SAME])
+    assert (result.status, result.uf, result.refusals[0].code) == ('refused', None, code)
+
+
+# --- input -------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('make', [
+    lambda: StiffenerSection('I', 0.2, 0.008, 0.1, 0.01), lambda: StiffenerSection('T', 0.2, 0.008), lambda: StiffenerSection('FB', 0.2, 0.01, 0.1, 0.01),
+    lambda: StiffenerSection('T', 0.2, 0.02, 0.01, 0.01), lambda: StiffenerSection('T', math.nan, 0.008, 0.1, 0.01),
+    lambda: stiffener('T'), lambda: stiffener(other_width=0), lambda: stiffener(continues=True), lambda: stiffener(continues=(1, 0)),
+    lambda: stiffener(face='plate side'), lambda: panel(length=0.6), lambda: panel(thickness=-1), lambda: panel(length='3'), lambda: panel(width=True),
+    lambda: panel(ends=('girder',)), lambda: panel(ends=('girder', 'support')), lambda: panel(sides=(TEE, TEE)), lambda: panel(sides='free'),
+    lambda: panel(fy=355), lambda: panel(E=210000), lambda: panel(nu=0.5), lambda: PanelLoad(math.inf), lambda: PanelLoad((1, 2)), lambda: PanelLoad(None),
+    lambda: PanelLoad(pressure_spread=-1), lambda: check_panel('panel', []), lambda: check_panel(panel(), [1]),
+    lambda: check_panel(panel(), [], gamma_M=0), lambda: check_panel(panel(), [], torsional_buckling_beta=1.0)])
+def test_input_that_is_refused(make):
+    with pytest.raises(PanelInputError):
+        make()
+
+
+def test_input_cannot_be_changed_afterwards():
+    for item in (TEE, stiffener(), panel(), SAME):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(item, dataclasses.fields(item)[0].name, 1)

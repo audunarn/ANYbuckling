@@ -12,6 +12,7 @@ and only depends on numpy and scipy.
 | Method | Standard | Entry point |
 |---|---|---|
 | Prescriptive flat-plate buckling | DNV-RP-C201 | `anybuckling.FlatStru` |
+| A plate panel of a larger structure: which checks apply, what is refused | DNV-RP-C201 | `anybuckling.panels` |
 | Prescriptive cylinder / curved plate buckling | DNV-RP-C202 | `anybuckling.CylStru` |
 | Semi-analytical stiffened/unstiffened panel (S3/U3) | PULS-type ultimate capacity | `anybuckling.semianalytical` |
 | DNV PULS Excel runner (optional, licensed sheet required) | PULS | `anybuckling.puls.PULSpanel` |
@@ -109,6 +110,34 @@ to them. It is not given by optimising runs (`plate_buckling(optimizing=True)`).
 - Setters raise `ValueError` for non-finite numbers and physically invalid
   values. Flat-panel pressure is positive; choose the loaded side with
   `pressure_side`.
+
+### A panel of a larger structure (DNV-RP-C201)
+
+`anybuckling.panels` decides how a panel is checked from what holds its edges: a
+plate, a girder, a stiffener or nothing. Units are N, m and Pa, and compression
+is positive.
+
+```python
+from anybuckling.panels import EdgeStiffener, Panel, PanelLoad, StiffenerSection, check_panel
+
+tee = StiffenerSection('T', hw=0.200, tw=0.008, bf=0.100, tf=0.010)
+stiffener = EdgeStiffener(tee, other_width=0.7, continues=(True, False))
+panel = Panel(length=3.0, width=0.7, thickness=0.012, ends=('girder', 'plate'),
+              sides=(stiffener, stiffener), E=210e9, nu=0.3, fy=355e6)
+result, = check_panel(panel, [PanelLoad(sigma_x=(80e6, 10e6, 0), sigma_y=5e6, pressure=0.018e6)])
+print(result.passed, result.uf, result.governing, result.clause, result.notes)
+```
+
+- A stress is a mean, or (mean, change over the length, change over the width).
+- A stiffener that does not go on past both ends is calculated as continuous and
+  as sniped; the higher usage factor counts.
+- A free short edge is calculated as held, with a note. These are refused, with
+  a code, a reason and the clause: a free long edge, a stiffener that nothing
+  carries, a span shorter than the spacing (3.6) and webs and flanges beyond
+  9.1.1. The web limit (9.2) is also used for flat bars.
+- `checks` holds every usage factor by name, `CLAUSES` the clause of each name.
+  Girders are not checked; `not_checked` says so.
+- `check_panels` takes many panels with their load cases.
 
 ### Cylinder (DNV-RP-C202)
 
