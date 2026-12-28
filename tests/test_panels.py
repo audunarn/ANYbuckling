@@ -517,7 +517,11 @@ def test_a_flange_wider_than_the_panel_is_refused():
     wide = StiffenerSection('T', .150, .008, .240, .012)
     result, = check_panel(panel(2.5, .2, sides=(stiffener(wide, .2),) * 2), [PanelLoad(80e6, pressure=18e3)])
     assert result.status == 'refused' and result.uf is None and [item.code for item in result.refusals] == ['flange-wider-than-panel']
-    assert check_panel(panel(2.5, .25, sides=(stiffener(wide, .2),) * 2), [PanelLoad(80e6)])[0].status == 'calculated'
+    for other, status in ((.2, 'calculated'), (.121, 'calculated'), (.119, 'refused'), (.08, 'refused')):    # half of the flange on each side
+        assert check_panel(panel(2.5, .25, sides=(stiffener(wide, other),) * 2), [PanelLoad(80e6)])[0].status == status
+    angle = StiffenerSection('L', .150, .008, .100, .012)               # its flange may point to either side
+    for other, status in ((.101, 'calculated'), (.099, 'refused')):
+        assert check_panel(panel(2.5, .25, sides=(stiffener(angle, other),) * 2), [PanelLoad(80e6)])[0].status == status
 
 
 @pytest.mark.parametrize('turned', [1, -1])

@@ -35,7 +35,8 @@ Rules that are not in the standard. All are on the safe side, except that a free
   wider of the two panels.
 * A stress of exactly zero at one end, with tension at the
   other, is calculated as the least tension and as the least compression.
-* A plate thicker than one fifth of its shorter side is refused, and so is a flange wider than the panel.
+* A plate thicker than one fifth of its shorter side is refused, and so is a flange that does not fit in
+  the panels beside it.
 * The highest usage factor of all these governs.
 '''
 import math
@@ -328,8 +329,10 @@ def panel_refusals(panel):
                 refusals.append(Refusal('stiffener-not-carried', 'a stiffener that no girder or plate carries at its ends'))
             if span < max(width, item.other_width) * (1 - _CLOSE):
                 refusals.append(Refusal('span-shorter-than-spacing', 'a stiffener whose span is shorter than its spacing', '3.6'))
-            if item.section.bf > width * (1 + _CLOSE):
-                refusals.append(Refusal('flange-wider-than-panel', 'a stiffener flange that is wider than the panel'))
+            # Two flanges meet halfway in this panel; on the other side there may be a plate, half a T flange away.
+            reach = item.section.bf / 2 if item.section.kind == 'T' else item.section.bf
+            if item.section.bf > width * (1 + _CLOSE) or reach > item.other_width * (1 + _CLOSE):
+                refusals.append(Refusal('flange-wider-than-panel', 'a stiffener flange that does not fit in the panels beside it'))
             for part, size, largest, equation in item.section.slenderness(panel.fy):
                 if size > largest * (1 + _CLOSE):
                     refusals.append(Refusal('stiffener-too-slender', 'a stiffener too slender for the formulas (RP-C201 9.1): '
