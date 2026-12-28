@@ -461,6 +461,32 @@ def test_p0_belongs_to_the_pressure_it_is_compared_with(turned, low):
     assert whole.uf >= below.uf
 
 
+@pytest.mark.parametrize('turned', [1, -1])
+def test_a_pressure_just_above_p0_has_a_warning_with_the_result_below_it(turned):
+    '''p0 is 203.71 kPa. Above it the opposite side does not count, which takes the usage factor from 1.009 to below 0.8.'''
+    side = stiffener(StiffenerSection('T', 0.266, 0.011, 0.538, 0.029), 1.2, (False, False), 'front' if turned < 0 else 'back')
+    made = Panel(3.32, 1.2, 0.0149, ('girder', 'girder'), (side, side), 210e9, 0.3, 460e6)
+    load = lambda pressure, spread=0.0: PanelLoad(38e6, 66e6, pressure=turned * pressure, pressure_spread=spread)
+    below, above, more, varies, far, across = check_panel(made, [load(203e3), load(204e3), load(222e3), load(215e3, 10e3), load(230e3), load(210e3, 10e3)])
+    for result in (above, more, varies):
+        warning, = result.warnings
+        assert '(7.8)' in warning and 'usage factor is 1.009' in warning and '204 kPa' in warning
+        assert result.uf < 1 < below.uf == pytest.approx(1.0093, abs=1e-3)
+    assert not below.warnings and not far.warnings and not across.warnings         # below it, 13 % above it, on both sides of it
+
+
+def test_no_warning_where_the_side_below_p0_does_not_matter(monkeypatch):
+    '''Close above p0, but the opposite side gives less than what counts anyway.'''
+    made, near, warned = panel(3.0, 0.7, 0.012), [], panels._warned
+
+    def noted(result, limits, *others):
+        near.append(bool(limits))
+        return warned(result, limits, *others)
+    monkeypatch.setattr(panels, '_warned', noted)
+    found = check_panel(made, [PanelLoad(60e6, 40e6, 5e6, pressure=pressure * 1e3) for pressure in range(5, 200, 5)])
+    assert any(near) and not any(result.warnings for result in found)
+
+
 def test_each_p0_is_calculated_from_just_below(monkeypatch):
     '''Where the stress at an edge changes sign both signs are calculated, each with its own p0.'''
     seen, calculate = [], FlatStru.get_buckling_results
