@@ -494,7 +494,7 @@ def _results(made, load, along, front, close):
         for step in range(200):
             middle = lowest + (highest - lowest) * (over / (over - under) if step < 6 else .5)
             if step < 6:
-                middle *= 1 + (-1) ** step * 1e-12          # to come close from both sides
+                middle *= 1 + (-1) ** step * _ROUNDING          # to come close from both sides
             if not lowest < middle < highest:
                 if step < 6:
                     continue

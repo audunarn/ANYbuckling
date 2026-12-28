@@ -522,6 +522,14 @@ def test_a_panel_without_p0_is_calculated_a_few_times_only(monkeypatch, mean, sp
     assert result.uf < .9 and len(calls) == number
 
 
+def test_a_p0_that_does_not_vary_is_found_in_a_few_steps(monkeypatch):
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    result, = check_panel(panel(), [PanelLoad(20e6, 10e6, pressure=0, pressure_spread=30e3)])
+    assert result.uf == pytest.approx(.349806508377714, rel=1e-9)
+    assert len(calls) <= 2 * (2 + 17 + 8)         # both sides: the ends, the numbers next to p0, and the search
+
+
 def test_a_p0_that_two_stress_combinations_share_is_searched_for_once(monkeypatch):
     calls, calculate = [], FlatStru.get_buckling_results
     monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
