@@ -249,6 +249,16 @@ def test_b3_plates_without_a_converged_basis_are_marked_or_refused():
     assert S.solve_u3_panel(u3(3000, 600, 12, sx=60)).confidence == 'medium'
 
 
+def test_stiffened_panels_much_wider_than_long_are_marked():
+    # The basis converges slowly there: up to 10 % below a much finer one at usage factors up to 2 (PULS row 5896).
+    stiffener = ('T-bar', 300, 12, 150, 15)
+    wide = S.solve_s3_panel(s3(700, 3400, 22, stiffener, sx=40, sy=40))
+    assert wide.valid and wide.confidence == 'low'
+    assert any('very-wide-stiffened-panel' in reason for reason in wide.confidence_reasons)
+    square = S.solve_s3_panel(s3(1500, 3400, 22, stiffener, sx=40, sy=40))
+    assert square.valid and not any('very-wide' in reason for reason in square.confidence_reasons)
+
+
 # B5 -- unequal axial end stresses of the same sign ----------------------------------------------------------------------
 def flat_panel(sx1, sx2, sy=0.0, tau=0.0, p=0.0):
     '''FlatStru panel 3000 x 600 x 10 with T 250 x 10 + 100 x 15, SemiAnalytical method.'''

@@ -3721,7 +3721,8 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 # Exceptions known: stiffened panels much wider than long (length / spacing 0.2
 # to 0.3) with high pressure or a high usage factor converge slowly.  Of 116
 # panels of the PULS sample wider than long, with usage factors of 0.5 to 2, one
-# is 10 % below and one 1.3 %; above 2 up to 21 % was found.  There is no warning.
+# is 10 % below and one 1.3 %; above 2 up to 21 % was found.  They are marked, see
+# ``VERY_WIDE_PANEL_RATIO``, not corrected.
 # Higher yield stresses and longer panels were not measured and can be worse.
 # Plates with short sides of 200 t: up to 2.0 % below.
 # The number of products costs time: a stiffened panel takes 0.07 s in the
@@ -3736,6 +3737,9 @@ SLENDER_PLATE_BASIS = (
     (115.0, 8, 3, 10),
 )
 VERY_SLENDER_PLATE_RATIO = 140.0
+# Stiffened panels shorter than this share of the stiffener spacing are marked:
+# the basis converges slowly there (the known cases are at 0.2 to 0.3).
+VERY_WIDE_PANEL_RATIO = 0.4
 # Plates above 200 t are outside the range of validity in the PULS manual.
 MAX_SHORT_SIDE_SLENDERNESS = 200.0
 
@@ -8162,9 +8166,14 @@ def _attach_reliability(
 
 
 def _slender_plate_downgrades(panel: S3PanelInput | U3PanelInput) -> list[str]:
+    """Return the reasons for a lower confidence in the resolution of the plate deflection."""
+
+    downgrades = []
     if _exceeds(_short_side_slenderness(panel), VERY_SLENDER_PLATE_RATIO):
-        return ["very-slender-plate:first-yield-up-to-3-percent-unconservative"]
-    return []
+        downgrades.append("very-slender-plate:first-yield-up-to-3-percent-unconservative-at-usage-factors-up-to-2")
+    if isinstance(panel, S3PanelInput) and _exceeds(VERY_WIDE_PANEL_RATIO, panel.length / max(panel.width, EPS)):
+        downgrades.append("very-wide-stiffened-panel:first-yield-up-to-20-percent-unconservative")
+    return downgrades
 
 
 def _ultimate_load_panel(
