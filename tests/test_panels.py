@@ -461,6 +461,64 @@ def test_p0_belongs_to_the_pressure_it_is_compared_with(turned, low):
     assert whole.uf >= below.uf
 
 
+@pytest.mark.parametrize('turned', [1, -1])
+def test_a_pressure_just_above_p0_has_a_warning_with_the_result_below_it(turned):
+    '''p0 is 203.71 kPa. Above it the opposite side does not count, which takes the usage factor from 1.009 to below 0.8.'''
+    side = stiffener(StiffenerSection('T', 0.266, 0.011, 0.538, 0.029), 1.2, (False, False), 'front' if turned < 0 else 'back')
+    made = Panel(3.32, 1.2, 0.0149, ('girder', 'girder'), (side, side), 210e9, 0.3, 460e6)
+    load = lambda pressure, spread=0.0: PanelLoad(38e6, 66e6, pressure=turned * pressure, pressure_spread=spread)
+    below, above, more, varies, far, across = check_panel(made, [load(203e3), load(204e3), load(222e3), load(215e3, 10e3), load(270e3), load(210e3, 10e3)])
+    for result in (above, more, varies):
+        warning, = result.warnings
+        assert '(7.8)' in warning and 'usage factor is up to 1.009' in warning and '(about 203.7 kPa)' in warning
+        assert result.uf < 1 < below.uf == pytest.approx(1.0093, abs=1e-3)
+    assert not below.warnings and not far.warnings and not across.warnings         # below it, 33 % above it, on both sides of it
+
+
+def back_face(sigma_x=38e6, other=1.2, **load):
+    side = lambda width: stiffener(StiffenerSection('T', 0.266, 0.011, 0.538, 0.029), width, (False, False), 'back')
+    made = Panel(3.32, 1.2, 0.0149, ('girder', 'girder'), (side(1.2), side(other)), 210e9, 0.3, 460e6)
+    return check_panel(made, [PanelLoad(sigma_x, 66e6, **load)])[0]
+
+
+def test_a_small_rise_below_p0_has_a_warning_too():
+    result = back_face(23e6, pressure=215e3)
+    warning, = result.warnings
+    assert result.uf == pytest.approx(.7924, abs=1e-3) and 'usage factor is up to 0.7966' in warning and '203.' in warning
+
+
+def test_a_rise_below_01_percent_has_no_warning():
+    result = back_face(22.4e6, pressure=212.25e3)                       # 0.787549, and 0.787996 below p0
+    assert result.uf == pytest.approx(.787549, abs=1e-5) and not result.warnings
+
+
+def test_a_warning_shows_two_different_usage_factors():
+    warning, = back_face(22.46e6, pressure=212.4e3).warnings           # they differ by 0.14 %
+    assert '0.7889 and not 0.7878' in warning
+
+
+def test_the_warning_names_every_p0_that_is_close():
+    """With 1.24 m beside one stiffener p0 is 198.8 kPa there, and the usage factor below it is higher."""
+    warning, = back_face(other=1.24, pressure=215e3).warnings
+    assert '198.8 to 203.7 kPa' in warning and 'up to 1.026' in warning
+
+
+def test_the_warning_ends_30_percent_above_p0():
+    assert back_face(pressure=203.708e3 * 1.29).warnings and not back_face(pressure=203.708e3 * 1.31).warnings
+
+
+def test_no_warning_where_the_side_below_p0_does_not_matter(monkeypatch):
+    '''Close above p0, but the opposite side gives less than what counts anyway.'''
+    made, near, warned = panel(3.0, 0.7, 0.012), [], panels._warned
+
+    def noted(result, limits, *others):
+        near.append(bool(limits))
+        return warned(result, limits, *others)
+    monkeypatch.setattr(panels, '_warned', noted)
+    found = check_panel(made, [PanelLoad(60e6, 40e6, 5e6, pressure=pressure * 1e3) for pressure in range(5, 200, 5)])
+    assert any(near) and not any(result.warnings for result in found)
+
+
 def test_each_p0_is_calculated_from_just_below(monkeypatch):
     '''Where the stress at an edge changes sign both signs are calculated, each with its own p0.'''
     seen, calculate = [], FlatStru.get_buckling_results
@@ -701,3 +759,110 @@ def test_plate_without_resistance_governs_also_at_another_place():
     result, = check_panel(panel(), [PanelLoad((0, 600e6, 0), 100e6, pressure=0.3e6)])
     assert result.checks[PLATE_YIELD] == result.uf == math.inf and result.checks[SHEAR] > 1
     assert result.governing == PLATE_YIELD and result.inputs['sigma_x1'] == pytest.approx(-300e6)
+
+
+def test_an_invalid_number_below_p0_gives_a_warning(monkeypatch):
+    calculate = FlatStru.get_buckling_results
+
+    def spoiled(self, *args, **options):
+        results = calculate(self, *args, **options)
+        if self._FlatStructure._lat_press < 0.2037:
+            results['Stiffener']['Overpressure plate side'] = math.nan
+        return results
+    before = back_face(pressure=215e3)
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', spoiled)
+    result = back_face(pressure=215e3)
+    assert result.uf == before.uf and 'up to inf' in result.warnings[0]           # p0 is 203.708 kPa, just below it 203.686
+
+
+def in_shear(across, tau=60e6, along=0.0, length=5.0, width=2.0, thickness=0.006, pressure=0.0):
+    '''A thin plate alone in shear, with this stress in its short direction.'''
+    made = Panel(length, width, thickness, ('girder', 'girder'), ('girder', 'girder'), 210e9, 0.3, 355e6)
+    return check_panel(made, [PanelLoad(sigma_x=along, sigma_y=across, tau_xy=tau, pressure=pressure)])[0]
+
+
+def test_the_jump_of_the_shear_resistance_has_a_warning_with_the_result_on_the_other_side():
+    zero, tension, compression = in_shear(0.0), in_shear(-10e6), in_shear(1e3)
+    assert compression.uf > 2 * zero.uf and not compression.warnings
+    for result, words in ((zero, 'no compression'), (tension, '10 MPa tension')):
+        warning, = result.warnings
+        assert words in warning and '(6.19)' in warning and f'up to {compression.uf:.4g} and not {result.uf:.4g}' in warning
+
+
+def test_the_warning_changes_no_result(monkeypatch):
+    given = [in_shear(stress) for stress in (0.0, -10e6, -30e6, 1e3, 20e6)]
+    monkeypatch.setattr(panels, '_CLOSE_TO_ZERO', -1.0)
+    assert [dataclasses.replace(result, warnings=()) for result in given] == [in_shear(stress) for stress in (0.0, -10e6, -30e6, 1e3, 20e6)]
+
+
+def test_the_shear_warning_ends_at_25_mpa_and_counts_the_highest_stress():
+    assert in_shear(-24.9e6).warnings and not in_shear(-25.1e6).warnings
+    assert in_shear((-30e6, 0.0, 12e6)).warnings and not in_shear((-30e6, 0.0, 8e6)).warnings
+
+
+def test_no_shear_warning_without_a_jump():
+    assert not in_shear(0.0, tau=0.0).warnings and not in_shear(-1e6, thickness=0.05).warnings
+
+
+def test_only_the_jump_counts_and_not_the_tension_that_is_lost():
+    '''A thick plate: compression along it with tension across it. Without the tension the usage factor changes, but without a jump.'''
+    for along in (50e6, 150e6, 250e6):
+        assert not in_shear(-20e6, tau=1e6, along=along, thickness=0.03).warnings
+
+
+def test_a_panel_with_a_stiffener_has_no_jump_and_no_extra_calculation(monkeypatch):
+    '''RP-C201 has another rule for shear there.'''
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    made, counts, found = panel(3.0, 1.2, 0.006), [], []
+    for stress in (-1.0, 1.0):
+        calls.clear()
+        found.append(check_panel(made, [PanelLoad(sigma_y=stress, tau_xy=60e6)])[0])
+        counts.append(len(calls))
+    assert found[0].uf == pytest.approx(found[1].uf, rel=1e-6) and not found[0].warnings and counts[0] == counts[1]
+
+
+@pytest.mark.parametrize('seed', range(20))
+def test_the_shear_warning_with_stresses_that_vary(seed):
+    '''Taken to zero, the highest of the stresses can end a rounding error above it.'''
+    random = np.random.default_rng(seed)
+    one, two = random.uniform(-8e6, 8e6, 2)
+    highest = -random.uniform(0.05e6, 20e6)
+    vary = lambda top: (top - (abs(one) + abs(two)) / 2, one, two)
+    tension, compression = in_shear(vary(highest), tau=(10e6, 15e6, 1e6)), in_shear(vary(2e3), tau=(10e6, 15e6, 1e6))
+    assert compression.uf > 2 * tension.uf
+    warning, = tension.warnings
+    assert '(6.19)' in warning and float(warning.split('up to ')[1].split()[0]) == pytest.approx(compression.uf, rel=1e-3)
+
+
+def test_the_shear_warning_stops_no_calculation():
+    '''The stress on the other side of zero can be beyond what a panel takes.'''
+    assert in_shear((-1e12, 1e12, 999999999000), tau=1e12).uf == pytest.approx(805569507.5)
+
+
+def test_pressure_gives_no_shear_warning():
+    '''Its own check rises steeply where the stress along the plate is close to yield; the shear resistances are equal here.'''
+    assert not in_shear(0.0, tau=50e6, along=-344269600.0, length=2.0, width=1.0, thickness=0.024, pressure=500.0).warnings
+
+
+def test_pressure_hides_no_shear_warning():
+    warning, = in_shear(0.0, tau=50e6, along=344272100.0, pressure=28.0).warnings
+    assert 'up to 99.86 and not 82.83' in warning
+
+
+def test_a_warning_does_not_round_a_fail_to_a_pass():
+    assert 1 < in_shear(1e3, tau=8978000.0).uf < 1.0001
+    warning, = in_shear(0.0, tau=8978000.0).warnings
+    assert 'up to just above 1 and not' in warning
+
+
+def test_the_shear_warning_costs_two_calculations_without_pressure(monkeypatch):
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    counts = []
+    for window in (-1.0, panels._CLOSE_TO_ZERO):
+        monkeypatch.setattr(panels, '_CLOSE_TO_ZERO', window)
+        calls.clear()
+        in_shear((-20e6, 12e6, 9e6), pressure=(1000.0, 3000.0, 0.0))
+        counts.append(len(calls))
+    assert counts[1] - counts[0] <= 8 and counts[0] >= 8

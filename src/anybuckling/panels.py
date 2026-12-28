@@ -33,6 +33,10 @@ Rules that are not in the standard. All are on the safe side, except that a free
   on that side, just below p0, and with no pressure.
 * At a stiffener that ends, the plate that takes over its force is half of the panel on each side. All other checks use the
   wider of the two panels.
+* A pressure up to 30 % above p0 of (7.8) has a warning with the usage factor just below p0, where the opposite side counts too.
+  p0 follows from the stress across the stiffeners, so a small change of the stress can lead there.
+* Tension up to 25 MPa across a plate without stiffeners, but with shear, has a warning if the usage factor with the least
+  compression is higher: the shear resistance goes from (6.14) to (6.19) there at once.
 * A stress of exactly zero at one end, with tension at the
   other, is calculated as the least tension and as the least compression.
 * A plate thicker than one fifth of its shorter side is refused, and so is a flange that does not fit in
@@ -42,7 +46,7 @@ Rules that are not in the standard. All are on the safe side, except that a free
 import math
 import numbers
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .api import FlatStru
 
@@ -83,6 +87,10 @@ _KINDS = ('T', 'L', 'L-bulb', 'FB')
 _LARGEST = {'length': 1000.0, 'width': 1000.0, 'other_width': 1000.0, 'thickness': 0.5, 'hw': 5.0, 'tw': 0.5, 'bf': 5.0, 'tf': 0.5}     # m
 _LARGEST_STRESS = 1e12
 _ROUNDING = 8 * sys.float_info.epsilon
+_CLOSE_TO_P0 = 0.30         # of p0. It varies with the stresses, and coarse elements have moved it by 20 %
+_NEXT_TO_P0 = 1e-4          # of p0
+_CLOSE_TO_ZERO = 25e6       # Pa, tension across the plate: what 99 % of coarse meshes of two barges missed of it at most
+_LEAST = 1.0                # Pa, a compression or tension without any other effect
 _THICKEST = 0.2             # of the shorter side of a plate
 _JUST_PASSES = 0.98                 # above this a passing result is calculated at more places
 _BETAS = ('1.0', 'eq. 7.35 (stocky plates)')
@@ -287,6 +295,7 @@ class PanelCheck:
     Where the shear force uses up the web, the interaction (7.7) has no resistance left: uf is infinite. The shear then
     governs, unless the plate alone has no resistance left either.
     What was not checked is in not_checked: passed does not speak for it.
+    warnings: the result stands, but close to it the standard gives a higher usage factor.
     inputs: the stresses, geometry and end condition that govern, in SI units; its 'stiffener' is the EdgeStiffener.
     '''
     status: str
@@ -299,6 +308,7 @@ class PanelCheck:
     inputs: dict = field(default_factory=dict)
     readings: dict = field(default_factory=dict)
     edition: str = EDITION
+    warnings: tuple = ()
 
     @property
     def passed(self):
@@ -363,11 +373,68 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
     about = dict(notes=tuple(notes), not_checked=(GIRDER,) if 'girder' in panel.ends + panel.sides else ())
     results = []
     for load in loads:
-        result = _check(panel, models, load, gamma_M, about)
+        limits = []
+        result = _check(panel, models, load, gamma_M, about, limits)
         if result.passed and result.uf > _JUST_PASSES:
-            result = _check(panel, models, load, gamma_M, about, close=True)
-        results.append(result)
+            result = _check(panel, models, load, gamma_M, about, limits, close=True)
+        results.append(_warned_of_shear(panel, models, load, gamma_M, about, _warned(result, limits)))
     return tuple(results)
+
+
+def _warned(result, limits):
+    '''
+    The result with a warning where a lower pressure, below p0, has a higher usage factor, by more than about 0.1 %.
+
+    p0 is taken with the stresses and the pressure of the load; which p0 are close is decided with that value.
+    '''
+    if result.status != 'calculated':
+        return result
+    higher = [(p0, below) for p0, below, above in limits if below > max(result.uf, above) * (1 + 10 * _NEXT_TO_P0)]
+    if not higher:
+        return result
+    ends = list(dict.fromkeys(f'{p0 / 1e3:.4g}' for p0 in (min(higher)[0], max(higher)[0])))
+    text = (f"the pressure is above p0, the limit of the standard (7.8), but close to it (about {' to '.join(ends)} kPa): below p0 the "
+            f'opposite side of the plate counts too, and the usage factor is up to {_shown(max(below for _p0, below in higher))} and not {_shown(result.uf)}')
+    return replace(result, warnings=(*result.warnings, text))
+
+
+def _shown(uf):
+    '''A usage factor in a text; one above 1 is not shown as 1.'''
+    return 'just above 1' if 1 < uf < 1.0005 else f'{uf:.4g}'
+
+
+def _warned_of_shear(panel, models, load, gamma_M, about, result):
+    '''
+    The result with a warning where the least compression across the plate has a higher usage factor, by more than about 0.1 %.
+
+    With any compression in that direction the shear resistance is that of (6.19), otherwise the higher one of (6.14). Both are for a
+    plate without stiffeners only.
+    '''
+    if result.status != 'calculated' or not any(load.tau_xy):
+        return result
+    worst, tension = result.uf, 0.0
+    for name in dict.fromkeys('sigma_y' if along else 'sigma_x' for _made, item, along, *_rest in models if item is None):
+        mean, *changes = getattr(load, name)
+        highest = mean + sum(map(abs, changes)) / 2
+        if not -_CLOSE_TO_ZERO <= highest <= 0:
+            continue
+
+        def buckling(stress):
+            '''Of the plate with this highest stress: pressure has a check of its own.'''
+            try:
+                there = replace(load, pressure=0.0, **{name: (mean - highest + stress, *changes)})
+            except PanelInputError:
+                return 0.0
+            return _check(panel, models, there, gamma_M, about, []).checks.get(PLATE, 0.0)
+
+        least = buckling(_LEAST)
+        if least > worst * (1 + 10 * _NEXT_TO_P0) and least > buckling(-_LEAST) * (1 + 10 * _NEXT_TO_P0):       # the jump, not the lost tension
+            worst, tension = least, abs(highest)
+    if worst == result.uf:
+        return result
+    text = (f"the stress across the plate is close to zero ({f'{tension / 1e6:.3g} MPa tension' if tension else 'no compression'}): with any "
+            f'compression the standard gives a lower shear resistance (6.19), and the usage factor is up to {_shown(worst)} and not {_shown(result.uf)}')
+    return replace(result, warnings=(*result.warnings, text))
 
 
 def check_panels(panels, loads, **options):
@@ -465,8 +532,8 @@ def _pressures(load, front):
     return [(side, highest, lowest)]
 
 
-def _results(made, load, along, front, close):
-    '''(stresses, pressure, side, results of FlatStru) for every load to calculate.'''
+def _results(made, load, along, front, limits, close):
+    '''(stresses, pressure, side, results of FlatStru) for every load to calculate. limits: gets what next_to_p0 gives.'''
     def calculated(stresses, pressure, side):
         x1, x2, y1, y2, shear = (value / 1e6 for value in stresses)
         made.set_stresses(pressure=pressure / 1e6, sigma_x1=x1, sigma_x2=x2, sigma_y1=y1, sigma_y2=y2, tau_xy=shear)
@@ -476,6 +543,22 @@ def _results(made, load, along, front, close):
     def above():
         '''How far each p0 of the last results is above their pressure, N/mm2, as compared in FlatStru.'''
         return [p0 - made._FlatStructure._lat_press * made._FlatStructure._lat_load_factor for p0 in made._FlatStructure.pressures_p0]
+
+    def next_to_p0(stresses, side, pressure):
+        '''(p0, results just below it, results just above it) for each p0 close below the pressure. After calculated() at the pressure.'''
+        limits = [pressure + left * 1e6 for left in above()]
+        for number, p0 in [(limits.index(p0), p0) for p0 in dict.fromkeys(limits)]:
+            if not 0 < p0 <= pressure <= p0 * (1 + _CLOSE_TO_P0):
+                continue
+            try:
+                for _ in range(8):                      # p0 varies a little with the pressure
+                    last, below = p0, calculated(stresses, p0 * (1 - _NEXT_TO_P0), side)[-1]
+                    p0 = last * (1 - _NEXT_TO_P0) + above()[number] * 1e6
+                    if abs(p0 - last) < _NEXT_TO_P0 * last / 2:
+                        break
+                yield p0, below, calculated(stresses, p0 * (1 + _NEXT_TO_P0), side)[-1]
+            except (ArithmeticError, ValueError):       # at another pressure than the one to check, whose result stays
+                continue
 
     def next_to(pressure, stresses, side, lowest, highest):
         '''The results at the numbers next to a pressure on p0. Rounding can put them on the other side of p0 or of another limit.'''
@@ -511,13 +594,15 @@ def _results(made, load, along, front, close):
     for stresses in _stresses(load, along, close):
         for side, highest, lowest in pressures:
             yield calculated(stresses, highest, side)
-            if lowest == highest:
-                continue
             under = above()
+            if lowest == highest:
+                limits += next_to_p0(stresses, side, lowest)
+                continue
             # The moment from a tension in the stiffener acts against that of the pressure, so the lowest pressure counts too.
             yield calculated(stresses, lowest, side)
             # The side opposite to the pressure counts below p0 of (7.8) only, and most just below it: the web is weakest there.
             ends = list(zip(above(), under))
+            limits += next_to_p0(stresses, side, lowest)
             for first, last in dict.fromkeys(ends):         # combinations of the end stresses can share a p0
                 number = ends.index((first, last))
                 close = _ROUNDING * highest / 1e6
@@ -529,13 +614,19 @@ def _results(made, load, along, front, close):
                     yield from next_to(pressure, stresses, side, lowest, highest)
 
 
-def _check(panel, models, load, gamma_M, about, close=False):
+def _check(panel, models, load, gamma_M, about, limits, close=False):
     kept, governing, uf, inputs, betas = {}, '', -1.0, {}, {}
+    limits.clear()
     for made, item, along, support, spacing, use in models:
+        near = []
         try:
-            found_here = list(_results(made, load, along, item is None or item.face == 'front', close))
+            found_here = list(_results(made, load, along, item is None or item.face == 'front', near, close))
         except (ArithmeticError, ValueError) as error:
             return _refused('no-result', f'the formulas give no result for this load: {error}', about)
+        for p0, *sides in near:
+            # An invalid number below p0 counts as the worst there is: a warning is due.
+            limits.append((p0, *(max(value if value >= 0 else invalid for name, value in _named(results, support).items() if name in use)
+                                 for results, invalid in zip(sides, (math.inf, 0.0)))))
         for (x1, x2, y1, y2, shear), pressure, side, results in found_here:
             local = results['Local buckling']
             if item is not None:

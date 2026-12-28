@@ -245,15 +245,24 @@ def _tube_moment(My, Mz, qz, length, largest):
     if qz == 0:
         # Table B.3 for one plane is the largest of 0.6 M1 + 0.4 M2, 0.4 M1 + 0.6 M2, 0.4 M1 and 0.4 M2 with either
         # sign. Over all directions each of them reaches the length of its vector
-        return max(math.hypot(a * My[0] + b * My[1], a * Mz[0] + b * Mz[1]) for a, b in ((0.6, 0.4), (0.4, 0.6), (0.4, 0), (0, 0.4)))
+        return max(_numbers(*(math.hypot(a * My[0] + b * My[1], a * Mz[0] + b * Mz[1])
+                              for a, b in ((0.6, 0.4), (0.4, 0.6), (0.4, 0), (0, 0.4)))))
     if Mz == (0, 0):
         return equivalent_moment_factor(*My, (My[0] + My[1]) / 2 + qz * length ** 2 / 8) * largest
     return largest              # Cm is never above 1.0
 
 
+def _numbers(*values):
+    '''values, if each is a number. max(), min() and comparisons can drop one that is not, and the member could pass.'''
+    if any(value != value for value in values):
+        raise MemberInputError('The input gives a usage factor outside the range of numbers')
+    return values
+
+
 def _largest(start, end, q, length):
     '''Smallest and largest absolute moment of a linear diagram with a uniform load.'''
     values, load = [start, end], q * length ** 2
+    _numbers(start, end, load)
     if load != 0:
         x = 0.5 + (end - start) / load
         if 0 < x < 1:
@@ -299,6 +308,7 @@ def _shear_lag(half_width, start, end, q, length):
         if abs(value) <= 1e-6 or part <= 0:                 # so small a moment counts as zero
             continue
         k, beta = half_width / (part * length), 1.0
+        _numbers(k, value)
         if k > 0.7:
             beta = 1 / (8.6 * k)
         elif k > 0.02:
@@ -323,24 +333,26 @@ def _section_with_shear_lag(section, plastic, f, N, parts_y, parts_z):
     instead be carried by the webs alone, with no bending stress in the flanges, when there is no other moment.
     '''
     def one(My, lag_y, minor_y, Mz, lag_z, minor_z):
-        lag = min(lag_y, lag_z)
+        lag = min(_numbers(lag_y, lag_z))
         cases = [_cross_section_factor(section, plastic, f, N, My, Mz / (lag if section.is_i else 1.0)) / lag]
         for axis, moment, minor, other in (('y', My, minor_y, Mz), ('z', Mz, minor_z, My)):
             if minor and other == 0:
                 cases.append(N / (section.A * f) + moment / (_web_resistance(section, axis, plastic) * f))
-        return min(cases)
+        return min(_numbers(*cases))
     return max(one(*y, *z) for y in parts_y for z in parts_z)
 
 
 def _moment_with_shear_lag(section, axis, plastic, parts, modulus):
     '''Largest moment for the member checks, increased by the ratio of the gross to the reduced resistance to bending.'''
     web = modulus / _web_resistance(section, axis, plastic)
-    return max(moment * (min(1 / factor, web) if minor else 1 / factor) for moment, factor, minor in parts)
+    _numbers(web, *(factor for _, factor, _ in parts))
+    return max(_numbers(*(moment * (min(1 / factor, web) if minor else 1 / factor) for moment, factor, minor in parts)))
 
 
 def _flange_in_compression(section, N, My, Mz, qz, length, lag_y, lag_z):
     '''Whether the bending stress exceeds the stress from the tension N at a corner of any section along the member.'''
     wy, wz = section.Wel_y * lag_y, section.Wel_z * lag_z
+    _numbers(N, wy, wz)
     return any(_largest(My[0] / wy + sign * Mz[0] / wz, My[1] / wy + sign * Mz[1] / wz, qz / wy, length)[1] > N / section.A
                for sign in (1, -1))
 
@@ -501,6 +513,7 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         slenderness['T'] = math.sqrt(s.A * fy / load)
         chi['T'] = reduction_factor(slenderness['T'], curves['z'])      # 6.3.1.4(3)
     usage = {mode: compression / (value * s.A * f1) for mode, value in chi.items()}
+    _numbers(My_max, Mz_max, *slenderness.values(), *chi.values(), *usage.values())
     for mode, name in (('y', 'flexural buckling y'), ('z', 'flexural buckling z'), ('T', 'torsional buckling')):
         if mode in chi:
             steps[f'slenderness {mode}'], steps[f'chi {mode}'] = slenderness[mode], chi[mode]
@@ -550,6 +563,7 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         checks['beam-column (6.62)'] = max(usage['z'], usage.get('T', 0.0)) + kzy * my + kzz * mz
 
     governing = max(checks, key=checks.get)
-    if not math.isfinite(checks[governing]):
+    # Every number counts: max() and min() can drop one that is not a number.
+    if not all(math.isfinite(value) for value in (*checks.values(), *steps.values())):
         raise MemberInputError('The input gives a usage factor outside the range of numbers')
     return MemberResult('calculated', checks[governing], governing, checks, steps, notes=notes)
