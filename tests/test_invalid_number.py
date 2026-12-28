@@ -289,20 +289,42 @@ def test_the_moments_and_lengths_of_a_member_count():
         ec3._shear_lag(NAN, 1e4, 2e4, 0.0, 4.0)
 
 
-@pytest.mark.parametrize('domain, radius, pressure, fy', [
-    ('Unstiffened shell', 6500, 0, 1e154), ('Unstiffened panel', 2.8e161, 1.9e160, 355)])
-def test_numbers_beyond_the_range_of_a_computer_are_not_a_strength_of_zero(domain, radius, pressure, fy):
-    '''inf - inf in the root of a quadratic equation; the check passed with a usage factor of 0.'''
+def cylinder(domain='Unstiffened panel', fy=355, E=210000, radius=6500, thickness=19, rings=3300, spacing=700, axial=-80, pressure=0):
     made = CylStru(calculation_domain=domain)
-    made.set_material(mat_yield=fy, emodule=210000, material_factor=1.15, poisson=0.3)
+    made.set_material(mat_yield=fy, emodule=E, material_factor=1.15, poisson=0.3)
     made.set_imperfection()
     made.set_fabrication_method()
-    made.set_end_cap_pressure_included_in_stress(True)
+    made.set_end_cap_pressure_included_in_stress(False)
     made.set_uls_or_als()
     made.set_length_between_girder(val=3300)
-    made.set_panel_spacing(val=700)
-    made.set_shell_geometry(radius=radius, thickness=19, tot_length_of_shell=20000, distance_between_rings=3300)
+    made.set_panel_spacing(val=spacing)
+    made.set_shell_geometry(radius=radius, thickness=thickness, tot_length_of_shell=20000, distance_between_rings=rings)
+    if 'Long' in domain:
+        made.set_longitudinal_stiffener(hw=200, tw=12, bf=80, tf=16, spacing=spacing, stf_type='T')
     made.set_shell_buckling_parmeters()
-    made.set_stresses(sasd=1 if not pressure else -80, smsd=0, tQsd=0, tTsd=0, psd=pressure, shsd=0)
-    with pytest.raises(ValueError, match='not a number'):
-        made._CylinderMain.get_utilization_factors(optimizing=False)
+    made.set_stresses(sasd=axial, smsd=0, tQsd=0, tTsd=0, psd=pressure, shsd=0)
+    return made._CylinderMain
+
+
+@pytest.mark.parametrize('optimizing', [False, True])
+@pytest.mark.parametrize('beyond', [
+    dict(domain='Unstiffened shell', fy=1e154, axial=1),            # inf - inf in a root: these two passed
+    dict(E=1e200, radius=1e154, thickness=1e-10, rings=1e153, spacing=1e153, axial=1),
+    dict(radius=2.8e161, pressure=1.9e160), dict(axial=1e12), dict(thickness=1e-13), dict(domain='Longitudinal Stiffened shell', spacing=1e19)])
+def test_inputs_beyond_any_structure_are_refused(beyond, optimizing):
+    '''The numbers of a computer end near 1e308, and the formulas have high powers.'''
+    with pytest.raises(ValueError, match='beyond any real'):
+        cylinder(**beyond).get_utilization_factors(optimizing=optimizing)
+
+
+@pytest.mark.parametrize('change', [dict(), dict(axial=0), dict(axial=-1e-300), dict(pressure=-1e-30), dict(radius=1e6), dict(thickness=0.01)])
+def test_ordinary_and_tiny_loads_are_not_refused(change):
+    assert cylinder(**change).get_utilization_factors()
+
+
+@pytest.mark.parametrize('strength', [
+    lambda: cylinders.CylinderAndCurvedPlate._unstiffened_shell_fak(1e154, 200.0, 5.0, 0.0),
+    lambda: cylinders.CylinderAndCurvedPlate._maximum_axial_compression(1e154, 200.0, 200.0, 5.0, 100.0, 0.0, 0.0, 1e160, 0.0)])
+def test_an_invalid_strength_of_the_shell_is_not_zero(strength):
+    with pytest.raises((ValueError, OverflowError)):
+        strength()
