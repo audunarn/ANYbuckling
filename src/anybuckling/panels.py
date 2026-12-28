@@ -24,7 +24,11 @@ Rules that are not in the standard. All are on the safe side, except that a free
 * The standard has terms for sigma_x that varies over the width and sigma_y that varies over the length of a stiffener's
   span. For the variation in the other direction the most compressive and the most tensile end are both calculated.
 * The wider of the plates on the two sides of a stiffener is its spacing.
-* A pressure that reaches zero within the panel acts on both sides. A stress of exactly zero at one end, with tension at the
+* A pressure that changes sign within the panel acts on both sides. One that only varies counts with its highest and its
+  lowest value, because the opposite side is also checked where it is below p0 of (7.8).
+* At a stiffener that ends, the plate that takes over its force is half of the panel on each side. All other checks use the
+  wider of the two panels.
+* A stress of exactly zero at one end, with tension at the
   other, is calculated as the least tension and as the least compression.
 * A plate thicker than one fifth of its shorter side is refused.
 * The highest usage factor of all these governs.
@@ -214,7 +218,7 @@ class Panel:
             if not low <= value <= high:
                 raise PanelInputError(f'{name} must be in Pa ({low:g} to {high:g}), not {value:g}')
         if self.width > self.length * (1 + _CLOSE):
-            raise PanelInputError('the length must be the longer side of the panel')
+            raise PanelInputError('the length must be the longer side of the panel (within 1e-9 of it)')
         for name in ('ends', 'sides'):
             edges = getattr(self, name)
             if not isinstance(edges, (tuple, list)) or len(edges) != 2:
@@ -338,7 +342,7 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
     if refusals:
         return tuple(PanelCheck('refused', refusals=refusals) for _load in loads)
     models = tuple(_models(panel, gamma_M, torsional_buckling_beta))
-    notes = [BOTH_ENDS] if any(support == 'Sniped' for _made, _item, _along, support in models) else []
+    notes = [BOTH_ENDS] if any(support == 'Sniped' for _made, _item, _along, support, _spacing, _only in models) else []
     if 'free' in panel.ends:
         notes.append(FREE_END)
     about = dict(notes=tuple(notes), not_checked=(GIRDER,) if 'girder' in panel.ends + panel.sides else ())
@@ -354,7 +358,11 @@ def check_panels(panels, loads, **options):
 
 
 def _models(panel, gamma_M, beta):
-    '''(FlatStru, stiffener, whether x is the length, end condition): one per stiffener and end condition, or the plate alone.'''
+    '''
+    (FlatStru, stiffener, whether x is the length, end condition, spacing, checks to use), the last one empty for all.
+
+    One per stiffener and end condition, or the plate alone; and one for the plate at a sniped end between unequal panels.
+    '''
     def model(domain, spacing, span):
         made = FlatStru(domain)
         made.set_material(mat_yield=panel.fy / 1e6, emodule=panel.E / 1e6, material_factor=gamma_M, poisson=panel.nu)
@@ -368,15 +376,19 @@ def _models(panel, gamma_M, beta):
                 goes_on = all(item.continues) and 'free' not in across
                 found.setdefault((item.section, item.other_width, item.face, goes_on, along), item)
     if not found:
-        yield model('Flat plate, unstiffened', panel.width, panel.length), None, True, ''
+        yield model('Flat plate, unstiffened', panel.width, panel.length), None, True, '', panel.width, ()
     for (section, other, _face, goes_on, along), item in found.items():
         span, width = (panel.length, panel.width) if along else (panel.width, panel.length)
-        for support in ('Continuous',) if goes_on else ('Continuous', 'Sniped'):
-            made = model('Flat plate, stiffened', max(width, other), span)
+        wide, shared = max(width, other), (width + other) / 2
+        todo = [('Continuous', wide, ())]
+        if not goes_on:
+            todo += [('Sniped', wide, ())] + [('Sniped', shared, (SNIPED_END,))] * (shared < wide)
+        for support, spacing, only in todo:
+            made = model('Flat plate, stiffened', spacing, span)
             made.set_stiffener(hw=section.hw * 1e3, tw=section.tw * 1e3, bf=section.bf * 1e3, tf=section.tf * 1e3, stf_type=section.kind)
             made.set_buckling_parameters(calculation_method=METHOD, stiffener_support=support, min_lat_press_adj_span=0.0,
                                          torsional_buckling_beta=beta)
-            yield made, item, along, support
+            yield made, item, along, support, spacing, only
 
 
 def _both(one, two, scale):
@@ -416,13 +428,24 @@ def _ends(load, along):
     return [(one, two) for one in ((1, -1) if x[own] else (1,)) for two in ((1, -1) if y[other] else (1,))]
 
 
+def _cases(load, along, front):
+    '''Every load to calculate: stresses, pressure and the side it acts on. front: the stiffener is on the front.'''
+    for ends in _ends(load, along):
+        for *stresses, push, spread in _stresses(load, along, ends):
+            highest, lowest = abs(push) + spread, abs(push) - spread
+            if lowest < -_ROUNDING * highest:
+                yield *stresses, highest, 'both sides'
+                continue
+            side = 'plate side' if (push >= 0) == front else 'stiffener side'
+            yield *stresses, highest, side
+            if spread:
+                yield *stresses, max(lowest, 0.0), side
+
+
 def _check(panel, models, load, gamma_M, about):
     kept, governing, uf, inputs, betas = {}, '', -1.0, {}, {}
-    for made, item, along, support in models:
-        for x1, x2, y1, y2, shear, push, spread in (item for ends in _ends(load, along) for item in _stresses(load, along, ends)):
-            pressure, front = abs(push) + spread, item is None or item.face == 'front'
-            reaches_zero = spread > 0 and spread >= abs(push) - _ROUNDING * pressure
-            side = 'both sides' if reaches_zero else 'plate side' if (push >= 0) == front else 'stiffener side'
+    for made, item, along, support, spacing, only in models:
+        for x1, x2, y1, y2, shear, pressure, side in _cases(load, along, item is None or item.face == 'front'):
             try:
                 made.set_stresses(pressure=pressure / 1e6, sigma_x1=x1 / 1e6, sigma_x2=x2 / 1e6, sigma_y1=y1 / 1e6,
                                   sigma_y2=y2 / 1e6, tau_xy=shear / 1e6)
@@ -435,6 +458,8 @@ def _check(panel, models, load, gamma_M, about):
                 betas[local['Torsional buckling beta']] = None
             found = _named(results, support)
             for name, value in found.items():
+                if only and name not in only:
+                    continue
                 if not value >= 0:              # also NaN
                     return _refused('no-valid-number', f"the check '{name}' gave no valid number", about)
                 kept[name] = max(value, kept.get(name, 0.0))
@@ -442,10 +467,10 @@ def _check(panel, models, load, gamma_M, about):
                     uf, governing = value, name
                     if value == math.inf and name in (PLATE_SIDE, STIFFENER_SIDE) and found[SHEAR] >= 1:
                         governing = SHEAR
-                    span, width = (panel.length, panel.width) if along else (panel.width, panel.length)
+                    span = panel.length if along else panel.width
                     inputs = dict(sigma_x1=x1, sigma_x2=x2, sigma_y1=y1, sigma_y2=y2, tau_xy=shear, pressure=pressure,
                                   pressure_side=side if pressure else '', stiffener=item, stiffener_support=support, span=span,
-                                  spacing=width if item is None else max(width, item.other_width))
+                                  spacing=spacing)
     readings = {'gamma_M': gamma_M}
     if betas:
         readings.update({'torsional buckling beta (7.5.2)': '; '.join(betas), 'pressure on the next span (7.74)': 0.0,

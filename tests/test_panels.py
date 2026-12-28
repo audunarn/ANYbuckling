@@ -351,12 +351,12 @@ def test_input_cannot_be_changed_afterwards():
 
 @pytest.mark.parametrize('mean, change, spread', [(0.0045e6, 0.001e6, 0.004e6), (0.3e6 - 0.2e6, 0.2e6, 0.0), (-0.0045e6, 0.001e6, 0.004e6)])
 @pytest.mark.parametrize('noise', [-2e-16, 0.0, 2e-16])
-def test_a_pressure_that_just_reaches_zero_acts_on_both_sides(mean, change, spread, noise):
+def test_a_pressure_that_just_reaches_zero_acts_on_one_side(mean, change, spread, noise):
     made = panel(6.0, sides=(stiffener(face='back'),) * 2)
     result, = check_panel(made, [PanelLoad(55e6, pressure=(mean * (1 + noise), change, 0), pressure_spread=spread)])
-    assert result.inputs['pressure_side'] == 'both sides'
-    if spread:
-        assert result.uf == pytest.approx(1.0019318843242138, rel=1e-9)
+    assert result.inputs['pressure_side'] == ('stiffener side' if mean > 0 else 'plate side')
+    if spread and mean > 0:
+        assert result.uf == pytest.approx(0.9900597279998404, rel=1e-9)
 
 
 @pytest.mark.parametrize('noise', [-2e-16, 0.0, 2e-16])
@@ -420,11 +420,34 @@ def test_no_stress_but_zero_changes_sign():
         assert result.uf == pytest.approx(expected, abs=1e-4), end
 
 
-def test_a_pressure_that_stays_on_one_side():
+def test_a_pressure_acts_on_both_sides_only_if_it_changes_sign():
     made = panel(6.0, sides=(stiffener(face='back', continues=(False, False)),) * 2)
-    above, zero = (check_panel(made, [PanelLoad(55e6, pressure=(mean, 1000, 0), pressure_spread=4000)])[0] for mean in (4500.000001, 4500))
-    assert above.inputs['pressure_side'] == 'stiffener side' and above.uf == pytest.approx(0.9900597280330035, rel=1e-9)
-    assert zero.inputs['pressure_side'] == 'both sides' and zero.uf > 1.3
+    above, zero, below = (check_panel(made, [PanelLoad(55e6, pressure=(mean, 1000, 0), pressure_spread=4000)])[0] for mean in (4500.000001, 4500, 4499.999999))
+    assert above.uf == pytest.approx(0.9900597280330035, rel=1e-9) and zero.uf == pytest.approx(above.uf, rel=1e-8)
+    assert above.inputs['pressure_side'] == zero.inputs['pressure_side'] == 'stiffener side'
+    assert below.inputs['pressure_side'] == 'both sides' and below.uf > 1.3
+    onwards, = check_panel(panel(sides=(stiffener(continues=(True, False)),) * 2), [PanelLoad(50e6, 30e6, pressure=20e3, pressure_spread=20e3)])
+    assert onwards.uf == pytest.approx(0.995490, abs=1e-6)
+
+
+def test_the_lowest_pressure_counts_where_the_other_side_must_be_checked():
+    '''Below p0 the stiffener is also checked for p0 from the other side (7.8): 46.6 kPa for this panel.'''
+    made = panel(4.0, 0.4, sides=(stiffener(other_width=0.4, continues=(True, False)),) * 2)
+    even, changing, spread = (check_panel(made, [PanelLoad(-90e6, 35e6, **values)])[0] for values in (
+        dict(pressure=46637.060255), dict(pressure=(46637.160255, 0.2, 0)), dict(pressure=46637.160255, pressure_spread=0.1)))
+    assert even.uf == pytest.approx(1.545197, abs=1e-6)
+    assert changing.uf == pytest.approx(even.uf, rel=1e-6) and spread.uf == pytest.approx(even.uf, rel=1e-6)
+    assert changing.inputs['pressure'] == pytest.approx(46637.060255, rel=1e-9)
+
+
+def test_the_plate_at_a_sniped_end_is_half_of_each_side():
+    '''Hand value: sigma (1 + A_s / (s t)) gamma_M / f_y with s = (0.22 + 0.55) / 2.'''
+    section = StiffenerSection('T', 0.15, 0.008, 0.08, 0.01)
+    made = panel(1.2, 0.22, 0.02, sides=(stiffener(section, 0.55, (True, False)),) * 2)
+    result, = check_panel(made, [PanelLoad(-250e6)])
+    assert result.checks[SNIPED_END] == pytest.approx(250 * (1 + 2000 / (385 * 20)) * 1.15 / 355, rel=1e-9)
+    assert result.governing == SNIPED_END and result.uf == pytest.approx(1.020212, abs=1e-6)
+    assert result.inputs['spacing'] == pytest.approx(0.385) and result.inputs['stiffener_support'] == 'Sniped'
 
 
 def test_long_strips_and_thick_plates():
