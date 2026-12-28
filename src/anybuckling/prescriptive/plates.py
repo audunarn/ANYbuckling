@@ -51,7 +51,8 @@ def _least_maximum(values, lowest, highest):
         difference_first, difference_last = a_first - b_first, a_last - b_last
         if (difference_first < 0 < difference_last) or (difference_last < 0 < difference_first):
             points.append(difference_first / (difference_first - difference_last))
-    return min(_largest(values(lowest + point * (highest - lowest))) for point in points)
+    found = [_largest(values(lowest + point * (highest - lowest))) for point in points]
+    return _largest(found) if any(value != value for value in found) else min(found)
 
 
 def _z_star_usage(equations, axial_force, lowest, highest):

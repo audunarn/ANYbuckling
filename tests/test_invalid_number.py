@@ -78,6 +78,20 @@ def test_every_interaction_equation_counts(place, force):
     assert math.isnan(plates._z_star_usage(equations, force, -1.0, 1.0))
 
 
+@pytest.mark.parametrize('invalid', [lambda z: z == -1, lambda z: z == 1, lambda z: -1 < z < 1])
+def test_every_place_of_z_star_counts(invalid):
+    def equations(z):
+        return [0.5 + 0.1 * z, NAN if invalid(z) else 0.5 - 0.1 * z]
+    assert math.isnan(plates._z_star_usage(equations, 1.0, -1.0, 1.0))
+
+
+def test_an_optimising_run_that_is_not_stopped_keeps_it(monkeypatch):
+    made = flat(sigma_x1=20, sigma_x2=20)._FlatStructure
+    assert math.isfinite(made.plate_buckling(optimizing=True)['Plate']['Plate buckling'])
+    monkeypatch.setattr(made, 'unstiffened_plate_buckling', spoiled(made.unstiffened_plate_buckling, 0, 'UF membrane yield'))
+    assert math.isnan(made.plate_buckling(optimizing=True)['Plate']['Plate buckling'])
+
+
 @pytest.mark.parametrize('moment', [-1.0, 1.0])
 def test_the_section_in_tension_counts(moment):
     for given in ((NAN, moment, 2.0, 2.0, 2.0), (0.5, moment, NAN, NAN, 2.0), (0.5, moment, 2.0, 2.0, NAN)):
