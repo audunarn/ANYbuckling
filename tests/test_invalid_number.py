@@ -31,6 +31,25 @@ def test_the_largest_of_several_keeps_an_invalid_number(values, largest):
         assert math.isnan(found) if math.isnan(largest) else found == largest
 
 
+@pytest.mark.parametrize('values, smallest', [([2, 1.0], 1.0), ([NAN, 2.0], NAN), ([1, NAN], NAN), ([INF, 1], 1)])
+def test_the_smallest_of_several_keeps_an_invalid_number(values, smallest):
+    for given in (values, iter(values)):
+        found = plates._smallest(given)
+        assert math.isnan(found) if math.isnan(smallest) else found == smallest
+
+
+@pytest.mark.parametrize('domain, support, sigma_y, part, name', [
+    ('Flat plate, unstiffened', 'Continuous', 20, 'Plate', 'Plate buckling'),
+    ('Flat plate, stiffened', 'Continuous', 20, 'Stiffener', 'Overpressure plate side'),
+    ('Flat plate, stiffened with girder', 'Continuous', 20, 'Girder', 'Overpressure plate side'),
+    ('Flat plate, stiffened with girder', 'Continuous', -20, 'Girder', 'Overpressure girder side')])
+def test_an_invalid_resistance_is_not_replaced_by_another(monkeypatch, domain, support, sigma_y, part, name):
+    made = flat(domain, support, sigma_y1=sigma_y, sigma_y2=sigma_y)
+    assert math.isfinite(made.get_buckling_results()[part][name])
+    monkeypatch.setattr(plates, '_smallest', lambda values: NAN)
+    assert math.isnan(made.get_buckling_results()[part][name])
+
+
 def spoiled(function, call, key):
     '''The function, with an invalid number under key in one of its calls (0 is the first).'''
     calls = []
