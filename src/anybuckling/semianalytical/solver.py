@@ -29,6 +29,7 @@ import warnings
 from dataclasses import asdict, dataclass, field, fields, replace
 from collections import OrderedDict
 from functools import cached_property, lru_cache
+from numbers import Integral, Real
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, MutableMapping, NamedTuple, Sequence
 
@@ -48,6 +49,8 @@ except ImportError:
 
 
 EPS = 1.0e-12
+# Elastic factor of a panel that has no stable state, or whose factor could not be found.
+UNDETERMINED_FACTOR = 2.0 * EPS
 SUPPORTED_IN_PLANE_SUPPORTS = {
     "Integrated": "method-a",
     "Girder - long": "method-b-long",
@@ -247,6 +250,82 @@ UNUSED_CONFIG_FIELDS = frozenset({
 })
 
 
+# Numbers that may be zero; the others must be positive.
+ZERO_CONFIG_FIELDS = frozenset({
+    "plate_imperfection_breadth_fraction",
+    "stiffener_imperfection_length_fraction",
+    "nonlinear_membrane_factor",
+    "web_local_sniped_eccentricity_factor",
+    "torsional_imperfection_scale",
+    "pressure_local_share",
+    "pressure_global_share",
+    "pressure_dominated_yield_preload_ratio",
+    "min_aspect_ratio",
+    "max_load_step_cutbacks",
+    "continuation_refinement_max_iterations",
+    "high_confidence_drift_limit",
+    "medium_confidence_drift_limit",
+})
+
+
+@lru_cache(maxsize=1)
+def _config_rules() -> tuple[tuple[str, str, float], ...]:
+    """Return name, type and whether zero is allowed (0.0) or not (EPS) of every numerical setting."""
+
+    return tuple(
+        (item.name, str(item.type), 0.0 if item.name in ZERO_CONFIG_FIELDS else EPS)
+        for item in fields(S3SolverConfig)
+        if item.type != "str"
+    )
+
+
+def _checked_setting(value: Any, kind: str, lowest: float) -> Any:
+    """Return a setting, sequences as tuples; the error text of a refused one completes "must be"."""
+
+    if kind == "bool":
+        if isinstance(value, (bool, np.bool_)):
+            return value
+        raise TypeError("True or False")
+    if kind.startswith("tuple"):
+        integers = kind.startswith("tuple[int")
+        wanted = "different positive whole numbers" if integers else "numbers from 0 to 1"
+        if not isinstance(value, (tuple, list, np.ndarray)) or len(value) == 0:
+            raise TypeError(f"a tuple of {wanted}")
+        for item in value:
+            if isinstance(item, (bool, np.bool_)) or not isinstance(item, Integral if integers else Real):
+                raise TypeError(f"a tuple of {wanted}")
+            if not (item >= 1 if integers else 0.0 <= item <= 1.0):
+                raise ValueError(f"a tuple of {wanted}")
+        if integers and len(set(value)) < len(value):
+            raise ValueError(f"a tuple of {wanted}")
+        return value if isinstance(value, tuple) else tuple(value)
+    if value is None and kind.endswith("| None"):
+        return value
+    whole = kind == "int"
+    wanted = f"a finite {'whole ' if whole else ''}number, {'zero or more' if lowest == 0.0 else 'more than zero'}"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral if whole else Real):
+        raise TypeError(wanted)
+    if not (math.isfinite(value) and value >= lowest):
+        raise ValueError(wanted)
+    return value
+
+
+def _largest_usage(*values: float | None) -> float:
+    """Return the largest ratio.  One that is missing or not a number counts as infinite: ``max`` would drop it."""
+
+    return max(math.inf if value is None or math.isnan(value) else value for value in values)
+
+
+def _usable_factor_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the elastic candidates that can occur.  A factor that is missing or not a number stays, as almost zero."""
+
+    known = [
+        {**row, "factor": UNDETERMINED_FACTOR} if row["factor"] is None or math.isnan(row["factor"]) else row
+        for row in rows
+    ]
+    return [row for row in known if row["factor"] > EPS and math.isfinite(row["factor"])]
+
+
 @dataclass(frozen=True, kw_only=True)
 class S3SolverConfig:
     """Numerical and covered-domain controls for the reduced S3 solver.
@@ -362,6 +441,14 @@ class S3SolverConfig:
     continuous_bow_amplification: str = "global"
 
     def __post_init__(self) -> None:
+        for name, kind, lowest in _config_rules():
+            value = getattr(self, name)
+            try:
+                checked = _checked_setting(value, kind, lowest)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(f"S3SolverConfig: {name} must be {error}, got {value!r}") from None
+            if checked is not value:
+                object.__setattr__(self, name, checked)
         for name, allowed in (
             ("continuous_pressure_side", ("both", "panel")),
             ("continuous_bow_amplification", ("global", "stiffener")),
@@ -1112,16 +1199,19 @@ def _anystructure_axial_end_stresses(sigma_x1: float, sigma_x2: float) -> list[t
 
 
 def _anystructure_load_factor(all_structure: Any, name: str) -> float:
-    """Return an AllStructure load factor, 1.0 when it is missing or unusable."""
+    """Return an AllStructure load factor, 1.0 when it is missing.
+
+    One that is not a finite number gives NaN, and the panel is refused.
+    """
 
     try:
         value = getattr(all_structure, name)
     except Exception:
         return 1.0
-    parsed = _optional_float(value)
-    if parsed is None or not math.isfinite(parsed):
+    if value is None:
         return 1.0
-    return parsed
+    parsed = _optional_float(value)
+    return parsed if parsed is not None and math.isfinite(parsed) else math.nan
 
 
 def _s3_pressure_side(overpressure_side: str | None) -> str:
@@ -1892,7 +1982,7 @@ def _s3_buckling_early_reject_vector(
         runtime=runtime,
     )
     if (
-        panel.pressure > s3_pressure_capacity_limits(panel, section)["minimum"]
+        not panel.pressure <= s3_pressure_capacity_limits(panel, section)["minimum"]
         or pressure_yield["max"] >= config.pressure_yield_limit
     ):
         return np.array([float("inf"), float("inf"), 0.0, float(acceptance_limit)], dtype=float)
@@ -2831,6 +2921,13 @@ def collect_s3_validation_reasons(panel: S3PanelInput, config: S3SolverConfig) -
         reasons.append("slenderness")
     if panel.web_thickness > EPS and _exceeds(
         panel.stiffener_height / panel.web_thickness, config.max_web_slenderness
+    ):
+        reasons.append("slenderness")
+    if panel.stiffener_height > 0.0 and _exceeds(
+        panel.length / panel.stiffener_height,
+        MAX_SPAN_TO_WEB_HEIGHT_VARYING_STRESS
+        if panel.pressure > 0.0 or panel.transverse_stress_1 != panel.transverse_stress_2
+        else MAX_SPAN_TO_WEB_HEIGHT,
     ):
         reasons.append("slenderness")
     if panel.stiffener_type != "Flatbar":
@@ -5104,7 +5201,7 @@ def _stiffener_torsional_buckling(
     return {
         **_stiffener_torsional_reference(panel, config),
         # Zero (tripped by the pressure alone) must stay a candidate of the elastic factors.
-        "factor": max(factor, 2.0 * EPS),
+        "factor": max(factor, UNDETERMINED_FACTOR) if factor == factor else factor,
         "critical_stress": factor * compression,
         "effective_length": panel.length / half_waves,
         "half_waves": half_waves,
@@ -5675,8 +5772,9 @@ class _CoupledTripping:
         """Return the lowest load factor below ``upper`` with ``A`` singular, and the half-wave number; None without one.
 
         Zero when the pressure alone makes the stiffener trip.  The lowest
-        energy is concave in the loads, so an ``A`` that is positive at both
-        ends is positive between them.
+        energy is concave in the stresses, and these are almost linear in the
+        load factor, so an ``A`` that is positive at both ends is taken as
+        positive between them.
         """
 
         found = None
@@ -6034,11 +6132,7 @@ def elastic_buckling_factors(
                 "failure_family": "flange-local",
             }
         )
-    factor_rows = [
-        row
-        for row in factor_rows
-        if row["factor"] > EPS and math.isfinite(row["factor"])
-    ]
+    factor_rows = _usable_factor_rows(factor_rows)
     local_plate_rows = [
         row
         for row in factor_rows
@@ -6231,11 +6325,7 @@ def elastic_u3_buckling_factors(
                 "failure_family": "plate-shear",
             }
         )
-    factor_rows = [
-        row
-        for row in factor_rows
-        if row["factor"] > EPS and math.isfinite(row["factor"])
-    ]
+    factor_rows = _usable_factor_rows(factor_rows)
     if not factor_rows:
         return {
             "critical_factor": None,
@@ -7844,6 +7934,10 @@ def _sniped_stiffener_yield_ratios(
     pressure (on ``pressure_side``), so that no load relieves another that may
     be absent.
 
+    ``stiffener_induced_stress`` and ``plate_induced_stress`` describe the
+    governing place: ``ratio`` is ``|stress| / limit``, with the von Mises
+    stress in the plate.
+
     The governing section is searched for every combination on
     ``SNIPED_STATIONS`` stations, closer towards the ends where the moment in
     tension changes fastest, and refined by the parabola through the highest
@@ -7861,9 +7955,8 @@ def _sniped_stiffener_yield_ratios(
         * gross_section.area
         / max(panel.width * panel.plate_thickness, EPS)
     )
-    snipe_ratio = max(
-        _stress_von_mises(plate_only_stress, transverse, shear) for transverse in transverse_ends
-    ) / max(panel.yield_stress_plate, EPS)
+    snipe_stress = max(_stress_von_mises(plate_only_stress, transverse, shear) for transverse in transverse_ends)
+    snipe_ratio = snipe_stress / max(panel.yield_stress_plate, EPS)
 
     result = {
         "snipe": {"plate_stress": plate_only_stress, "ratio": snipe_ratio},
@@ -7872,13 +7965,27 @@ def _sniped_stiffener_yield_ratios(
         "plate_induced": snipe_ratio,
         "stiffener_moment": moments["end"],
         "plate_moment": moments["end"],
+        "stiffener_induced_stress": {"stress": 0.0, "ratio": 0.0, "limit": max(panel.yield_stress_stiffener, EPS)},
+        "plate_induced_stress": {
+            "check": "snipe",
+            "stress": snipe_stress,
+            "ratio": snipe_ratio,
+            "limit": max(panel.yield_stress_plate, EPS),
+        },
     }
     if math.isinf(moments["bow_midspan"]) or (
         global_elastic_factor is not None and load_factor >= global_elastic_factor - EPS
     ):
         # No equilibrium at the elastic column load, nor beyond global buckling
         # under any other stress.
-        return {**result, "stiffener_induced": math.inf, "plate_induced": math.inf}
+        beyond = {"check": "elastic buckling", "stress": math.inf, "ratio": math.inf}
+        return {
+            **result,
+            "stiffener_induced": math.inf,
+            "plate_induced": math.inf,
+            "stiffener_induced_stress": {**result["stiffener_induced_stress"], **beyond},
+            "plate_induced_stress": {**result["plate_induced_stress"], **beyond},
+        }
 
     end_axial_stress = load_factor * panel.axial_stress * gross_section.area / max(stiffener_section.area, EPS)
     # One row per combination: membrane stress shed by the plate field (never
@@ -7903,6 +8010,11 @@ def _sniped_stiffener_yield_ratios(
     strain_ends = moments["strain_ends"]
     end_mean = moments["end"] + 0.5 * (strain_ends[0] + strain_ends[1])
     end_difference = 0.5 * (strain_ends[0] - strain_ends[1])
+
+    names = ["flange edge", "flange edge", "root"] + ["flange outstand"] * (flange_critical_stress is not None)
+    limits = [stiffener_yield] * 3 + [flange_critical_stress] * (flange_critical_stress is not None)
+    names += ["plate, outer surface", "plate, stiffener side"]
+    limits += [plate_yield] * 2
 
     def ratios(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return moments (combination, station) and usage (check, combination, station) at x / L."""
@@ -7969,10 +8081,25 @@ def _sniped_stiffener_yield_ratios(
                         name: float(values[row, column]),
                         key: float(np.broadcast_to(at, values.shape)[row, column]),
                         name + "_position": float(position),
+                        name + "_stress": {
+                            "check": names[check],
+                            "stress": float(values[row, column] * limits[check]),
+                            "ratio": float(values[row, column]),
+                            "limit": limits[check],
+                            "moment": float(np.broadcast_to(at, values.shape)[row, column]),
+                            "position": float(position),
+                        },
                     }
                 )
     return result
 
+
+# Longest span of a stiffener as a multiple of its web height: tripping needs
+# 1.5 half-waves per web height.  The second one holds with pressure or uneven
+# transverse stress, where all half-waves are in one matrix.  Such bars do not
+# stiffen the plate; those of the PULS sample stay below 100.
+MAX_SPAN_TO_WEB_HEIGHT = 2500.0
+MAX_SPAN_TO_WEB_HEIGHT_VARYING_STRESS = 150.0
 
 # Stations of the search along a sniped stiffener, x / L.
 SNIPED_STATIONS = 41
@@ -8437,24 +8564,11 @@ def u3_yield_utilization(
 ) -> dict[str, Any]:
     plate_ratio = _u3_plate_yield_ratio(panel, modes, amplitudes, load_factor, config, runtime)
     return {
-        "max": plate_ratio,
+        "max": _largest_usage(plate_ratio),
         "plate": plate_ratio,
         "stiffener": None,
         "stiffener_induced": None,
         "plate_induced": None,
-    }
-
-
-def _stiffener_branch_stress_ratio(
-    axial_stress: float,
-    signed_bending_stress: float,
-    yield_stress: float,
-) -> dict[str, float]:
-    stress = axial_stress + signed_bending_stress
-    return {
-        "stress": stress,
-        "signed_bending_stress": signed_bending_stress,
-        "ratio": abs(stress) / max(yield_stress, EPS),
     }
 
 
@@ -8750,19 +8864,7 @@ def _stiffener_yield_ratios(
             global_elastic_factor,
         )
         si_moment, pi_moment = -sniped["stiffener_moment"], sniped["plate_moment"]
-        axial_stress = effective_axial["stress"]
-        si_stress = _stiffener_branch_stress_ratio(
-            axial_stress,
-            si_moment / max(stiffener_section.top_section_modulus, EPS) + torsional_deformation["stress"],
-            panel.yield_stress_stiffener,
-        )
-        pi_stress = _stiffener_branch_stress_ratio(
-            axial_stress,
-            pi_moment / max(stiffener_section.attached_plate_section_modulus, EPS),
-            panel.yield_stress_plate,
-        )
-        si_stress = {**si_stress, "ratio": sniped["stiffener_induced"]}
-        pi_stress = {**pi_stress, "ratio": sniped["plate_induced"]}
+        si_stress, pi_stress = sniped["stiffener_induced_stress"], sniped["plate_induced_stress"]
     else:
         branches = _continuous_stiffener_yield_ratios(
             panel,
@@ -8784,7 +8886,7 @@ def _stiffener_yield_ratios(
     si_ratio = si_stress["ratio"]
     pi_ratio = pi_stress["ratio"]
     return {
-        "max": max(si_ratio, pi_ratio),
+        "max": _largest_usage(si_ratio, pi_ratio),
         "stiffener_induced": si_ratio,
         "plate_induced": pi_ratio,
         "effective_axial_stress": effective_axial,
@@ -8830,7 +8932,7 @@ def yield_utilization(
         column_force,
     )
     return {
-        "max": max(plate_ratio, stiffener_ratios["max"]),
+        "max": _largest_usage(plate_ratio, stiffener_ratios["max"]),
         "plate": plate_ratio,
         "stiffener": stiffener_ratios["max"],
         "stiffener_induced": stiffener_ratios["stiffener_induced"],
@@ -9432,7 +9534,7 @@ def _solve_s3_path(
     pressure_limits = s3_pressure_capacity_limits(panel, section)
     pressure_preload_response["pressure_capacity_limits"] = pressure_limits
     if (
-        panel.pressure > pressure_limits["minimum"]
+        not panel.pressure <= pressure_limits["minimum"]
         or pressure_yield["max"] >= config.pressure_yield_limit
     ):
         return _attach_reliability(
@@ -9468,6 +9570,15 @@ def _solve_s3_path(
         )
     buckling, applied_buckling = shared["buckling"], shared["applied_buckling"]
     buckling_factor = applied_buckling["critical_factor"]
+    if any(item["critical_factor"] == UNDETERMINED_FACTOR for item in (buckling, applied_buckling)):
+        return _attach_reliability(
+            _invalid_result("undetermined-buckling-factor", {"buckling": buckling}),
+            applied_panel,
+            config,
+            "S3",
+            solve_s3_panel,
+            validation_reasons,
+        )
     elastic_buckling_usage = None if buckling_factor is None else 1.0 / max(buckling_factor, EPS)
     column_family = buckling["modeled_failure_families"].get("global-stiffener-cutoff", {})
     column_factor = _optional_float(column_family.get("critical_factor"))
@@ -9894,7 +10005,7 @@ def _solve_u3_path(
     pressure_limits = u3_pressure_capacity_limit(panel)
     pressure_preload_response["pressure_capacity_limits"] = pressure_limits
     if (
-        panel.pressure > pressure_limits["minimum"]
+        not panel.pressure <= pressure_limits["minimum"]
         or pressure_yield["max"] >= config.pressure_yield_limit
     ):
         return _attach_reliability(
@@ -9919,6 +10030,15 @@ def _solve_u3_path(
         shared["buckling"] = elastic_u3_buckling_factors(panel, modes, config)
     buckling = shared["buckling"]
     buckling_factor = buckling["critical_factor"]
+    if buckling_factor == UNDETERMINED_FACTOR:
+        return _attach_reliability(
+            _invalid_u3_result("undetermined-buckling-factor", {"buckling": buckling}),
+            panel,
+            config,
+            "U3",
+            solve_u3_panel,
+            validation_reasons,
+        )
     path_reference = _path_reference(panel, _optional_float(buckling_factor), config)
     elastic_buckling_usage = None if buckling_factor is None else 1.0 / max(buckling_factor, EPS)
 

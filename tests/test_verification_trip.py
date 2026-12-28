@@ -171,9 +171,10 @@ def test_plate_near_its_own_buckling_load_does_not_hold_the_stiffener():
     lost = 0
     for transverse in (0, 20, 30, 40):
         panel = s3(2600, 700, 20, ('T-bar', 250, 10, 110, 14), sx=60, sy=transverse)
-        expected, _ = tripping_factor(2600, 700, 20, ('T-bar', 250, 10, 110, 14), 60, stiffener_stress(panel), transverse)
+        expected, waves = tripping_factor(2600, 700, 20, ('T-bar', 250, 10, 110, 14), 60, stiffener_stress(panel), transverse)
+        assert 0 < expected < 20 and waves >= 1  # a mode was found
         got = S._stiffener_torsional_buckling(panel)['factor']
-        assert got <= 1.05 * expected
+        assert 0.85 * expected <= got <= 1.05 * expected
         unloaded = replace(panel, transverse_stress_1=0.0, transverse_stress_2=0.0)
         lost += got * stiffener_stress(panel) < 0.8 * reference(unloaded)['critical_stress']
     assert lost

@@ -217,6 +217,10 @@ def test_flange_stress_at_the_frame_against_finite_elements(name):
     support = state['effective_axial_stress']['stress'] + state['pressure_moment'] * sec_.top_distance / sec_.inertia_x
     assert support == pytest.approx(stress, rel=0.07)
     assert state['stiffener_induced_stress']['stress'] >= support - 1e-6  # tripping: nothing at the frame
+    # the check of the solver at the frame itself, without the initial twist
+    straight = S.yield_utilization(panel, sec_, sec_, modes, [0.0] * len(modes), load, replace(config, torsional_imperfection_scale=0.0))
+    assert straight['stiffener_induced_stress']['position'] == 0
+    assert straight['stiffener_induced_stress']['stress'] == pytest.approx(stress, rel=0.07)
 
 
 @pytest.mark.parametrize('name', FE_PANELS)
