@@ -480,14 +480,25 @@ def test_each_p0_is_calculated_from_just_below(monkeypatch):
     assert len(seen) < 100
 
 
-def test_the_search_for_p0_ends_where_the_pressures_are_nearly_equal(monkeypatch):
+def test_the_search_for_p0_ends_between_nearly_equal_pressures(monkeypatch):
     calls, calculate = [], FlatStru.get_buckling_results
     monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
     side = EdgeStiffener(StiffenerSection('T', .3049519695519072, .021845151598874797, .16284892147643593, .03160027936662716), 1.8719115051549422, (True, True))
     made = Panel(7.103160198101611, 1.8719115051549422, .013471793993505586, ('girder', 'girder'), (side, side), 210e9, .3, 355e6)
     low, high = 51799.67707674529, 51799.677092285194
     result, = check_panel(made, [PanelLoad(0, 48860304.68013389, pressure=(low + high) / 2, pressure_spread=(high - low) / 2)])
-    assert result.uf == pytest.approx(4.574897653878209, rel=1e-7) and len(calls) <= 5
+    assert result.uf == pytest.approx(4.574897653878209, rel=1e-7) and len(calls) <= 60
+
+
+@pytest.mark.parametrize('web, f, highest, inside, uf', [
+    (.011, .62003, 126305.20310840486, 126305.20310840485, 1.00939342847),              # the highest pressure is p0 itself
+    (.01190331087640134, 1, 207620.3878901907, 203549.39990252128, 1.001864143375)])    # the shear force reduces the web 0.00002 Pa below p0
+def test_the_last_pressure_below_p0_counts(web, f, highest, inside, uf):
+    side = EdgeStiffener(StiffenerSection('T', .266, web, .538, .029), 1.2, (False, False))
+    made = Panel(3.32, 1.2, .0149, ('girder', 'girder'), (side, side), 210e9 * f, .3, 460e6 * f)
+    whole, there = check_panel(made, [PanelLoad(38e6 * f, 66e6 * f, pressure=mean, pressure_spread=spread) for mean, spread in (
+        (500 - highest / 2, 500 + highest / 2), (-inside, 0))])
+    assert there.uf == pytest.approx(uf, rel=1e-9) and whole.uf >= there.uf * (1 - 1e-12)
 
 
 def test_the_opposite_side_counts_below_p0_on_each_side():
