@@ -138,6 +138,8 @@ print(result.passed, result.uf, result.governing, result.clause, result.notes)
   9.1.1. The web limit (9.2) is also used for flat bars.
 - `checks` holds every usage factor by name, `CLAUSES` the clause of each name.
   Girders are not checked; `not_checked` says so.
+- The stress along a stiffener must not contain its own bending between its supports
+  under the pressure; RP-C201 adds that moment itself.
 - `check_panels` takes many panels with their load cases.
 
 ### Cylinder (DNV-RP-C202)

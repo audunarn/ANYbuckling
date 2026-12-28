@@ -23,8 +23,8 @@ Rules that are not in the standard. All are on the safe side, except that a free
 * The pressure on the next span, which shortens the buckling length (7.74), is taken as zero.
 * The standard has terms for sigma_x that varies over the width and sigma_y that varies over the length of a stiffener's
   span. For the variation in the other direction the most compressive and the most tensile end are both calculated,
-  and the places between them where the formulas jump. A close scan of 6000 random panels found none that passes although a
-  place inside it fails; where that place has a usage factor from 0.5 to 2, the result was at most 1.2 % lower.
+  and the places between them where the formulas jump. A close scan of 12000 random panels found none that passes although
+  a place inside it fails; where that place has a usage factor from 0.5 to 2, the result was at most 0.5 % lower.
 * The wider of the plates on the two sides of a stiffener is its spacing.
 * A pressure that changes sign within the panel acts on both sides, and no pressure is calculated too. One that only varies counts with its highest and its
   lowest value and just below p0 of (7.8), because the opposite side is also checked where it is below p0.
@@ -239,6 +239,10 @@ class PanelLoad:
 
     Each is the mean over the panel, or (mean, change over the length, change over the width) where it varies linearly.
     pressure_spread: the most that the pressure anywhere differs from that.
+
+    The stress along a stiffener must not contain its own bending between its supports under the pressure: the formulas add
+    that moment themselves (7.7), so it would count twice. Stresses from a finite element model with the stiffeners in it
+    do contain it. Bending from supports that move is not in the formulas and belongs in the stress.
     '''
     sigma_x: object = 0.0
     sigma_y: object = 0.0
@@ -414,13 +418,14 @@ def _places(value, own, other):
 
     The stress changes by value[own] from edge to edge and by value[other] along the edges, for which the standard has no
     term. The highest usage factor is at one of the ends or where the formulas jump: where the stress at an edge changes
-    sign, and where the ratio of the two stresses passes -2 (6.6), just before or just after. In between it can be about 1 % higher (see the top).
+    sign, and where the ratio of the two stresses passes -2 (6.6), just before or just after. In between it can be slightly higher (see the top).
     '''
     one, two = (value[0] + sign * value[own] / 2 for sign in (-1, 1))
     half, scale = abs(value[other]) / 2, sum(map(abs, value))
     shifts = [half, -half] if half else [0.0]
     jumps = (-one, -two, -(one + 2 * two) / 3, -(2 * one + two) / 3)
-    shifts += [jump + side * _CLOSE * scale for jump in jumps if abs(jump) < half for side in (1, -1)]
+    beside = [jump + side * _CLOSE * scale for jump in jumps for side in (1, -1)]
+    shifts += [shift for shift in beside if abs(shift) < half]      # also just inside an end where the formulas jump
     return [pair for shift in shifts for pair in _both(one + shift, two + shift, scale)]
 
 

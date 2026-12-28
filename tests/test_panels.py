@@ -494,6 +494,17 @@ def test_both_sides_of_a_jump_in_the_stress_ratio_count():
     assert whole.uf >= above.uf * (1 - 1e-6)
 
 
+@pytest.mark.parametrize('turned', [1, -1])
+@pytest.mark.parametrize('off', [-1e-6, 0, 1e-6])
+def test_a_jump_at_the_very_end_of_the_panel_counts(turned, off):
+    '''The stresses at the end are 52 MPa compression and 104 MPa tension: the ratio is -2 there, and just inside is worse.'''
+    made = panel(3.5, 0.55, 0.018, sides=('girder', 'girder'))
+    whole, inside = check_panel(made, [PanelLoad((mean * 1e6 + off, change * 1e6, turned * 156e6), 153e6, 77e6, 18e3) for mean, change in (
+        (-6.5, 39), (-25.8, 0))])
+    assert inside.uf == pytest.approx(1.003459, abs=1e-6)
+    assert whole.uf >= inside.uf
+
+
 def test_no_place_in_a_panel_is_worse_than_the_result():
     '''A close scan over the length, the width and the pressure, with every value at its own place in its range.'''
     rng = np.random.default_rng(5)
