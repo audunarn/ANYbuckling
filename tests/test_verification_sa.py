@@ -1720,3 +1720,12 @@ def test_v4_one_mode_with_buckling_at_yield(fy):
     slenderness = math.sqrt(4 * math.pi ** 2 * E / (12 * (1 - NU ** 2) * fy))
     result = solve(u3(800, 800, 800 / slenderness, fy=fy, sx=fy), **ONE_MODE)
     assert result.ultimate_usage_factor == pytest.approx(1, rel=1e-4)
+
+
+@pytest.mark.parametrize('ratio, slenderness', [(.3, 50), (.5, 60), (.9, 30)])
+def test_v3_wide_stiffened_panels_keep_the_basis_of_the_plain_slenderness(ratio, slenderness):
+    '''A low yield stress must not give a panel wider than long fewer half-waves: they converge slowly there.'''
+    config, stiffener = S.S3SolverConfig(), ('T-bar', 300, 12, 150, 20)
+    mild, reference, high = [s3(800, 800 / ratio, 800 / slenderness, stiffener, fy=fy, sy=100) for fy in (235, 355, 690)]
+    assert S.plate_mode_pairs(mild, config) == S.plate_mode_pairs(reference, config)
+    assert len(S.plate_mode_pairs(high, config)) > len(S.plate_mode_pairs(reference, config))

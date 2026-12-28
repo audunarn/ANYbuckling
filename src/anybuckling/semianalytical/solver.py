@@ -3757,7 +3757,7 @@ VERY_SLENDER_PLATE_RATIO = 140.0
 # was measured from 1 upwards.  Below, high pressure makes the basis converge
 # slowly.  Largest errors found at usage factors up to 2: 1.2 % at 0.5 (3.1 % in a
 # review of an earlier table), 5 % at 0.39 (6 % at 0.4 in that review) and 10.4 %
-# at 0.2; above 2 up to 27 % (at 0.3).
+# at 0.2; above 2 up to 21 %, found with an earlier table that was never finer.
 # Unstiffened plates are not marked: with uniform edge stresses a plate turned by
 # 90 degrees is the same problem with the same basis, and gives the same usage
 # factor.
@@ -3780,10 +3780,16 @@ def _short_side_slenderness(panel: S3PanelInput | U3PanelInput) -> float:
 
 
 def _basis_slenderness(panel: S3PanelInput | U3PanelInput) -> float:
-    """Return the short side / t of the plate of ``BASIS_REFERENCE_YIELD_STRAIN`` that needs the same basis."""
+    """Return the short side / t of the plate of ``BASIS_REFERENCE_YIELD_STRAIN`` that needs the same basis.
 
-    strain = panel.yield_stress_plate / panel.elastic_modulus
-    return _short_side_slenderness(panel) * math.sqrt(strain / BASIS_REFERENCE_YIELD_STRAIN)
+    Stiffened panels wider than long converge slowly, so a low yield strain
+    does not reduce their basis.
+    """
+
+    factor = math.sqrt(panel.yield_stress_plate / panel.elastic_modulus / BASIS_REFERENCE_YIELD_STRAIN)
+    if isinstance(panel, S3PanelInput) and panel.length < panel.width:
+        factor = max(factor, 1.0)
+    return _short_side_slenderness(panel) * factor
 
 
 def _merged_mode_tuple(configured: Sequence[int], count: int) -> tuple[int, ...]:
