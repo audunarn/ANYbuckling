@@ -71,6 +71,9 @@ area in the ultimate UF, as PULS does. This is a PULS convention without a
 mechanical derivation; `set_puls_parameters(sniped_stress_convention='mechanical')`
 uses the applied stresses. `'sniped stress convention'` in the result tells which
 one was used. The elastic buckling UF always uses the applied stresses.
+The eccentricity acts over the whole span, so the plate carries 1.3 to 2 times the
+mean axial stress. The ultimate UF includes buckling of the plate under that
+stress; the elastic buckling UF does not.
 
 The torsional buckling strength of stiffeners (RP-C201 sec. 7.5.2) uses
 `beta = 1.0`. The standard also allows eq. (7.35), which gives a higher strength,
