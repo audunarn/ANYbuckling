@@ -522,7 +522,7 @@ def _results(made, load, along, front, close):
                 if last <= 0 < first:
                     at = [last_below_p0(stresses, side, lowest, highest, number, first, last)]
                 else:
-                    at = [end for end, left in ((lowest, first), (highest, last)) if abs(left) <= close]
+                    at = [end for end, left in ((lowest, first), (highest, last)) if end > 0 and abs(left) <= close]
                 for pressure in at:
                     yield from next_to(pressure, stresses, side, lowest, highest)
 

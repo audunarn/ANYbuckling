@@ -514,6 +514,14 @@ def test_the_numbers_next_to_p0_count():
     assert narrow.uf >= there.uf
 
 
+@pytest.mark.parametrize('mean, spread, number', [(4e3, 0, 1), (4e3, 4e3, 2), (4e3, 3e3, 2), (0, 8e3, 4), (1e3, 8e3, 4), (0, 0, 1)])
+def test_a_panel_without_p0_is_calculated_a_few_times_only(monkeypatch, mean, spread, number):
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    result, = check_panel(panel(), [PanelLoad(10e6, pressure=mean, pressure_spread=spread)])
+    assert result.uf < .9 and len(calls) == number
+
+
 def test_the_opposite_side_counts_below_p0_on_each_side():
     '''p0 is 29.3 kPa. Just below it the other side also gets p0, with a web that the shear force has nearly used up.'''
     made = panel(5.0, 1.5, 0.022, sides=(stiffener(StiffenerSection('T', 0.13, 0.006, 0.12, 0.008), 1.5, (True, False)),) * 2)
