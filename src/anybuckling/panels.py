@@ -90,7 +90,7 @@ _ROUNDING = 8 * sys.float_info.epsilon
 _CLOSE_TO_P0 = 0.30         # of p0. It varies with the stresses, and coarse elements have moved it by 20 %
 _NEXT_TO_P0 = 1e-4          # of p0
 _CLOSE_TO_ZERO = 25e6       # Pa, tension across the plate: what 99 % of coarse meshes of two barges missed of it at most
-_LEAST = 1e3                # Pa, a compression or tension without any other effect
+_LEAST = 1.0                # Pa, a compression or tension without any other effect
 _THICKEST = 0.2             # of the shorter side of a plate
 _JUST_PASSES = 0.98                 # above this a passing result is calculated at more places
 _BETAS = ('1.0', 'eq. 7.35 (stocky plates)')
@@ -394,8 +394,13 @@ def _warned(result, limits):
         return result
     ends = list(dict.fromkeys(f'{p0 / 1e3:.4g}' for p0 in (min(higher)[0], max(higher)[0])))
     text = (f"the pressure is above p0, the limit of the standard (7.8), but close to it (about {' to '.join(ends)} kPa): below p0 the "
-            f'opposite side of the plate counts too, and the usage factor is up to {max(below for _p0, below in higher):.4g} and not {result.uf:.4g}')
+            f'opposite side of the plate counts too, and the usage factor is up to {_shown(max(below for _p0, below in higher))} and not {_shown(result.uf)}')
     return replace(result, warnings=(*result.warnings, text))
+
+
+def _shown(uf):
+    '''A usage factor in a text; one above 1 is not shown as 1.'''
+    return 'just above 1' if 1 < uf < 1.0005 else f'{uf:.4g}'
 
 
 def _warned_of_shear(panel, models, load, gamma_M, about, result):
@@ -413,16 +418,22 @@ def _warned_of_shear(panel, models, load, gamma_M, about, result):
         highest = mean + sum(map(abs, changes)) / 2
         if not -_CLOSE_TO_ZERO <= highest <= 0:
             continue
-        def use(stress):
-            there = _check(panel, models, replace(load, **{name: (mean - highest + stress, *changes)}), gamma_M, about, [])
-            return there.uf if there.status == 'calculated' else 0.0
-        least = use(_LEAST)
-        if least > worst * (1 + 10 * _NEXT_TO_P0) and least > use(-_LEAST) * (1 + 10 * _NEXT_TO_P0):      # the jump, not the lost tension
+
+        def buckling(stress):
+            '''Of the plate with this highest stress: pressure has a check of its own.'''
+            try:
+                there = replace(load, pressure=0.0, **{name: (mean - highest + stress, *changes)})
+            except PanelInputError:
+                return 0.0
+            return _check(panel, models, there, gamma_M, about, []).checks.get(PLATE, 0.0)
+
+        least = buckling(_LEAST)
+        if least > worst * (1 + 10 * _NEXT_TO_P0) and least > buckling(-_LEAST) * (1 + 10 * _NEXT_TO_P0):       # the jump, not the lost tension
             worst, tension = least, abs(highest)
     if worst == result.uf:
         return result
     text = (f"the stress across the plate is close to zero ({f'{tension / 1e6:.3g} MPa tension' if tension else 'no compression'}): with any "
-            f'compression the standard gives a lower shear resistance (6.19), and the usage factor is up to {worst:.4g} and not {result.uf:.4g}')
+            f'compression the standard gives a lower shear resistance (6.19), and the usage factor is up to {_shown(worst)} and not {_shown(result.uf)}')
     return replace(result, warnings=(*result.warnings, text))
 
 

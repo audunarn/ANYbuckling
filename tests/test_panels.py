@@ -775,11 +775,10 @@ def test_an_invalid_number_below_p0_gives_a_warning(monkeypatch):
     assert result.uf == before.uf and 'up to inf' in result.warnings[0]           # p0 is 203.708 kPa, just below it 203.686
 
 
-def in_shear(across, tau=60e6, along=0.0, length=5.0, width=2.0, turned=False, thickness=0.006, sides=('girder', 'girder')):
+def in_shear(across, tau=60e6, along=0.0, length=5.0, width=2.0, thickness=0.006, pressure=0.0):
     '''A thin plate alone in shear, with this stress in its short direction.'''
-    made = Panel(*((width, length) if turned else (length, width)), thickness, ('girder', 'girder'), sides, 210e9, 0.3, 355e6)
-    x, y = (across, along) if turned else (along, across)
-    return check_panel(made, [PanelLoad(sigma_x=x, sigma_y=y, tau_xy=tau)])[0]
+    made = Panel(length, width, thickness, ('girder', 'girder'), ('girder', 'girder'), 210e9, 0.3, 355e6)
+    return check_panel(made, [PanelLoad(sigma_x=along, sigma_y=across, tau_xy=tau, pressure=pressure)])[0]
 
 
 def test_the_jump_of_the_shear_resistance_has_a_warning_with_the_result_on_the_other_side():
@@ -834,3 +833,36 @@ def test_the_shear_warning_with_stresses_that_vary(seed):
     assert compression.uf > 2 * tension.uf
     warning, = tension.warnings
     assert '(6.19)' in warning and float(warning.split('up to ')[1].split()[0]) == pytest.approx(compression.uf, rel=1e-3)
+
+
+def test_the_shear_warning_stops_no_calculation():
+    '''The stress on the other side of zero can be beyond what a panel takes.'''
+    assert in_shear((-1e12, 1e12, 999999999000), tau=1e12).uf == pytest.approx(805569507.5)
+
+
+def test_pressure_gives_no_shear_warning():
+    '''Its own check rises steeply where the stress along the plate is close to yield; the shear resistances are equal here.'''
+    assert not in_shear(0.0, tau=50e6, along=-344269600.0, length=2.0, width=1.0, thickness=0.024, pressure=500.0).warnings
+
+
+def test_pressure_hides_no_shear_warning():
+    warning, = in_shear(0.0, tau=50e6, along=344272100.0, pressure=28.0).warnings
+    assert 'up to 99.86 and not 82.83' in warning
+
+
+def test_a_warning_does_not_round_a_fail_to_a_pass():
+    assert 1 < in_shear(1e3, tau=8978000.0).uf < 1.0001
+    warning, = in_shear(0.0, tau=8978000.0).warnings
+    assert 'up to just above 1 and not' in warning
+
+
+def test_the_shear_warning_costs_two_calculations_without_pressure(monkeypatch):
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    counts = []
+    for window in (-1.0, panels._CLOSE_TO_ZERO):
+        monkeypatch.setattr(panels, '_CLOSE_TO_ZERO', window)
+        calls.clear()
+        in_shear((-20e6, 12e6, 9e6), pressure=(1000.0, 3000.0, 0.0))
+        counts.append(len(calls))
+    assert counts[1] - counts[0] <= 8 and counts[0] >= 8
