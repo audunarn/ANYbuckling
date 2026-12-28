@@ -470,7 +470,7 @@ def test_a_pressure_just_above_p0_has_a_warning_with_the_result_below_it(turned)
     below, above, more, varies, far, across = check_panel(made, [load(203e3), load(204e3), load(222e3), load(215e3, 10e3), load(270e3), load(210e3, 10e3)])
     for result in (above, more, varies):
         warning, = result.warnings
-        assert '(7.8)' in warning and 'usage factor is up to 1.009' in warning and '204 kPa' in warning
+        assert '(7.8)' in warning and 'usage factor is up to 1.009' in warning and 'above 203.7 kPa' in warning
         assert result.uf < 1 < below.uf == pytest.approx(1.0093, abs=1e-3)
     assert not below.warnings and not far.warnings and not across.warnings         # below it, 33 % above it, on both sides of it
 
@@ -484,13 +484,23 @@ def back_face(sigma_x=38e6, other=1.2, **load):
 def test_a_small_rise_below_p0_has_a_warning_too():
     result = back_face(23e6, pressure=215e3)
     warning, = result.warnings
-    assert result.uf == pytest.approx(.7924, abs=1e-3) and 'usage factor is up to 0.797' in warning and '203 kPa' in warning
+    assert result.uf == pytest.approx(.7924, abs=1e-3) and 'usage factor is up to 0.797' in warning and '203.' in warning
+
+
+def test_a_rise_below_01_percent_has_no_warning():
+    result = back_face(22.4e6, pressure=212.25e3)                       # 0.787549, and 0.787996 below p0
+    assert result.uf == pytest.approx(.787549, abs=1e-5) and not result.warnings
+
+
+def test_the_limit_in_a_warning_is_not_above_the_pressure():
+    warning, = back_face(pressure=203.709e3).warnings                   # p0 is 203.7082 kPa
+    assert 'above 203.7 kPa' in warning
 
 
 def test_the_warning_names_every_p0_that_is_close():
     """With 1.24 m beside one stiffener p0 is 198.8 kPa there, and the usage factor below it is higher."""
     warning, = back_face(other=1.24, pressure=215e3).warnings
-    assert '199 to 204 kPa' in warning and 'up to 1.026' in warning
+    assert '198.7 to 203.7 kPa' in warning and 'up to 1.026' in warning
 
 
 def test_the_warning_ends_30_percent_above_p0():

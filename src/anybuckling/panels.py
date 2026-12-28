@@ -385,13 +385,19 @@ def _warned(result, limits):
     '''
     if result.status != 'calculated':
         return result
-    higher = [(p0, below) for p0, below, above in limits if below > max(result.uf * (1 + _CLOSE), above * (1 + 10 * _NEXT_TO_P0))]
+    higher = [(p0, below) for p0, below, above in limits if below > max(result.uf, above) * (1 + 10 * _NEXT_TO_P0)]
     if not higher:
         return result
-    ends = list(dict.fromkeys(f'{p0 / 1e3:.3g}' for p0 in (min(higher)[0], max(higher)[0])))
+    ends = list(dict.fromkeys(f'{_rounded_down(p0 / 1e3):g}' for p0 in (min(higher)[0], max(higher)[0])))
     text = (f"the pressure is close above {' to '.join(ends)} kPa, the limit p0 of the standard (7.8): below it the opposite side of "
             f'the plate counts too, and the usage factor is up to {max(below for _p0, below in higher):.3f} and not {result.uf:.3f}')
     return replace(result, warnings=(*result.warnings, text))
+
+
+def _rounded_down(value):
+    '''To four digits, so that a limit below a pressure is not shown above it.'''
+    unit = 10.0 ** (math.floor(math.log10(value)) - 3)
+    return math.floor(value / unit) * unit
 
 
 def check_panels(panels, loads, **options):
