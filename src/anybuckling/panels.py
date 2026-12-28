@@ -478,12 +478,13 @@ def _results(made, load, along, front, close):
         return [p0 - made._FlatStructure._lat_press * made._FlatStructure._lat_load_factor for p0 in made._FlatStructure.pressures_p0]
 
     def below_p0(stresses, side, lowest, highest, number, over, under):
-        '''The results at the last pressure below its own p0, down to the next number that a computer has.
+        '''The results at the last pressures below their own p0, to the last number that a computer has.
 
         p0 varies a little with the pressure, so it is searched for: along the line between two pressures on either side of it, and
-        then by halves. More than one p0 between them needs stresses far above yield.
+        then by halves. More than one p0 between them needs stresses far above yield. The numbers next to it count as well, because
+        rounding can put them on the other side of p0 or of another limit.
         '''
-        results = None
+        ends = lowest, highest
         for step in range(200):
             middle = lowest + (highest - lowest) * (over / (over - under) if step < 6 else .5)
             if step < 6:
@@ -492,13 +493,17 @@ def _results(made, load, along, front, close):
                 if step < 6:
                     continue
                 break
-            found = calculated(stresses, middle, side)
+            calculated(stresses, middle, side)
             left = above()[number]
             if left > 0:
-                lowest, over, results = middle, left, found
+                lowest, over = middle, left
             else:
                 highest, under = middle, left
-        return results or calculated(stresses, lowest, side)
+        near = [lowest]
+        for _ in range(8):
+            near = [math.nextafter(near[0], ends[0]), *near, math.nextafter(near[-1], ends[1])]
+        for pressure in dict.fromkeys(near):
+            yield calculated(stresses, pressure, side)
 
     pressures = _pressures(load, front)
     for stresses in _stresses(load, along, close):
@@ -512,7 +517,7 @@ def _results(made, load, along, front, close):
             # The side opposite to the pressure counts below p0 of (7.8) only, and most just below it: the web is weakest there.
             for number, (first, last) in enumerate(zip(above(), under)):
                 if last <= 0 < first:
-                    yield below_p0(stresses, side, lowest, highest, number, first, last)
+                    yield from below_p0(stresses, side, lowest, highest, number, first, last)
 
 
 def _check(panel, models, load, gamma_M, about, close=False):

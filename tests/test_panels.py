@@ -477,7 +477,7 @@ def test_each_p0_is_calculated_from_just_below(monkeypatch):
     assert both and max(abs(p0[0] / p0[1] - 1) for _pressure, p0 in both) > 0.01
     for number in (0, 1):
         assert any(0 < p0[number] - pressure <= 1e-8 * pressure for pressure, p0 in both), number
-    assert len(seen) < 100
+    assert len(seen) < 200
 
 
 def test_the_search_for_p0_ends_between_nearly_equal_pressures(monkeypatch):
@@ -487,7 +487,7 @@ def test_the_search_for_p0_ends_between_nearly_equal_pressures(monkeypatch):
     made = Panel(7.103160198101611, 1.8719115051549422, .013471793993505586, ('girder', 'girder'), (side, side), 210e9, .3, 355e6)
     low, high = 51799.67707674529, 51799.677092285194
     result, = check_panel(made, [PanelLoad(0, 48860304.68013389, pressure=(low + high) / 2, pressure_spread=(high - low) / 2)])
-    assert result.uf == pytest.approx(4.574897653878209, rel=1e-7) and len(calls) <= 60
+    assert result.uf == pytest.approx(4.574897653878209, rel=1e-7) and len(calls) <= 80
 
 
 @pytest.mark.parametrize('web, f, highest, inside, uf', [
@@ -499,6 +499,16 @@ def test_the_last_pressure_below_p0_counts(web, f, highest, inside, uf):
     whole, there = check_panel(made, [PanelLoad(38e6 * f, 66e6 * f, pressure=mean, pressure_spread=spread) for mean, spread in (
         (500 - highest / 2, 500 + highest / 2), (-inside, 0))])
     assert there.uf == pytest.approx(uf, rel=1e-9) and whole.uf >= there.uf * (1 - 1e-12)
+
+
+def test_the_numbers_next_to_p0_count():
+    '''The rounding of p0 itself: the pressure reaches it, and with the next number that a computer has it is below p0 again.'''
+    side = EdgeStiffener(StiffenerSection('T', .2659045386762091, .011900027784940842, .5379131633859582, .028991196675686847),
+                         1.2005757010758595, (False, False))
+    made = Panel(3.31895911854301, 1.2005757010758595, .014889715926561058, ('girder', 'girder'), (side, side), 210e9, .3, 460e6)
+    whole, there = check_panel(made, [PanelLoad(37.98478469142926e6, 65.96734921932652e6, pressure=mean, pressure_spread=spread)
+                                      for mean, spread in ((-101500, 102500), (-203387.5567010801, 0))])
+    assert there.uf > 1.002 and whole.uf >= there.uf
 
 
 def test_the_opposite_side_counts_below_p0_on_each_side():
