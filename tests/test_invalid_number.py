@@ -1,0 +1,102 @@
+'''An invalid number in one usage factor must not disappear when the largest of several is reported.'''
+import math
+
+import pytest
+
+from anybuckling import FlatStru
+from anybuckling.panels import EdgeStiffener, Panel, PanelLoad, StiffenerSection, check_panel
+from anybuckling.prescriptive import plates
+
+NAN, INF = math.nan, math.inf
+
+
+def flat(domain='Flat plate, stiffened', support='Continuous', **stresses):
+    made = FlatStru(domain)
+    made.set_material(355, 210000, 1.15, 0.3)
+    made.set_plate_geometry(700, 12, 3000)
+    if 'unstiffened' not in domain:
+        made.set_stiffener(200, 8, 100, 10, 'T')
+    if 'girder' in domain:
+        made.set_girder(500, 10, 200, 15, 'T', spacing=3000, span=9000)
+    made.set_stresses(**{**dict(pressure=0.01, sigma_x1=60, sigma_x2=-60, sigma_y1=20, sigma_y2=20, tau_xy=5), **stresses})
+    made.set_buckling_parameters(stiffener_support=support, girder_support=support)
+    return made
+
+
+@pytest.mark.parametrize('values, largest', [
+    ([1.0, 2.0], 2.0), ([NAN, 2.0], NAN), ([2.0, NAN], NAN), ([1.0, NAN, 3.0], NAN), ([INF, NAN], NAN), ([0, INF], INF), ([0, -1.0], 0)])
+def test_the_largest_of_several_keeps_an_invalid_number(values, largest):
+    for given in (values, iter(values)):
+        found = plates._largest(given)
+        assert math.isnan(found) if math.isnan(largest) else found == largest
+
+
+def spoiled(function, call, key):
+    '''The function, with an invalid number under key in one of its calls (0 is the first).'''
+    calls = []
+
+    def wrapped(*args, **options):
+        result = function(*args, **options)
+        if len(calls) == call:
+            result[key] = NAN
+        calls.append(key)
+        return result
+    return wrapped
+
+
+@pytest.mark.parametrize('call', [0, 1])
+@pytest.mark.parametrize('method, domain, support, key, part, name', [
+    ('stiffened_panel', 'Flat plate, stiffened', 'Continuous', 'UF Plate side', 'Stiffener', 'Overpressure plate side'),
+    ('stiffened_panel', 'Flat plate, stiffened', 'Continuous', 'UF Stiffener side', 'Stiffener', 'Overpressure stiffener side'),
+    ('stiffened_panel', 'Flat plate, stiffened', 'Continuous', 'UF Plate resistance', 'Stiffener', 'Resistance between stiffeners'),
+    ('stiffened_panel', 'Flat plate, stiffened', 'Continuous', 'UF Shear force', 'Stiffener', 'Shear capacity'),
+    ('stiffened_panel', 'Flat plate, stiffened', 'Sniped', 'UF sniped end plate', 'Local buckling', 'Sniped end plate yield'),
+    ('girder', 'Flat plate, stiffened with girder', 'Continuous', 'UF Cont. plate side', 'Girder', 'Overpressure plate side')])
+def test_both_stress_sides_count(monkeypatch, call, method, domain, support, key, part, name):
+    made = flat(domain, support)
+    assert math.isfinite(made.get_buckling_results()[part][name])
+    monkeypatch.setattr(made._FlatStructure, method, spoiled(getattr(made._FlatStructure, method), call, key))
+    assert math.isnan(made.get_buckling_results()[part][name])
+
+
+@pytest.mark.parametrize('key', ['UF Pnt. 5  Lateral loaded plates', 'UF sjsd', 'UF membrane yield', 'UF Longitudinal stress',
+                                 'UF transverse stresses', 'UF Shear stresses', 'UF Combined stresses'])
+def test_every_check_of_the_plate_counts(monkeypatch, key):
+    made = flat('Flat plate, unstiffened')
+    assert math.isfinite(made.get_buckling_results()['Plate']['Plate buckling'])
+    monkeypatch.setattr(made._FlatStructure, 'unstiffened_plate_buckling', spoiled(made._FlatStructure.unstiffened_plate_buckling, 0, key))
+    assert math.isnan(made.get_buckling_results()['Plate']['Plate buckling'])
+
+
+@pytest.mark.parametrize('place', range(4))
+@pytest.mark.parametrize('force', [-1.0, 1.0])
+def test_every_interaction_equation_counts(place, force):
+    def equations(z):
+        values = [0.5 + 0.1 * z, 0.6 - 0.1 * z, 0.3, 0.2]
+        values[place] = NAN
+        return values
+    assert math.isnan(plates._z_star_usage(equations, force, -1.0, 1.0))
+
+
+@pytest.mark.parametrize('moment', [-1.0, 1.0])
+def test_the_section_in_tension_counts(moment):
+    for given in ((NAN, moment, 2.0, 2.0, 2.0), (0.5, moment, NAN, NAN, 2.0), (0.5, moment, 2.0, 2.0, NAN)):
+        assert math.isnan(plates._tension_section_usage(*given))
+
+
+def test_a_panel_with_an_invalid_number_is_refused(monkeypatch):
+    side = EdgeStiffener(StiffenerSection('T', 0.2, 0.008, 0.1, 0.01), 0.7, (True, True))
+    panel, load = Panel(3.0, 0.7, 0.012, ('girder', 'girder'), (side, side), 210e9, 0.3, 355e6), PanelLoad((0, 0, 120e6), 20e6)
+    assert check_panel(panel, [load])[0].status == 'calculated'
+    calculate = plates.AllStructure.stiffened_panel
+    seen = []
+
+    def second_side_invalid(self, *args, **options):
+        result = calculate(self, *args, **options)
+        if len(seen) % 2:
+            result['UF Plate side'] = NAN
+        seen.append(None)
+        return result
+    monkeypatch.setattr(plates.AllStructure, 'stiffened_panel', second_side_invalid)
+    result, = check_panel(panel, [load])
+    assert result.status == 'refused' and result.uf is None and [item.code for item in result.refusals] == ['no-valid-number']

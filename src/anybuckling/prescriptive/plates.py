@@ -13,6 +13,12 @@ import numpy as np
 
 from anybuckling.helpers import STOCKY_PLATE_BETA
 
+def _largest(values):
+    '''The largest of several usage factors. An invalid number counts: max() would drop it, and the member could pass.'''
+    values = list(values)
+    return math.nan if any(value != value for value in values) else max(values)
+
+
 def _tension_section_usage(axial_ratio, moment, flange_compression_resistance, flange_tension_resistance,
                            plate_resistance):
     '''Usage of one section of eq. (7.50)-(7.64) when the axial force is tensile (u not included).
@@ -29,8 +35,8 @@ def _tension_section_usage(axial_ratio, moment, flange_compression_resistance, f
     :return: the larger of the usage of the two extreme fibres; not less than |N_Sd| / N_Rd
     '''
     if moment >= 0:
-        return max(axial_ratio + moment / flange_compression_resistance, -axial_ratio + moment / plate_resistance)
-    return max(-axial_ratio - moment / flange_tension_resistance, axial_ratio - moment / plate_resistance)
+        return _largest([axial_ratio + moment / flange_compression_resistance, -axial_ratio + moment / plate_resistance])
+    return _largest([-axial_ratio - moment / flange_tension_resistance, axial_ratio - moment / plate_resistance])
 
 
 def _least_maximum(values, lowest, highest):
@@ -45,14 +51,14 @@ def _least_maximum(values, lowest, highest):
         difference_first, difference_last = a_first - b_first, a_last - b_last
         if (difference_first < 0 < difference_last) or (difference_last < 0 < difference_first):
             points.append(difference_first / (difference_first - difference_last))
-    return min(max(values(lowest + point * (highest - lowest))) for point in points)
+    return min(_largest(values(lowest + point * (highest - lowest))) for point in points)
 
 
 def _z_star_usage(equations, axial_force, lowest, highest):
     '''Usage of a continuous member with the z* of 7.7.1. equations(z*) returns the interaction values, linear in
     z* when the axial force is compressive; z* is then chosen so that the largest of them is at its minimum.'''
     if axial_force < 0:
-        return max(equations(0.0))
+        return _largest(equations(0.0))
     return _least_maximum(equations, lowest, highest)
 
 
@@ -1700,10 +1706,10 @@ class AllStructure():
                         'Local buckling': 0}
 
         unstf_pl = self.unstiffened_plate_buckling(optimizing = optimizing)
-        up_buckling = max([unstf_pl['UF Pnt. 5  Lateral loaded plates'], unstf_pl['UF sjsd'],
+        up_buckling = _largest([unstf_pl['UF Pnt. 5  Lateral loaded plates'], unstf_pl['UF sjsd'],
                            unstf_pl['UF membrane yield'],
-                           max([unstf_pl['UF Longitudinal stress'],  unstf_pl['UF transverse stresses'],
-                                unstf_pl['UF Shear stresses'], unstf_pl['UF Combined stresses']])
+                           _largest([unstf_pl['UF Longitudinal stress'],  unstf_pl['UF transverse stresses'],
+                                     unstf_pl['UF Shear stresses'], unstf_pl['UF Combined stresses']])
                            if all([self._Girder is None, self._Stiffener is None]) else 0])
         if optimizing and up_buckling > 1:
             return_dummy['Plate']['Plate buckling'] = up_buckling
@@ -1749,13 +1755,13 @@ class AllStructure():
                                    girder['UF shear force']))
 
         stf_buckling_pl_side, stf_buckling_stf_side, stf_plate_resistance, stf_shear_capacity = \
-            [max(ufs) for ufs in zip(*stiffener_ufs)] if stiffener_ufs else (0, 0, 0, 0)
+            [_largest(ufs) for ufs in zip(*stiffener_ufs)] if stiffener_ufs else (0, 0, 0, 0)
         girder_buckling_pl_side, girder_buckling_girder_side, girder_shear_capacity = \
-            [max(ufs) for ufs in zip(*girder_ufs)] if girder_ufs else (0, 0, 0)
+            [_largest(ufs) for ufs in zip(*girder_ufs)] if girder_ufs else (0, 0, 0)
 
         # Kept with 'Local buckling', which consumers leave out when they take the largest usage factor
         if sniped_end_ufs and not optimizing:
-            local_buckling['Sniped end plate yield'] = max(sniped_end_ufs)
+            local_buckling['Sniped end plate yield'] = _largest(sniped_end_ufs)
 
         if self._Stiffener is not None and not optimizing:
             local_buckling['Torsional buckling beta'] = beta_used
@@ -1899,7 +1905,7 @@ class AllStructure():
 
         # Membrane yield, sigma_j,Sd <= f_y/gamma_M, with the signed stresses at the panel edges. sysd of
         # sec. 6.8 is a stress for the buckling check and can hide a tensile (or higher compressive) end.
-        unstf_pl_data['UF membrane yield'] = max(
+        unstf_pl_data['UF membrane yield'] = _largest(
             math.sqrt(sx**2 + sy**2 - sx*sy + 3*tsd**2) for sx in (sig_x1, sig_x2) for sy in (sig_y1, sig_y2)
         )/fy*gammaM
 
@@ -2189,7 +2195,7 @@ class AllStructure():
         # separate yield check (owner decision 2026-12-27) and not part of any of its usage factors.
         if self._stf_end_support != 'Continuous' and s*t > 0:
             sx_plate = NSd/(s*t)
-            stf_pl_data['UF sniped end plate'] = max(
+            stf_pl_data['UF sniped end plate'] = _largest(
                 math.sqrt(sx_plate**2 + sy**2 - sx_plate*sy + 3*tsd**2) for sy in (sig_y1, sig_y2))/fy*gammaM
 
         #7.4  Resistance of plate between stiffeners
@@ -2200,7 +2206,7 @@ class AllStructure():
             uf_sy_7_19 = sysd/syrd_unstf if syrd_unstf > 0 else math.inf
         else:
             uf_sy_7_19 = 0
-        uf_stf_panel_res_bet_plate = max([uf_sy_7_19, tsd/tsd_7_4])
+        uf_stf_panel_res_bet_plate = _largest([uf_sy_7_19, tsd/tsd_7_4])
         stf_pl_data['UF Plate resistance'] = uf_stf_panel_res_bet_plate
         if optimizing and uf_stf_panel_res_bet_plate > 1:
             return ['UF Plate resistance', uf_stf_panel_res_bet_plate]
@@ -2361,7 +2367,7 @@ class AllStructure():
             stf_pl_data['UF Plate side'] = 0
             uf_7_58 = NSd/NksRd-2*NSd/NRd +((qsd_plate_side*math.pow(l,2)/8)+NSd*zstar)/(MstRd*(1-NSd/Ne))+u
             uf_7_59 = NSd/NkpRd+((qsd_plate_side*math.pow(l,2)/8)+NSd*zstar)/(MpRd*(1-NSd/Ne))+u
-            uf_max_simp_pl = max([uf_7_58, uf_7_59])
+            uf_max_simp_pl = _largest([uf_7_58, uf_7_59])
             stf_pl_data['UF simply supported plate side'] = uf_max_simp_pl
 
             #Lateral pressure on stiffener side:
@@ -2373,7 +2379,7 @@ class AllStructure():
             uf_7_62 = NSd/NksRd-2*NSd/NRd+(NSd*zstar-(qsd_stf_side*math.pow(l,2)/8))/(MstRd*(1-NSd/Ne))+u
             uf_7_63 = NSd/NkpRd+(NSd*zstar-(qsd_stf_side*math.pow(l,2)/8))/(MpRd*(1-NSd/Ne))+u
 
-            uf_max_simp_stf = max([0,uf_7_62,uf_7_63]) if not test_qsd_l else max([0,uf_7_60,uf_7_61])
+            uf_max_simp_stf = _largest([0,uf_7_62,uf_7_63]) if not test_qsd_l else _largest([0,uf_7_60,uf_7_61])
             stf_pl_data['UF simply supported stf side'] = uf_max_simp_stf
 
             if NSd < 0:
@@ -2710,7 +2716,7 @@ class AllStructure():
             uf_7_58 = NySd/NksRd-2*NySd/NRd +((qSd_plate_side*math.pow(Lg, 2)/8)+NySd*zstar)/(MstRd*(1-NySd/NE))+u
             uf_7_59 = NySd/NkpRd+((qSd_plate_side*math.pow(Lg, 2)/8)+NySd*zstar)/(MpRd*(1-NySd/NE))+u
 
-            max_uf_simp_plate = max([0,uf_7_58,uf_7_59])
+            max_uf_simp_plate = _largest([0,uf_7_58,uf_7_59])
             girder_data['UF Simplified plate side'] = max_uf_simp_plate
 
             #Lateral pressure on girder side:
@@ -2722,7 +2728,7 @@ class AllStructure():
             uf_7_62 = NySd/NksRd-2*NySd/NRd+(NySd*zstar-(qSd_girder_side*math.pow(Lg, 2)/8))/(MstRd*(1-NySd/NE))+u
             uf_7_63 = NySd/NkpRd+(NySd*zstar-(qSd_girder_side*math.pow(Lg, 2)/8))/(MpRd*(1-NySd/NE))+u
 
-            max_uf_simp_stiffener = max([0,uf_7_62,uf_7_63]) if CHK_qSd_NSd else max([0,uf_7_60,uf_7_61])
+            max_uf_simp_stiffener = _largest([0,uf_7_62,uf_7_63]) if CHK_qSd_NSd else _largest([0,uf_7_60,uf_7_61])
             girder_data['UF Simplified girder side'] = max_uf_simp_stiffener
 
             if NySd < 0:
