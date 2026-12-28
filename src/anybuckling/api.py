@@ -186,13 +186,14 @@ class FlatStru():
         '''
         solver = _semi_analytical
         try:
+            config = solver.anystructure_solver_config(self._FlatStructure)
             solved_ends = []
             for label, panel in solver.anystructure_panel_inputs(self._FlatStructure, self._design_pressure_kpa()):
                 yields = {name: getattr(panel, name) / mat_fac
                           for name in ('yield_stress_plate', 'yield_stress_stiffener') if hasattr(panel, name)}
                 panel = replace(panel, **yields)
                 solve = solver.solve_s3_panel if isinstance(panel, solver.S3PanelInput) else solver.solve_u3_panel
-                solved_ends.append((label, panel, solve(panel, solver.S3SolverConfig())))
+                solved_ends.append((label, panel, solve(panel, config)))
             solved = solver._anystructure_envelope_result(solved_ends)
         except Exception as err:
             return float("inf"), float("inf"), str(err)
@@ -254,6 +255,7 @@ class FlatStru():
         diagnostics = result.get("result", {}).get("diagnostics", {})
         buckling_diagnostics = diagnostics.get("buckling", {}) if isinstance(diagnostics, dict) else {}
         strength_diagnostics = diagnostics.get("buckling_strength", {}) if isinstance(diagnostics, dict) else {}
+        sniped_convention = (diagnostics.get("sniped_stress_convention") if isinstance(diagnostics, dict) else None) or {}
         api_result = {
             "method": "SemiAnalytical S3/U3",
             "buckling UF": buckling_uf,
@@ -276,6 +278,7 @@ class FlatStru():
             "critical failure family": buckling_diagnostics.get("critical_failure_family", ""),
             "elastic buckling UF raw": strength_diagnostics.get("elastic_usage_factor", None),
             "ultimate control UF raw": strength_diagnostics.get("ultimate_usage_factor", None),
+            "sniped stress convention": sniped_convention.get("convention", None),
         }
         api_result["selected UF"] = self._selected_buckling_uf(api_result)
         plate_pressure_uf = self._plate_lateral_pressure_uf()
@@ -538,13 +541,18 @@ class FlatStru():
         self._copy_plate_inputs(self._FlatStructure.Girder)
 
     def set_puls_parameters(self, sp_or_up: str = KEEP, puls_boundary: str = KEEP,
-                            stiffener_end: str = KEEP, up_boundary: str = KEEP):
+                            stiffener_end: str = KEEP, up_boundary: str = KEEP,
+                            sniped_stress_convention: str = KEEP):
         """
         Set the PULS-style panel metadata used by the SemiAnalytical buckling method.
 
         An omitted parameter keeps its value from an earlier call. First use: sp_or_up from the calculation domain
         (also restored by an explicit None), puls_boundary 'Int', stiffener_end 'Continuous', up_boundary 'SSSS'.
         stiffener_end applies to the SemiAnalytical method only.
+
+        sniped_stress_convention, for sniped stiffeners: 'puls' (default, also restored by an explicit None)
+        multiplies transverse stress and shear by total area / plate area in the ultimate capacity. PULS does this;
+        it has no mechanical derivation. 'mechanical' uses the applied stresses.
         """
         fields = {}
         if sp_or_up is not KEEP:
@@ -563,6 +571,11 @@ class FlatStru():
             assert len(up_boundary) == 4 and set(up_boundary).issubset({"S", "C"}), \
                 "up_boundary must contain four S/C support letters, for example 'SSSS' or 'SCSC'"
             fields['_puls_up_boundary'] = up_boundary
+        if sniped_stress_convention is not KEEP:
+            convention = 'puls' if sniped_stress_convention is None else str(sniped_stress_convention).strip().lower()
+            api_helpers.assert_choice(convention, _semi_analytical.SNIPED_STRESS_CONVENTIONS,
+                                      'sniped_stress_convention')
+            fields['_puls_sniped_stress_convention'] = convention
 
         for field_name, value in fields.items():
             self._set_puls_field(field_name, value)

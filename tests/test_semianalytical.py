@@ -49,7 +49,11 @@ def test_solve_s3_panel():
     # (ceil(2 a/b) + 1, review S1) and the global cross-rigidity
     # H = D + G I_t / (2 s) (review S5; the Huber form sqrt(D11 D22) gave 1.090471957072501).
     # The fixed m <= 3 basis with Huber H gave the unconservative 0.9465671231264069.
-    assert result.ultimate_usage_factor == pytest.approx(1.1431898345126301, rel=1e-6)
+    # Verification 2026-12-27: 1.1431898345126301 before the failure load was located
+    # inside the last load step (F6).
+    # Review round 4 (item 2): was 1.1402006 with m = 1..11, n = 1, 2; b / t = 57 has 27 x 6 half-waves now.
+    # 1.140184 with 34 x 10, independent equilibrium and yield check with them 1.140206.
+    assert result.ultimate_usage_factor == pytest.approx(1.1401842, rel=1e-6)
 
 
 def test_solve_u3_panel():
@@ -63,7 +67,9 @@ def test_solve_u3_panel():
     # First-yield ultimate capacity with the m = 1..11 basis (ceil(2 a/b) + 1,
     # review S1); m <= 16 gives 1.1483.  The fixed m <= 3 basis gave the
     # unconservative 0.9166210069632023 and m <= 6 gave 1.067753466419739.
-    assert result.ultimate_usage_factor == pytest.approx(1.1475980366424265, rel=1e-6)
+    # Review round 4 (item 2): was 1.1470649; b / t = 57 has 27 x 6 half-waves now.
+    # 1.147011 with 34 x 10, independent equilibrium and yield check with them 1.147044.
+    assert result.ultimate_usage_factor == pytest.approx(1.1470122, rel=1e-6)
 
 
 def test_original_parity_with_fixed_mode_basis():
@@ -76,9 +82,9 @@ def test_original_parity_with_fixed_mode_basis():
     u3 = solve_u3_panel(row_to_u3_input(U3_ROW), fixed)
 
     assert s3.buckling_usage_factor == pytest.approx(1.445366740628527, rel=1e-6)
-    assert s3.ultimate_usage_factor == pytest.approx(1.0476162523280277, rel=1e-6)
+    assert s3.ultimate_usage_factor == pytest.approx(1.0461454, rel=1e-6)
     assert u3.buckling_usage_factor == pytest.approx(1.5899034146913802, rel=1e-6)
-    assert u3.ultimate_usage_factor == pytest.approx(0.9166210069632023, rel=1e-6)
+    assert u3.ultimate_usage_factor == pytest.approx(0.9165832, rel=1e-6)
 
 
 def test_invalid_input_reported_not_raised():
