@@ -3731,7 +3731,8 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 # 1 to 6, b / t 15 to 140, yield stress 235 to 690, E 190000 to 210000, axial and
 # transverse stress of both signs, shear, pressure up to 1.5 times the plastic
 # capacity of the plate strip (``MEASURED_PRESSURE_RATIO``), usage factor 0.5 to
-# 2.  Above 1 MPa only a short search was made (at most 0.3 % below).
+# 2, Poisson's ratio 0.3 (1.0 % below was found at 0).  Above 1 MPa only a short
+# search was made (largest error known 0.7 %).
 # - the usage factor is at most 0.9 % below the one of the finer basis.  The
 #   largest errors are just below a row, most of them with high pressure.
 # - from one row to the next it changes by at most 0.9 %.
