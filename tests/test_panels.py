@@ -3,6 +3,7 @@ import dataclasses
 import itertools
 import math
 
+import numpy as np
 import pytest
 
 from anybuckling import FlatStru
@@ -349,7 +350,7 @@ def test_input_cannot_be_changed_afterwards():
 # --- review findings ---------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize('mean, change, spread', [(0.0045e6, 0.001e6, 0.004e6), (0.3e6 - 0.2e6, 0.2e6, 0.0), (-0.0045e6, 0.001e6, 0.004e6)])
-@pytest.mark.parametrize('noise', [-1e-13, 0.0, 1e-13])
+@pytest.mark.parametrize('noise', [-2e-16, 0.0, 2e-16])
 def test_a_pressure_that_just_reaches_zero_acts_on_both_sides(mean, change, spread, noise):
     made = panel(6.0, sides=(stiffener(face='back'),) * 2)
     result, = check_panel(made, [PanelLoad(55e6, pressure=(mean * (1 + noise), change, 0), pressure_spread=spread)])
@@ -358,9 +359,9 @@ def test_a_pressure_that_just_reaches_zero_acts_on_both_sides(mean, change, spre
         assert result.uf == pytest.approx(1.0019318843242138, rel=1e-9)
 
 
-@pytest.mark.parametrize('noise', [-1e-14, 0.0, 1e-14])
+@pytest.mark.parametrize('noise', [-2e-16, 0.0, 2e-16])
 def test_an_end_without_stress_next_to_tension(noise):
-    '''FlatStru takes the resistance for compression when one end is exactly zero, and the usage factor jumps there.'''
+    '''FlatStru has a value of its own where one end is exactly zero (0.5 here).'''
     plate = panel(3.0, 2.0, sides=('plate',) * 2)
     result, = check_panel(plate, [PanelLoad(0, (-20.7e6 * (1 + noise), 40.2e6, 1.2e6))])
     beside, = check_panel(plate, [PanelLoad(0, (-20.8e6, 40.2e6, 1.2e6))])
@@ -369,7 +370,7 @@ def test_an_end_without_stress_next_to_tension(noise):
     assert turned.uf < 0.15
 
 
-@pytest.mark.parametrize('noise', [-1e-14, 0.0, 1e-14])
+@pytest.mark.parametrize('noise', [-2e-16, 0.0, 2e-16])
 def test_an_end_without_stress_next_to_compression_is_not_tension(noise):
     '''FlatStru also calculates the tensile side where the stress changes sign, and rounding is no change of sign.'''
     result, = check_panel(panel(), [PanelLoad((30e6 * (1 + noise), 0, 60e6), 89.7e6, 5e6, 0.0896e6)])
@@ -378,7 +379,10 @@ def test_an_end_without_stress_next_to_compression_is_not_tension(noise):
 
 
 @pytest.mark.parametrize('make', [
-    lambda: PanelLoad(10**400), lambda: PanelLoad((1e308, 1e308, 1e308)), lambda: PanelLoad(pressure_spread=1e13), lambda: check_panel(panel(), None), lambda: check_panels(None, []), lambda: check_panels([panel()], [None]),
+    lambda: PanelLoad(10**400), lambda: panel_refusals(None), lambda: check_panel(panel(), ''), lambda: check_panel(panel(), {}),
+    lambda: StiffenerSection(np.array(['T']), 0.2, 0.008, 0.1, 0.01), lambda: stiffener(face=np.array(['front'])),
+    lambda: check_panel(panel(), [], torsional_buckling_beta=np.array(['1.0', '1.0'])), lambda: panel(length=3000.0),
+    lambda: PanelLoad((1e308, 1e308, 1e308)), lambda: PanelLoad(pressure_spread=1e13), lambda: check_panel(panel(), None), lambda: check_panels(None, []), lambda: check_panels([panel()], [None]),
     lambda: panel(length=1e308), lambda: panel(width=700.0, length=3000.0), lambda: panel(thickness=12.0), lambda: StiffenerSection('T', 200.0, 8.0, 100.0, 10.0),
     lambda: stiffener(other_width=700e3), lambda: StiffenerSection('FB', 0.15, 0.012, bf=[]), lambda: StiffenerSection('FB', 0.15, 0.012, bf=False),
     lambda: StiffenerSection('FB', 0.15, 0.012, tf=None)])
@@ -405,3 +409,31 @@ def test_clauses_name_every_equation_that_can_govern():
     assert CLAUSES[BETWEEN] == '7.4 (7.18)-(7.19)'
     shear, = check_panel(panel(), [PanelLoad(tau_xy=20e6)])
     assert shear.checks[BETWEEN] == pytest.approx(20 * math.sqrt(3) * 1.15 / 355, rel=1e-12)        # (7.18)
+
+
+def test_no_stress_but_zero_changes_sign():
+    '''With this shear the resistance jumps where an end goes into compression: 0.70 in tension, 1.66 in compression.'''
+    plate = panel(3.0, 2.0, sides=('plate',) * 2)
+    for end, expected in ((-1e-5, 0.70016), (-2e-7, 0.70016), (0, 1.65569), (2e-7, 1.65569), (1e-5, 1.65569)):
+        result, = check_panel(plate, [PanelLoad(0, (-20.1e6 + end, 40.2e6, 0), 55e6)])
+        assert result.uf == pytest.approx(expected, abs=1e-4), end
+
+
+def test_a_pressure_that_stays_on_one_side():
+    made = panel(6.0, sides=(stiffener(face='back', continues=(False, False)),) * 2)
+    above, zero = (check_panel(made, [PanelLoad(55e6, pressure=(mean, 1000, 0), pressure_spread=4000)])[0] for mean in (4500.000001, 4500))
+    assert above.inputs['pressure_side'] == 'stiffener side' and above.uf == pytest.approx(0.9900597280330035, rel=1e-9)
+    assert zero.inputs['pressure_side'] == 'both sides' and zero.uf > 1.3
+
+
+def test_long_strips_and_thick_plates():
+    strip, = check_panel(panel(210.0, 2.0, thickness=0.03, sides=('plate',) * 2), [PanelLoad(pressure=1e3)])
+    assert strip.uf == pytest.approx(0.0035990475776845, rel=1e-9)
+    for thickness, code in ((0.1, 'too-thick-for-a-plate'), (0.099, None)):
+        result, = check_panel(panel(3.0, 0.495, thickness=thickness, sides=('plate',) * 2), [PanelLoad(50e6)])
+        assert [item.code for item in result.refusals] == ([code] if code else [])
+
+
+def test_shear_and_plate_without_resistance_at_once():
+    result, = check_panel(panel(), [PanelLoad(400e6, pressure=0.3e6)])
+    assert result.uf == math.inf and result.governing == PLATE_YIELD and result.checks[SHEAR] > 1

@@ -24,11 +24,14 @@ Rules that are not in the standard. All are on the safe side, except that a free
 * The standard has terms for sigma_x that varies over the width and sigma_y that varies over the length of a stiffener's
   span. For the variation in the other direction the most compressive and the most tensile end are both calculated.
 * The wider of the plates on the two sides of a stiffener is its spacing.
-* A pressure that reaches zero within the panel acts on both sides, and a stress that is zero up to rounding is zero.
+* A pressure that reaches zero within the panel acts on both sides. A stress of exactly zero at one end, with tension at the
+  other, is calculated as the least tension and as the least compression.
+* A plate thicker than one fifth of its shorter side is refused.
 * The highest usage factor of all these governs.
 '''
 import math
 import numbers
+import sys
 from dataclasses import dataclass, field
 
 from .api import FlatStru
@@ -67,9 +70,10 @@ _SQUARE = 1e-6              # a free edge of a panel that is a square within thi
 _HELD = ('plate', 'girder')
 _EDGES = (*_HELD, 'free')
 _KINDS = ('T', 'L', 'L-bulb', 'FB')
-_LARGEST = {'length': 200.0, 'width': 100.0, 'other_width': 100.0, 'thickness': 0.5, 'hw': 5.0, 'tw': 0.5, 'bf': 5.0, 'tf': 0.5}     # m
+_LARGEST = {'length': 1000.0, 'width': 1000.0, 'other_width': 1000.0, 'thickness': 0.5, 'hw': 5.0, 'tw': 0.5, 'bf': 5.0, 'tf': 0.5}     # m
 _LARGEST_STRESS = 1e12
-_ROUNDING = 1e-12
+_ROUNDING = 8 * sys.float_info.epsilon
+_THICKEST = 0.2             # of the shorter side of a plate
 _BETAS = ('1.0', 'eq. 7.35 (stocky plates)')
 
 
@@ -105,8 +109,15 @@ def _stress(value, name):
     return value
 
 
+def _choice(value, name, choices):
+    if not isinstance(value, str) or value not in choices:
+        raise PanelInputError(f'{name} must be one of {", ".join(map(repr, choices))}, not {value!r}')
+
+
 def _several(values, name):
     try:
+        if isinstance(values, (str, bytes, dict)):
+            raise TypeError
         return tuple(values)
     except TypeError as error:
         raise PanelInputError(f'{name} must be a list, not {values!r}') from error
@@ -130,8 +141,7 @@ class StiffenerSection:
     tf: float = 0.0
 
     def __post_init__(self):
-        if self.kind not in _KINDS:
-            raise PanelInputError(f'kind of stiffener must be one of {", ".join(map(repr, _KINDS))}, not {self.kind!r}')
+        _choice(self.kind, 'kind of stiffener', _KINDS)
         _set(self, hw=_size(self.hw, 'hw'), tw=_size(self.tw, 'tw'))
         if self.kind == 'FB':
             if _number(self.bf, 'bf') or _number(self.tf, 'tf'):
@@ -174,8 +184,7 @@ class EdgeStiffener:
                 not all(isinstance(item, bool) for item in self.continues):
             raise PanelInputError(f'continues must be two of True or False, not {self.continues!r}')
         _set(self, continues=tuple(self.continues))
-        if self.face not in ('front', 'back'):
-            raise PanelInputError(f"face must be 'front' or 'back', not {self.face!r}")
+        _choice(self.face, 'face', ('front', 'back'))
 
 
 @dataclass(frozen=True)
@@ -260,7 +269,8 @@ class PanelCheck:
     status is 'calculated' or 'refused'. A refused panel has no usage factor (uf is None) and has not passed.
 
     checks holds the usage factor of each check (limit 1.0; infinite where no resistance is left), named as in CLAUSES.
-    Where the shear force uses up the web, the interaction (7.7) has no resistance left: uf is infinite and the shear governs.
+    Where the shear force uses up the web, the interaction (7.7) has no resistance left: uf is infinite. The shear then
+    governs, unless the plate alone has no resistance left either.
     What was not checked is in not_checked: passed does not speak for it.
     inputs: the stresses, geometry and end condition that govern, in SI units; its 'stiffener' is the EdgeStiffener.
     '''
@@ -286,7 +296,11 @@ class PanelCheck:
 
 def panel_refusals(panel):
     '''What is refused about the panel itself, whatever its loads are.'''
+    if not isinstance(panel, Panel):
+        raise PanelInputError(f'panel must be a Panel, not {panel!r}')
     refusals = []
+    if panel.thickness > _THICKEST * min(panel.length, panel.width):
+        refusals.append(Refusal('too-thick-for-a-plate', 'a plate thicker than one fifth of its shorter side'))
     if 'free' in panel.sides or ('free' in panel.ends and panel.width >= panel.length * (1 - _SQUARE)):
         refusals.append(Refusal('free-long-edge', 'a free long side'))
     for edges, across, span, width in ((panel.sides, panel.ends, panel.length, panel.width),
@@ -313,15 +327,12 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
 
     torsional_buckling_beta: '1.0', or 'eq. 7.35 (stocky plates)', which sec. 7.5.2 allows for stocky plates only.
     '''
-    if not isinstance(panel, Panel):
-        raise PanelInputError(f'panel must be a Panel, not {panel!r}')
+    refusals = panel_refusals(panel)
     loads = _several(loads, 'loads')
     if not all(isinstance(load, PanelLoad) for load in loads):
         raise PanelInputError('loads must be PanelLoad objects')
     gamma_M = _number(gamma_M, 'gamma_M', 0)
-    if torsional_buckling_beta not in _BETAS:
-        raise PanelInputError(f'torsional_buckling_beta must be one of {", ".join(map(repr, _BETAS))}')
-    refusals = panel_refusals(panel)
+    _choice(torsional_buckling_beta, 'torsional_buckling_beta', _BETAS)
     if refusals:
         return tuple(PanelCheck('refused', refusals=refusals) for _load in loads)
     models = tuple(_models(panel, gamma_M, torsional_buckling_beta))
@@ -368,29 +379,32 @@ def _models(panel, gamma_M, beta):
 
 def _both(one, two, scale):
     '''
-    The stresses at two opposite edges, zero where only rounding is left of the sum. FlatStru gives a plate in tension the
-    resistance for compression if one end is exactly zero, so that a zero next to tension becomes a tension that is nothing.
+    The stresses at two opposite edges, as pairs to calculate: zero where only rounding is left of the sum.
+
+    The resistance of a plate jumps where an end goes from tension to compression, and FlatStru has a third value for exactly
+    zero. So a zero next to tension is calculated on both sides of the jump.
     '''
     one, two = (0.0 if abs(value) <= _ROUNDING * scale else value for value in (one, two))
     if max(one, two) == 0.0 > min(one, two):
-        one, two = (value or min(one, two) * _CLOSE for value in (one, two))
-    return one, two
+        least = min(one, two) * _CLOSE
+        return [(one or sign * least, two or sign * least) for sign in (1, -1)]
+    return [(one, two)]
 
 
 def _stresses(load, along, ends):
     '''
-    The load as FlatStru takes it: x at both sides, y at both ends, shear, pressure towards the front and its spread.
+    The loads to calculate, as FlatStru takes them: x at both sides, y at both ends, shear, pressure towards the front and its spread.
 
     x is the direction of the stiffener: the length of the panel if along. ends: for x and y, whether the most compressive
     (1) or the most tensile (-1) end counts for the change that the standard has no term for.
     '''
     x, y = (load.sigma_x, load.sigma_y) if along else (load.sigma_y, load.sigma_x)
     own, other = (1, 2) if along else (2, 1)        # index of the change along x and along y
-    x1, x2 = _both(*(x[0] + sign * x[other] / 2 + ends[0] * abs(x[own]) / 2 for sign in (-1, 1)), sum(map(abs, x)))
-    y1, y2 = _both(*(y[0] + sign * y[own] / 2 + ends[1] * abs(y[other]) / 2 for sign in (-1, 1)), sum(map(abs, y)))
+    x_sides = _both(*(x[0] + sign * x[other] / 2 + ends[0] * abs(x[own]) / 2 for sign in (-1, 1)), sum(map(abs, x)))
+    y_ends = _both(*(y[0] + sign * y[own] / 2 + ends[1] * abs(y[other]) / 2 for sign in (-1, 1)), sum(map(abs, y)))
     shear = abs(load.tau_xy[0]) + (abs(load.tau_xy[1]) + abs(load.tau_xy[2])) / 2
     spread = (abs(load.pressure[1]) + abs(load.pressure[2])) / 2 + load.pressure_spread
-    return x1, x2, y1, y2, shear, load.pressure[0], spread
+    return [(*x_pair, *y_pair, shear, load.pressure[0], spread) for x_pair in x_sides for y_pair in y_ends]
 
 
 def _ends(load, along):
@@ -403,10 +417,10 @@ def _ends(load, along):
 def _check(panel, models, load, gamma_M, about):
     kept, governing, uf, inputs, betas = {}, '', -1.0, {}, {}
     for made, item, along, support in models:
-        for ends in _ends(load, along):
-            x1, x2, y1, y2, shear, push, spread = _stresses(load, along, ends)
+        for x1, x2, y1, y2, shear, push, spread in (item for ends in _ends(load, along) for item in _stresses(load, along, ends)):
             pressure, front = abs(push) + spread, item is None or item.face == 'front'
-            side = 'both sides' if spread > 0 and spread >= abs(push) * (1 - _CLOSE) else 'plate side' if (push >= 0) == front else 'stiffener side'
+            reaches_zero = spread > 0 and spread >= abs(push) - _ROUNDING * pressure
+            side = 'both sides' if reaches_zero else 'plate side' if (push >= 0) == front else 'stiffener side'
             try:
                 made.set_stresses(pressure=pressure / 1e6, sigma_x1=x1 / 1e6, sigma_x2=x2 / 1e6, sigma_y1=y1 / 1e6,
                                   sigma_y2=y2 / 1e6, tau_xy=shear / 1e6)
