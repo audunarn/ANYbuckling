@@ -3714,7 +3714,8 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 # buckles flatten and the yield point moves into narrow edge strips, which
 # takes more half-waves.  How far beyond depends on b / t (fy / E)^0.5, not on
 # b / t alone: the rows apply above the short side / t of a plate with
-# ``BASIS_REFERENCE_YIELD_STRAIN`` (:func:`_basis_slenderness`).  Then:
+# ``BASIS_REFERENCE_YIELD_STRAIN``, or above b / t if that is larger
+# (:func:`_basis_slenderness`).  Then:
 # half-waves per aspect ratio and extra half-waves along the long side,
 # half-waves across the short side.  Bases with four or more half-waves across
 # leave out the products that are high in both directions, see
@@ -3724,8 +3725,9 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 # 9 to 20 across; the worst cases again with 10 to 18 and 14 to 25) by a search
 # for the largest error: random starts with local improvement, S3 and U3, a / b
 # 1 to 6, b / t 15 to 140, yield stress 235 to 690, E 190000 to 210000, axial and
-# transverse stress of both signs, shear, pressure up to 1 MPa, usage factor 0.5
-# to 2:
+# transverse stress of both signs, shear, pressure up to 1.5 times the plastic
+# capacity of the plate strip (``MEASURED_PRESSURE_RATIO``) and at most 1 MPa,
+# usage factor 0.5 to 2:
 # - the usage factor is at most 0.9 % below the one of the finer basis.  The
 #   largest errors are just below a row, most of them with high pressure.
 # - from one row to the next it changes by at most 0.9 %.
@@ -3733,8 +3735,8 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 #   longer panels were compared.
 # 200 random panels with stresses that vary along the edges were compared with
 # an earlier table only: at most 0.5 % below.
-# Not covered: stiffened panels wider than long, see
-# ``SHORTEST_MEASURED_PANEL_RATIO``.  Plates with short sides above 140 t are
+# Not covered: higher pressure, which is marked, and stiffened panels wider than
+# long, see ``SHORTEST_MEASURED_PANEL_RATIO``.  Plates with short sides above 140 t are
 # marked (``VERY_SLENDER_PLATE_RATIO``).
 # The number of products costs time: a stiffened panel takes 0.07 s in the
 # median, above 60 t 0.5 s, and a long slender one with several critical shapes
@@ -3754,14 +3756,18 @@ BASIS_REFERENCE_YIELD_STRAIN = 355.0 / 210000.0
 # On the plain b / t, unlike the rows above: 140 is the end of the measured range.
 VERY_SLENDER_PLATE_RATIO = 140.0
 # Stiffened panels with a smaller length / spacing are marked: the accuracy above
-# was measured from 1 upwards.  Below, high pressure makes the basis converge
-# slowly.  Largest errors found at usage factors up to 2: 1.2 % at 0.5 (3.1 % in a
-# review of an earlier table), 5 % at 0.39 (6 % at 0.4 in that review) and 10.4 %
-# at 0.2; above 2 up to 21 %, found with an earlier table that was never finer.
+# was measured from 1 upwards.  Below, pressure makes the basis converge slowly.
+# Errors found at usage factors up to 2: 1.2 % at 0.5, 6 % at 0.4 and 10 to 32 %
+# at 0.2, the last with a pressure that alone is most of the load.  No upper limit
+# is known.
 # Unstiffened plates are not marked: with uniform edge stresses a plate turned by
-# 90 degrees is the same problem with the same basis, and gives the same usage
-# factor.
+# 90 degrees is the same problem with the same basis; the usage factors differ by
+# at most 1e-5, below the first row by up to 0.9 % (three half-waves along and two
+# across are kept for either direction).
 SHORTEST_MEASURED_PANEL_RATIO = 1.0
+# Pressure / (4 fy (t / b)^2), the plastic capacity of a clamped plate strip across
+# the short side.  Panels above are marked.
+MEASURED_PRESSURE_RATIO = 1.5
 # Plates above 200 t are outside the range of validity in the PULS manual.
 MAX_SHORT_SIDE_SLENDERNESS = 200.0
 
@@ -3782,14 +3788,13 @@ def _short_side_slenderness(panel: S3PanelInput | U3PanelInput) -> float:
 def _basis_slenderness(panel: S3PanelInput | U3PanelInput) -> float:
     """Return the short side / t of the plate of ``BASIS_REFERENCE_YIELD_STRAIN`` that needs the same basis.
 
-    Stiffened panels wider than long converge slowly, so a low yield strain
-    does not reduce their basis.
+    A low yield strain does not reduce the basis: the deflection from pressure
+    follows p / E (b / t)^4, without the yield stress, and stiffened panels wider
+    than long converge slowly at any yield stress.
     """
 
     factor = math.sqrt(panel.yield_stress_plate / panel.elastic_modulus / BASIS_REFERENCE_YIELD_STRAIN)
-    if isinstance(panel, S3PanelInput) and panel.length < panel.width:
-        factor = max(factor, 1.0)
-    return _short_side_slenderness(panel) * factor
+    return _short_side_slenderness(panel) * max(factor, 1.0)
 
 
 def _merged_mode_tuple(configured: Sequence[int], count: int) -> tuple[int, ...]:
@@ -8210,9 +8215,11 @@ def _slender_plate_downgrades(panel: S3PanelInput | U3PanelInput) -> list[str]:
         SHORTEST_MEASURED_PANEL_RATIO, panel.length / max(panel.width, EPS)
     ):
         downgrades.append(
-            "stiffened-panel-wider-than-long:"
-            "first-yield-up-to-11-percent-unconservative-at-usage-factors-up-to-2"
+            "stiffened-panel-wider-than-long:first-yield-may-be-far-unconservative"
         )
+    capacity = 4.0 * panel.yield_stress_plate / max(_short_side_slenderness(panel), EPS) ** 2
+    if _exceeds(panel.pressure, MEASURED_PRESSURE_RATIO * capacity):
+        downgrades.append("pressure-above-measured-range:first-yield-accuracy-not-verified")
     return downgrades
 
 

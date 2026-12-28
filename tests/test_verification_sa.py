@@ -1722,10 +1722,49 @@ def test_v4_one_mode_with_buckling_at_yield(fy):
     assert result.ultimate_usage_factor == pytest.approx(1, rel=1e-4)
 
 
-@pytest.mark.parametrize('ratio, slenderness', [(.3, 50), (.5, 60), (.9, 33)])
-def test_v3_wide_stiffened_panels_keep_the_basis_of_the_plain_slenderness(ratio, slenderness):
-    '''A low yield stress must not give a panel wider than long fewer half-waves: they converge slowly there.'''
+# Review round 6 ------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize('ratio, slenderness', [(.3, 50), (.5, 60), (.9, 33), (1.33, 33), (2, 75), (4, 110)])
+def test_w1_a_low_yield_stress_does_not_reduce_the_basis(ratio, slenderness):
+    '''Pressure and wide stiffened panels need the half-waves of b / t also when the yield stress is low.'''
     config, stiffener = S.S3SolverConfig(), ('T-bar', 300, 12, 150, 20)
-    mild, reference, high = [s3(800, 800 / ratio, 800 / slenderness, stiffener, fy=fy, sy=100) for fy in (235, 355, 690)]
-    assert S.plate_mode_pairs(mild, config) == S.plate_mode_pairs(reference, config)
-    assert len(S.plate_mode_pairs(high, config)) > len(S.plate_mode_pairs(reference, config))
+    length, width = (800, 800 / ratio) if ratio < 1 else (800 * ratio, 800)
+    for make in (lambda **k: s3(length, width, 800 / slenderness, stiffener, **k),
+                 lambda **k: u3(length, width, 800 / slenderness, **k)):
+        mild, reference, high = [S.plate_mode_pairs(make(fy=fy, sy=100), config) for fy in (235, 355, 690)]
+        assert mild == reference
+        assert len(high) > len(reference)
+
+
+MILD = 90 * math.sqrt(355 / 235)
+
+
+@pytest.mark.parametrize('panel, reference', [
+    # Independent equilibrium and membrane yield of the review, 28 x 16 and refined half-waves.
+    (replace(s3(1600, 800, 800 / MILD, ('Angle', 220, 10, 90, 14), fy=235, sx=32, sy=-45, tau=58, p=.97),
+             yield_stress_stiffener=690), 1.020133),
+    (s3(1064, 800, 800 / MILD, ('T-bar', 300, 12, 150, 20), fy=235, sx=7, sy=23, tau=-44, p=.85), 1.008132),
+])
+def test_w1_mild_steel_with_very_high_pressure(panel, reference):
+    '''Was 2.1 and 1.8 % below, the first one a false pass.  The pressure is far above the measured range: marked.'''
+    result = solve(panel)
+    assert reference * (1 - 1e-2) <= result.ultimate_usage_factor <= reference * (1 + 2e-3)
+    assert result.confidence == 'low' and any('pressure-above-measured' in reason for reason in result.confidence_reasons)
+
+
+def test_w2_pressure_above_the_measured_range_is_marked():
+    capacity = 4 * 235 / 80 ** 2
+    for factor, marked in ((0, False), (1.5, False), (1.51, True)):
+        result = solve(s3(2000, 800, 10, ('T-bar', 300, 12, 150, 20), fy=235, sx=40, p=factor * capacity))
+        assert result.valid and any('pressure-above-measured' in reason for reason in result.confidence_reasons) == marked
+        assert not marked or result.confidence == 'low'
+    # An unstiffened plate with so much pressure is refused.
+    assert solve(u3(2000, 800, 10, fy=235, sx=40, p=1.51 * capacity)).invalid_reason == 'pressure'
+
+
+def test_w3_mark_and_basis_agree_on_wider_than_long():
+    '''One rule at length = spacing: a panel within round-off of square is not wider than long.'''
+    stiffener = ('T-bar', 300, 12, 150, 20)
+    for length, marked in ((800 * (1 - 5e-10), False), (800 * (1 - 1e-6), True)):
+        result = solve(s3(length, 800, 16, stiffener, fy=235, sy=100))
+        assert any('wider-than-long' in reason for reason in result.confidence_reasons) == marked
+        assert result.ultimate_usage_factor == pytest.approx(solve(s3(800, 800, 16, stiffener, fy=235, sy=100)).ultimate_usage_factor, rel=1e-5)
