@@ -6,7 +6,8 @@ import pytest
 
 from anybuckling import FlatStru
 from anybuckling.panels import EdgeStiffener, Panel, PanelLoad, StiffenerSection, check_panel
-from anybuckling.prescriptive import plates
+from anybuckling.members import MemberSection, ec3
+from anybuckling.prescriptive import cylinders, plates
 
 NAN, INF = math.nan, math.inf
 
@@ -190,3 +191,51 @@ def test_a_panel_with_an_invalid_number_is_refused(monkeypatch):
     monkeypatch.setattr(plates.AllStructure, 'stiffened_panel', second_side_invalid)
     result, = check_panel(panel, [load])
     assert result.status == 'refused' and result.uf is None and [item.code for item in result.refusals] == ['no-valid-number']
+
+
+@pytest.mark.parametrize('domain, used', [
+    ('Unstiffened shell', {'cylinder_strength'}), ('Unstiffened panel', {'panel_strength'}),
+    ('Longitudinal Stiffened shell', {'panel_strength', 'stiffener_strength'}),
+    ('Longitudinal Stiffened panel', {'panel_strength', 'stiffener_strength'})])
+def test_every_point_of_a_shell_counts(cylinder_builder, monkeypatch, domain, used):
+    real, calls, wrong = cylinders.CylinderAndCurvedPlate._shell_strength, [], [None]
+
+    def one_invalid(self, *args):               # some points are calculated twice, so a point is known by its stresses
+        point, around = (sys._getframe(1).f_code.co_name, *args), sys._getframe(2).f_locals
+        if 'points' not in around or any(around['pt'] is item for item in around['points']):
+            calls.append(point)                 # another point only gives the largest compression, not a usage factor
+        return {**real(self, *args), **({'UF': NAN} if point == wrong[0] else {})}
+    monkeypatch.setattr(cylinders.CylinderAndCurvedPlate, '_shell_strength', one_invalid)
+    made = cylinder_builder(domain)
+    made.set_stresses(sasd=-100, smsd=20, tQsd=30, shsd=-3)
+    made.get_buckling_results()
+    points = [point for point in dict.fromkeys(calls) if point[0] in used]
+    assert {point[0] for point in points} == used and len(points) > len(used) - ('shell' not in domain)
+    for wrong[0] in points:
+        with pytest.raises(ValueError, match='not a number'):
+            made.get_buckling_results()
+
+
+def member():
+    section = MemberSection.rolled_i(.3, .15, .0071, .0107, .015)
+    return ec3.check_ec3(section, fy=355e6, length=4.0, buckling_length_y=4.0, buckling_length_z=4.0, buckling_length_t=4.0,
+                         N=-100e3, My=(20e3, 20e3), Mz=(2e3, 2e3))
+
+
+def test_the_worst_result_keeps_an_invalid_number():
+    results = [{'UF': 1.0}, {'UF': NAN}, {'UF': 2.0}]
+    assert math.isnan(cylinders._worst(results)['UF']) and cylinders._worst(iter(results[::2])) is results[2]
+
+
+@pytest.mark.parametrize('name, call', [('reduction_factor', 0), ('reduction_factor', 1), ('_interaction_factors', 0)])
+def test_every_check_of_a_member_counts(monkeypatch, name, call):
+    real, calls = getattr(ec3, name), []
+
+    def one_invalid(*args, **options):
+        calls.append(None)
+        result = real(*args, **options)
+        return result if len(calls) != call + 1 else (NAN,) * 4 if isinstance(result, tuple) else NAN
+    assert member().status == 'calculated'
+    monkeypatch.setattr(ec3, name, one_invalid)
+    with pytest.raises(ValueError, match='outside the range of numbers'):
+        member()

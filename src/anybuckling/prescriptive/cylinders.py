@@ -9,7 +9,14 @@ calculation (CylinderAndCurvedPlate).
 import math
 import numpy as np
 
-from .plates import CalcScantlings, Structure
+from .plates import CalcScantlings, Structure, _largest, _smallest
+
+
+def _worst(results):
+    '''The result with the largest usage factor. One with an invalid number counts: max() would drop it.'''
+    results = list(results)
+    return next((result for result in results if result['UF'] != result['UF']), None) or max(results, key=lambda result: result['UF'])
+
 
 class Shell():
     '''
@@ -1163,7 +1170,7 @@ class CylinderAndCurvedPlate():
 
         for pt in points + [compression_point]:
             pt['curved panel'] = panel_strength(pt)
-        panel = max([pt['curved panel'] for pt in points], key=lambda res: res['UF'])
+        panel = _worst(pt['curved panel'] for pt in points)
 
         provide_data['fks - Unstifffed curved panel'] = panel['fks']
         provide_data['gammaM Unstifffed panel'] = panel['gammaM']
@@ -1231,7 +1238,7 @@ class CylinderAndCurvedPlate():
 
         for pt in points + [compression_point]:
             pt['circular cylinder'] = cylinder_strength(pt)
-        cylinder = max([pt['circular cylinder'] for pt in points], key=lambda res: res['UF'])
+        cylinder = _worst(pt['circular cylinder'] for pt in points)
 
         provide_data['fks - Unstifffed circular cylinders'] = cylinder['fks']
         provide_data['fksd - Unstifffed circular cylinders'] = cylinder['fksd']
@@ -1350,13 +1357,13 @@ class CylinderAndCurvedPlate():
 
         if self._RingStf is not None:
             spf_stf = self._RingStf.hw/fb_ring_req_val[0] if self._RingStf.get_stiffener_type() == 'FB' \
-                else max([flanged_rf_req_b_val[0]/self._RingStf.b, self._RingStf.hw/flanged_rf_req_h_val[0]])
+                else _largest([flanged_rf_req_b_val[0]/self._RingStf.b, self._RingStf.hw/flanged_rf_req_h_val[0]])
         else:
             spf_stf = 0
 
         if self._RingFrame is not None:
             spf_frame = self._RingFrame.hw / fb_ring_req_val[1]if self._RingFrame.get_stiffener_type() == 'FB' \
-                else max([flanged_rf_req_b_val[1] / self._RingFrame.b,self._RingFrame.hw / flanged_rf_req_h_val[1]])
+                else _largest([flanged_rf_req_b_val[1] / self._RingFrame.b,self._RingFrame.hw / flanged_rf_req_h_val[1]])
         else:
             spf_frame = 0
 
@@ -1398,7 +1405,7 @@ class CylinderAndCurvedPlate():
         # Pnt. 3.5.2.7   Refined calculation of external pressure
         # parameters.append([alpha, beta, leo, zeta, rf, r0, zt])
         I = Iy
-        Ihmax = [max(0, I[idx]-Ixhreq[idx]-Ixreq[idx]) for idx in [0,1]]
+        Ihmax = [_largest([0, I[idx]-Ixhreq[idx]-Ixreq[idx]]) for idx in [0,1]]
         leo = [data_shell_buckling['parameters'][idx][2] for idx in [0,1]]
         Ar = A
         ih2 = [0 if Ar[idx]+leo[idx]*t == 0 else Ihmax[idx]/(Ar[idx]+leo[idx]*t) for idx in [0,1]]
@@ -1526,8 +1533,7 @@ class CylinderAndCurvedPlate():
             return {'sxsd_used': sa+sm, 'sjsd_used': sjsd, 'fksd': res['fksd'], 'UF': res['UF'], 'Se': Se}
 
         # Panel stiffener buckling at every point of the shell check: both bending extremes of a complete cylinder.
-        provide_data.update(max([stiffener_strength(point, torsion) for point, torsion in
-                                 zip(data['points'], torsion_data)], key=lambda res: res['UF']))
+        provide_data.update(_worst(stiffener_strength(point, torsion) for point, torsion in zip(data['points'], torsion_data)))
         return provide_data
 
     @staticmethod
@@ -1708,7 +1714,7 @@ class CylinderAndCurvedPlate():
         def torsional_strength(stf, properties, s_or_leo, lT, eta):
             hw, tw = stf.hw, stf.tw
 
-            C = hw/s_or_leo*math.pow(t/tw,3)*math.sqrt(1-min([1,eta])) if s_or_leo*tw>0 else 0
+            C = hw/s_or_leo*math.pow(t/tw,3)*math.sqrt(1-_smallest([1,eta])) if s_or_leo*tw>0 else 0
 
             beta = (3*C+0.2)/(C+0.2)
 
@@ -1745,7 +1751,7 @@ class CylinderAndCurvedPlate():
         for idx, (key, obj) in enumerate({'Ring Stiff.': self._RingStf, 'Ring Girder': self._RingFrame}.items()):
             if obj is not None:
                 fT_dict[key] = torsional_strength(obj, properties[idx+1], shell_buckling_data['parameters'][idx][2],
-                                                  math.pi*math.sqrt(r*obj.hw), max(etas))['fT']
+                                                  math.pi*math.sqrt(r*obj.hw), _largest(etas))['fT']
         provide_data['fT_dict'] = fT_dict
 
         # Complete cylinder section (3.8.1): shell and longitudinal stiffeners. Rings are not axial members.

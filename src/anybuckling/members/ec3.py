@@ -550,6 +550,7 @@ def check_ec3(section, *, fy, length, buckling_length_y, buckling_length_z, buck
         checks['beam-column (6.62)'] = max(usage['z'], usage.get('T', 0.0)) + kzy * my + kzz * mz
 
     governing = max(checks, key=checks.get)
-    if not math.isfinite(checks[governing]):
+    # Every number counts: max() and min() can drop one that is not a number.
+    if not all(math.isfinite(value) for value in (*checks.values(), *steps.values())):
         raise MemberInputError('The input gives a usage factor outside the range of numbers')
     return MemberResult('calculated', checks[governing], governing, checks, steps, notes=notes)
