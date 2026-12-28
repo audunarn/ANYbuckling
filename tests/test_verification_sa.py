@@ -1615,3 +1615,44 @@ def test_u4_the_report_of_a_stability_loss_does_not_depend_on_the_start_vector()
     for start in np.eye(61)[:2]:
         state = S._PathState(np.zeros(61), 1.0, np.diag([1e-6, 1e-6 * (1 + 1e-6)] + [1.0] * 59), np.zeros(61), start)
         assert S._stability_record(path, state, state, 'bifurcation')['global_share'] == pytest.approx(0.5, abs=1e-6)
+
+
+# Review round 5 (specs/sa-r6.md) -------------------------------------------------------------------------------------------
+def with_modulus(panel, modulus):
+    return replace(panel, elastic_modulus=modulus)
+
+
+STEEL_PANELS = [
+    # Panel and independent first yield (reference_path.plate_yield_load) with the given half-waves, inside the ellipse of
+    # S.plate_mode_pairs.  The first two are the cases of the review (its values: 1.005625 and 1.001952).
+    (with_modulus(u3(1064, 800, 800 / 45, fy=460, sx=167, sy=96, tau=157, p=.454), 190000.0), 1.005565),  # 15 x 13
+    (u3(1064, 800, 800 / 45, fy=460, sx=120, sy=120, tau=180, p=.4), 1.001914),  # 15 x 13
+    # The first one with the same slenderness b / t (fy / E)^0.5 in a steel of 690 MPa.
+    (u3(1064, 800, 800 / 38.6, fy=690, sx=250.5, sy=144, tau=235.5, p=.681), 0.940044),  # 15 x 13
+    # Found by the search of the largest error (work/fix-sa6/search.py).
+    (with_modulus(u3(1504, 800, 800 / 26.9, fy=364, sx=-269, sy=-111, tau=202, p=1.0), 203000.0), 1.221492),  # 18 x 12
+    (with_modulus(u3(1328, 800, 800 / 37.1, fy=690, sx=383, sy=92, tau=238, p=1.0), 193000.0), 1.114804),  # 18 x 14
+]
+
+
+@pytest.mark.parametrize('panel, reference', STEEL_PANELS)
+def test_v1_basis_follows_the_yield_strain(panel, reference):
+    '''High yield stress or low E needs more half-waves at the same b / t.  Was 0.75 to 1.0 % below.'''
+    factor = solve(panel).ultimate_usage_factor
+    assert reference * (1 - 6e-3) <= factor <= reference * (1 + 2e-3)
+
+
+@pytest.mark.parametrize('panel', [panel for panel, _ in STEEL_PANELS[:2]])
+def test_v1_no_jump_at_the_former_limit(panel):
+    '''The usage factor jumped by 0.68 and 0.52 % at b / t 45.'''
+    below, above = [solve(replace(panel, plate_thickness=800 / (45 * f))).ultimate_usage_factor for f in (1 - 1e-6, 1 + 1e-6)]
+    assert above == pytest.approx(below, rel=1e-4)
+
+
+def test_v1_basis_depends_on_the_normalised_slenderness_only():
+    config = S.S3SolverConfig()
+    for slenderness in (15, 22, 30, 41, 48, 60, 80, 100, 130):
+        reference = S.plate_mode_pairs(u3(2000, 800, 800 / slenderness, sx=100), config)
+        for fy, modulus in ((235, 210000), (460, 190000), (690, 205000)):
+            t = 800 / slenderness * math.sqrt(fy / 355 * 210000 / modulus)
+            assert S.plate_mode_pairs(with_modulus(u3(2000, 800, t, fy=fy, sx=100), modulus), config) == reference

@@ -3703,8 +3703,9 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 
 # Slender plates are loaded far beyond local buckling at first yield: the
 # buckles flatten and the yield point moves into narrow edge strips, which
-# takes more half-waves.  Rows: short side / t above which the row applies,
-# half-waves per aspect ratio and extra half-waves along the long side,
+# takes more half-waves.  How far beyond depends on b / t (fy / E)^0.5, so the
+# rows apply above the short side / t of a plate with
+# ``BASIS_REFERENCE_YIELD_STRAIN``.  Then: half-waves per aspect ratio and extra half-waves along the long side,
 # half-waves across the short side.  Bases with four or more half-waves across
 # leave out the products that are high in both directions, see
 # :func:`plate_mode_pairs`.
@@ -3736,6 +3737,8 @@ SLENDER_PLATE_BASIS = (
     (90.0, 7, 3, 10),
     (115.0, 8, 3, 10),
 )
+BASIS_REFERENCE_YIELD_STRAIN = 355.0 / 210000.0
+# On the plain b / t, unlike the rows above.
 VERY_SLENDER_PLATE_RATIO = 140.0
 # Stiffened panels shorter than this share of the stiffener spacing are marked:
 # the basis converges slowly there (the known cases are at 0.2 to 0.3).
@@ -3755,6 +3758,13 @@ def _exceeds(value: float, limit: float) -> bool:
 
 def _short_side_slenderness(panel: S3PanelInput | U3PanelInput) -> float:
     return min(panel.length, panel.width) / max(panel.plate_thickness, EPS)
+
+
+def _basis_slenderness(panel: S3PanelInput | U3PanelInput) -> float:
+    """Return the short side / t of the plate of ``BASIS_REFERENCE_YIELD_STRAIN`` that needs the same basis."""
+
+    strain = panel.yield_stress_plate / panel.elastic_modulus
+    return _short_side_slenderness(panel) * math.sqrt(strain / BASIS_REFERENCE_YIELD_STRAIN)
 
 
 def _merged_mode_tuple(configured: Sequence[int], count: int) -> tuple[int, ...]:
@@ -3790,7 +3800,7 @@ def plate_mode_tuples(
             transverse,
             _auto_half_wave_count(panel.width, panel.length, 2),
         )
-    slenderness = _short_side_slenderness(panel)
+    slenderness = _basis_slenderness(panel)
     rows = [row for row in SLENDER_PLATE_BASIS if _exceeds(slenderness, row[0])]
     if rows:
         _, per_ratio, extra, short_count = rows[-1]
