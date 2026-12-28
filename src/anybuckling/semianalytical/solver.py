@@ -3725,7 +3725,7 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 # 200 random panels with stresses that vary along the edges were compared with
 # an earlier table only: at most 0.5 % below.
 # Not covered: stiffened panels wider than long, see
-# ``VERY_WIDE_PANEL_RATIO``.  Plates with short sides above 140 t are
+# ``SHORTEST_MEASURED_PANEL_RATIO``.  Plates with short sides above 140 t are
 # marked (``VERY_SLENDER_PLATE_RATIO``).
 # The number of products costs time: a stiffened panel takes 0.07 s in the
 # median, above 60 t 0.5 s, and a long slender one with several critical shapes
@@ -3744,9 +3744,15 @@ SLENDER_PLATE_BASIS = (
 BASIS_REFERENCE_YIELD_STRAIN = 355.0 / 210000.0
 # On the plain b / t, unlike the rows above: 140 is the end of the measured range.
 VERY_SLENDER_PLATE_RATIO = 140.0
-# Stiffened panels shorter than this share of the stiffener spacing are marked:
-# the basis converges slowly there (the known cases are at 0.2 to 0.3).
-VERY_WIDE_PANEL_RATIO = 0.4
+# Stiffened panels with a smaller length / spacing are marked: the accuracy above
+# was measured from 1 upwards.  Below, high pressure makes the basis converge
+# slowly.  Largest errors found at usage factors up to 2: 1.2 % at 0.5 (3.1 % in a
+# review of an earlier table), 5 % at 0.39 (6 % at 0.4 in that review) and 10.4 %
+# at 0.2; above 2 up to 27 % (at 0.3).
+# Unstiffened plates are not marked: with uniform edge stresses a plate turned by
+# 90 degrees is the same problem with the same basis, and gives the same usage
+# factor.
+SHORTEST_MEASURED_PANEL_RATIO = 1.0
 # Plates above 200 t are outside the range of validity in the PULS manual.
 MAX_SHORT_SIDE_SLENDERNESS = 200.0
 
@@ -8185,8 +8191,13 @@ def _slender_plate_downgrades(panel: S3PanelInput | U3PanelInput) -> list[str]:
     downgrades = []
     if _exceeds(_short_side_slenderness(panel), VERY_SLENDER_PLATE_RATIO):
         downgrades.append("very-slender-plate:first-yield-up-to-3-percent-unconservative-at-usage-factors-up-to-2")
-    if isinstance(panel, S3PanelInput) and _exceeds(VERY_WIDE_PANEL_RATIO, panel.length / max(panel.width, EPS)):
-        downgrades.append("very-wide-stiffened-panel:first-yield-up-to-20-percent-unconservative")
+    if isinstance(panel, S3PanelInput) and _exceeds(
+        SHORTEST_MEASURED_PANEL_RATIO, panel.length / max(panel.width, EPS)
+    ):
+        downgrades.append(
+            "stiffened-panel-wider-than-long:"
+            "first-yield-up-to-11-percent-unconservative-at-usage-factors-up-to-2"
+        )
     return downgrades
 
 

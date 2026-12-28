@@ -254,9 +254,10 @@ def test_stiffened_panels_much_wider_than_long_are_marked():
     stiffener = ('T-bar', 300, 12, 150, 15)
     wide = S.solve_s3_panel(s3(700, 3400, 22, stiffener, sx=40, sy=40))
     assert wide.valid and wide.confidence == 'low'
-    assert any('very-wide-stiffened-panel' in reason for reason in wide.confidence_reasons)
-    square = S.solve_s3_panel(s3(1500, 3400, 22, stiffener, sx=40, sy=40))
-    assert square.valid and not any('very-wide' in reason for reason in square.confidence_reasons)
+    assert any('stiffened-panel-wider-than-long' in reason for reason in wide.confidence_reasons)
+    # Length / spacing 0.44 was not marked; review round 5 found 3.1 % at 0.5.
+    square = S.solve_s3_panel(s3(3400, 3400, 22, stiffener, sx=40, sy=40))
+    assert square.valid and not any('wider-than-long' in reason for reason in square.confidence_reasons)
 
 
 # B5 -- unequal axial end stresses of the same sign ----------------------------------------------------------------------
@@ -1687,3 +1688,27 @@ def test_v2_jump_at_a_row_is_below_one_percent(limit, length, load):
     assert len(S.plate_mode_pairs(panels[1], config)) > len(S.plate_mode_pairs(panels[0], config))
     below, above = [solve(panel).ultimate_usage_factor for panel in panels]
     assert above == pytest.approx(below, rel=1e-2)
+
+
+def test_v3_stiffened_panels_wider_than_long_are_marked():
+    '''Review: length / spacing 0.5, 0.979 instead of 1.0105 without a mark.'''
+    stiffener = ('T-bar', 300, 12, 150, 20)
+    panel = s3(700, 1400, 700 / 45, stiffener, fy=460, sy=180, tau=-165, p=.42)
+    for length, marked in ((700, True), (1386, True), (1400, False), (2100, False)):
+        result = solve(replace(panel, length=length))
+        assert result.valid and any('wider-than-long' in reason for reason in result.confidence_reasons) == marked
+        assert not marked or result.confidence == 'low'
+
+
+@pytest.mark.parametrize('ratio, slenderness, load', [
+    (1.4, 45, dict(sx=60, sy=180, tau=165, p=.42)), (2.0, 45, dict(sx=0, sy=180, tau=165, p=.42)),
+    (2.5, 80, dict(sx=-60, sy=90, tau=80, p=.05)), (4.0, 45, dict(sx=20, sy=100, tau=60, p=.1)),
+])
+def test_v3_an_unstiffened_plate_can_be_turned(ratio, slenderness, load):
+    '''Guard: a plate wider than long is the same problem as the turned one, so it needs no mark.'''
+    turned = dict(load, sx=load['sy'], sy=load['sx'])
+    wide = solve(u3(800, 800 * ratio, 800 / slenderness, fy=460, **load))
+    long = solve(u3(800 * ratio, 800, 800 / slenderness, fy=460, **turned))
+    assert wide.ultimate_usage_factor == pytest.approx(long.ultimate_usage_factor, rel=1e-6)
+    assert wide.elastic_buckling_usage_factor == pytest.approx(long.elastic_buckling_usage_factor, rel=1e-6)
+    assert not any('wider' in reason for reason in wide.confidence_reasons)
