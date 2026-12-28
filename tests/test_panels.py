@@ -209,9 +209,11 @@ def test_side_of_the_pressure(push, face, side):
 
 
 def test_pressure_that_can_change_sign_acts_on_both_sides():
-    result, = check_panel(panel(), [PanelLoad(60e6, 20e6, 10e6, 0.004e6, 0.016e6)])
+    result, = check_panel(panel(), [PanelLoad(60e6, 20e6, 10e6, 0.004e6, 0.016e6)])         # 20 kPa to the front, 12 kPa to the back
+    one, other = flat(700, 3000, side='plate side', **LOAD), flat(700, 3000, side='stiffener side', **{**LOAD, 'pressure': .012})
+    assert result.uf == pytest.approx(max(one, other), rel=1e-12)
+    result, = check_panel(panel(), [PanelLoad(60e6, 20e6, 10e6, 0, 0.02e6)])                # the same on both sides
     assert result.uf == pytest.approx(flat(700, 3000, side='both sides', **LOAD), rel=1e-12)
-    assert result.inputs['pressure_side'] == 'both sides'
 
 
 # --- which plate and stiffener ---------------------------------------------------------------------------------------------
@@ -425,9 +427,124 @@ def test_a_pressure_acts_on_both_sides_only_if_it_changes_sign():
     above, zero, below = (check_panel(made, [PanelLoad(55e6, pressure=(mean, 1000, 0), pressure_spread=4000)])[0] for mean in (4500.000001, 4500, 4499.999999))
     assert above.uf == pytest.approx(0.9900597280330035, rel=1e-9) and zero.uf == pytest.approx(above.uf, rel=1e-8)
     assert above.inputs['pressure_side'] == zero.inputs['pressure_side'] == 'stiffener side'
-    assert below.inputs['pressure_side'] == 'both sides' and below.uf > 1.3
+    assert below.inputs['pressure_side'] == 'stiffener side' and below.uf == pytest.approx(above.uf, rel=1e-8)
     onwards, = check_panel(panel(sides=(stiffener(continues=(True, False)),) * 2), [PanelLoad(50e6, 30e6, pressure=20e3, pressure_spread=20e3)])
     assert onwards.uf == pytest.approx(0.995490, abs=1e-6)
+
+
+@pytest.mark.parametrize('face', ['front', 'back'])
+@pytest.mark.parametrize('turned', [1, -1])
+def test_each_side_gets_its_own_highest_pressure(face, turned):
+    '''From 9 kPa on one side to a pressure on the other: no jump at zero, and as with 9 kPa on both sides at the end.'''
+    made = panel(6.0, sides=(stiffener(face=face, continues=(False, False)),) * 2)
+    def result(low):
+        return check_panel(made, [PanelLoad(55e6, pressure=(turned * (9000 + low) / 2, 9000 - low, 0))])[0]
+    zero, lows = result(0).uf, (-1.5e-11, -1, -100, -1000, -3000, -6000, -9000)
+    ufs = [result(low).uf for low in lows]
+    assert ufs[0] == pytest.approx(zero, rel=1e-9) and ufs[1] == pytest.approx(zero, rel=1e-3) and ufs[2] == pytest.approx(zero, rel=5e-3)
+    assert ufs == sorted(ufs)
+    assert ufs[-1] == pytest.approx(flat(700, 6000, 'Sniped', sigma_x1=55, sigma_x2=55, pressure=.009), rel=1e-9)
+    for low, uf in zip(lows, ufs):
+        alone = [check_panel(made, [PanelLoad(55e6, pressure=value)])[0].uf for value in (turned * 9000, turned * low, 0)]
+        assert uf == pytest.approx(max(alone), rel=1e-12)
+
+
+@pytest.mark.parametrize('turned', [1, -1])
+@pytest.mark.parametrize('low', [-11.2e3, 27.4e3, 203.7e3])
+def test_p0_belongs_to_the_pressure_it_is_compared_with(turned, low):
+    '''p0 falls with the pressure, because the plate carries less: 203.718 kPa without pressure, 203.708 kPa at itself.'''
+    side = stiffener(StiffenerSection('T', 0.266, 0.011, 0.538, 0.029), 1.2, (False, False), 'front' if turned < 0 else 'back')
+    made = Panel(3.32, 1.2, 0.0149, ('girder', 'girder'), (side, side), 210e9, 0.3, 460e6)
+    load = lambda low, high: PanelLoad(38e6, 66e6, pressure=turned * (low + high) / 2, pressure_spread=(high - low) / 2)
+    whole, below, above = check_panel(made, [load(low, 246e3), load(203708, 203708), load(203709, 203709)])
+    assert below.uf == pytest.approx(1.00939335, rel=1e-8) and above.uf < 0.8
+    assert whole.uf >= below.uf
+
+
+def test_each_p0_is_calculated_from_just_below(monkeypatch):
+    '''Where the stress at an edge changes sign both signs are calculated, each with its own p0.'''
+    seen, calculate = [], FlatStru.get_buckling_results
+
+    def noted(self, *args, **options):
+        results = calculate(self, *args, **options)
+        seen.append((self._FlatStructure._lat_press, list(self._FlatStructure.pressures_p0)))
+        return results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', noted)
+    side = stiffener(StiffenerSection('T', 0.266, 0.011, 0.538, 0.029), 1.2, (False, False), 'back')
+    made = Panel(3.32, 1.2, 0.0149, ('girder', 'girder'), (side, side), 210e9, 0.3, 460e6)
+    check_panel(made, [PanelLoad((0, 0, 200e6), 66e6, pressure=5e5 / 2, pressure_spread=5e5 / 2)])
+    both = [(pressure, p0) for pressure, p0 in seen if len(p0) == 2]
+    assert both and max(abs(p0[0] / p0[1] - 1) for _pressure, p0 in both) > 0.01
+    for number in (0, 1):
+        assert any(0 < p0[number] - pressure <= 1e-8 * pressure for pressure, p0 in both), number
+    assert len(seen) < 200
+
+
+def test_the_search_for_p0_ends_between_nearly_equal_pressures(monkeypatch):
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    side = EdgeStiffener(StiffenerSection('T', .3049519695519072, .021845151598874797, .16284892147643593, .03160027936662716), 1.8719115051549422, (True, True))
+    made = Panel(7.103160198101611, 1.8719115051549422, .013471793993505586, ('girder', 'girder'), (side, side), 210e9, .3, 355e6)
+    low, high = 51799.67707674529, 51799.677092285194
+    result, = check_panel(made, [PanelLoad(0, 48860304.68013389, pressure=(low + high) / 2, pressure_spread=(high - low) / 2)])
+    assert result.uf == pytest.approx(4.574897653878209, rel=1e-7) and len(calls) <= 80
+
+
+@pytest.mark.parametrize('web, f, highest, inside, uf', [
+    (.011, .62003, 126305.20310840486, 126305.20310840485, 1.00939342847),              # the highest pressure is p0 itself
+    (.01190331087640134, 1, 207620.3878901907, 203549.39990252128, 1.001864143375)])    # the shear force reduces the web 0.00002 Pa below p0
+def test_the_last_pressure_below_p0_counts(web, f, highest, inside, uf):
+    side = EdgeStiffener(StiffenerSection('T', .266, web, .538, .029), 1.2, (False, False))
+    made = Panel(3.32, 1.2, .0149, ('girder', 'girder'), (side, side), 210e9 * f, .3, 460e6 * f)
+    whole, there = check_panel(made, [PanelLoad(38e6 * f, 66e6 * f, pressure=mean, pressure_spread=spread) for mean, spread in (
+        (500 - highest / 2, 500 + highest / 2), (-inside, 0))])
+    assert there.uf == pytest.approx(uf, rel=1e-9) and whole.uf >= there.uf * (1 - 1e-12)
+
+
+def test_the_numbers_next_to_p0_count():
+    '''The rounding of p0 itself: the pressure reaches it, and with the next number that a computer has it is below p0 again.'''
+    side = EdgeStiffener(StiffenerSection('T', .2659045386762091, .011900027784940842, .5379131633859582, .028991196675686847),
+                         1.2005757010758595, (False, False))
+    made = Panel(3.31895911854301, 1.2005757010758595, .014889715926561058, ('girder', 'girder'), (side, side), 210e9, .3, 460e6)
+    whole, there = check_panel(made, [PanelLoad(37.98478469142926e6, 65.96734921932652e6, pressure=mean, pressure_spread=spread)
+                                      for mean, spread in ((-101500, 102500), (-203387.5567010801, 0))])
+    assert there.uf > 1.002 and whole.uf >= there.uf
+    mean = -203387.55670108012                          # both ends of the range reach p0, and one number between them does not
+    narrow, = check_panel(made, [PanelLoad(37.98478469142926e6, 65.96734921932652e6, pressure=mean, pressure_spread=2 * math.ulp(mean))])
+    assert narrow.uf >= there.uf
+
+
+@pytest.mark.parametrize('mean, spread, number', [(4e3, 0, 1), (4e3, 4e3, 2), (4e3, 3e3, 2), (0, 8e3, 4), (1e3, 8e3, 4), (0, 0, 1)])
+def test_a_panel_without_p0_is_calculated_a_few_times_only(monkeypatch, mean, spread, number):
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    result, = check_panel(panel(), [PanelLoad(10e6, pressure=mean, pressure_spread=spread)])
+    assert result.uf < .9 and len(calls) == number
+
+
+def test_a_p0_that_does_not_vary_is_found_in_a_few_steps(monkeypatch):
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    result, = check_panel(panel(), [PanelLoad(20e6, 10e6, pressure=0, pressure_spread=30e3)])
+    assert result.uf == pytest.approx(.349806508377714, rel=1e-9)
+    assert len(calls) <= 2 * (2 + 17 + 8)         # both sides: the ends, the numbers next to p0, and the search
+
+
+def test_a_p0_that_two_stress_combinations_share_is_searched_for_once(monkeypatch):
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    result, = check_panel(panel(), [PanelLoad((0, 0, 20e6), (5e6, 20e6, 0), pressure=20e3, pressure_spread=60e3)])
+    assert result.uf == pytest.approx(0.57626203024447, rel=1e-9) and len(calls) < 235         # 202, and 268 with every one searched for
+
+
+def test_the_opposite_side_counts_below_p0_on_each_side():
+    '''p0 is 29.3 kPa. Just below it the other side also gets p0, with a web that the shear force has nearly used up.'''
+    made = panel(5.0, 1.5, 0.022, sides=(stiffener(StiffenerSection('T', 0.13, 0.006, 0.12, 0.008), 1.5, (True, False)),) * 2)
+    load = lambda low, high: PanelLoad(-45e6, 167e6, 5e6, pressure=(low + high) / 2, pressure_spread=(high - low) / 2)
+    for low, high, there in ((-1e3, 30e3, (29.3e3,)), (-30e3, 1e3, (-29.3e3,)), (-29.5e3, 30.5e3, (-29.3e3, 29.3e3)), (-30.5e3, 29.5e3, (-29.3e3, 29.3e3))):
+        changing, *even = check_panel(made, [load(low, high)] + [load(p, p) for p in (low, 0, *there, high)])
+        for name in changing.checks:
+            assert changing.checks[name] >= max(item.checks[name] for item in even), (low, high, name)
 
 
 def test_the_lowest_pressure_counts_where_the_other_side_must_be_checked():

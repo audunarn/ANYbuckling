@@ -28,9 +28,9 @@ Rules that are not in the standard. All are on the safe side, except that a free
   A result that passes with less than 2 % to spare is calculated at more places in between. Of 1313 random panels loaded until
   they only just pass, two then had a place inside that fails, by at most 0.004 %.
 * The wider of the plates on the two sides of a stiffener is its spacing.
-* A pressure that changes sign within the panel acts on both sides, and no pressure is calculated too. One that only
-  varies counts with its highest and its lowest value and just below p0 of (7.8), because the opposite side is also
-  checked where it is below p0.
+* A pressure that varies counts with its highest and its lowest value and just below p0 of (7.8), because the opposite side
+  is also checked where it is below p0. One that changes sign within the panel counts on each side with the highest value
+  on that side, just below p0, and with no pressure.
 * At a stiffener that ends, the plate that takes over its force is half of the panel on each side. All other checks use the
   wider of the two panels.
 * A stress of exactly zero at one end, with tension at the
@@ -456,14 +456,13 @@ def _stresses(load, along, close):
 
 
 def _pressures(load, front):
-    '''(pressure, side it acts on) for every pressure to calculate, the highest first. front: the stiffener is on the front.'''
+    '''(side, highest, lowest pressure on it) for each side that pressure acts on. front: the stiffener is on the front.'''
     push, spread = load.pressure[0], (abs(load.pressure[1]) + abs(load.pressure[2])) / 2 + load.pressure_spread
     highest, lowest = abs(push) + spread, abs(push) - spread
-    if lowest < -_ROUNDING * highest:
-        # The moment from a tension in the stiffener acts against that of the pressure, so the smallest pressure counts too.
-        return [(highest, 'both sides'), (0.0, 'both sides')]
-    side = 'plate side' if (push >= 0) == front else 'stiffener side'
-    return [(highest, side), (max(lowest, 0.0), side)] if spread else [(highest, side)]
+    side, other = ('plate side', 'stiffener side') if (push >= 0) == front else ('stiffener side', 'plate side')
+    if lowest < 0:
+        return [(side, highest, 0.0), (other, -lowest, 0.0)]
+    return [(side, highest, lowest)]
 
 
 def _results(made, load, along, front, close):
@@ -474,17 +473,60 @@ def _results(made, load, along, front, close):
         made.set_buckling_parameters(calculation_method=METHOD, pressure_side=side)
         return stresses, pressure, side, made.get_buckling_results()
 
+    def above():
+        '''How far each p0 of the last results is above their pressure, N/mm2, as compared in FlatStru.'''
+        return [p0 - made._FlatStructure._lat_press * made._FlatStructure._lat_load_factor for p0 in made._FlatStructure.pressures_p0]
+
+    def next_to(pressure, stresses, side, lowest, highest):
+        '''The results at the numbers next to a pressure on p0. Rounding can put them on the other side of p0 or of another limit.'''
+        near = [pressure]
+        for _ in range(8):
+            near = [math.nextafter(near[0], lowest), *near, math.nextafter(near[-1], highest)]
+        for value in dict.fromkeys(near):
+            yield calculated(stresses, value, side)
+
+    def last_below_p0(stresses, side, lowest, highest, number, over, under):
+        '''The last pressure below its own p0, to the last number that a computer has.
+
+        p0 varies a little with the pressure, so it is searched for: along the line between two pressures on either side of it, and
+        then by halves. More than one p0 between them needs stresses far above yield.
+        '''
+        for step in range(200):
+            middle = lowest + (highest - lowest) * (over / (over - under) if step < 6 else .5)
+            if step < 6:
+                middle *= 1 + (-1) ** step * _ROUNDING          # to come close from both sides
+            if not lowest < middle < highest:
+                if step < 6:
+                    continue
+                break
+            calculated(stresses, middle, side)
+            left = above()[number]
+            if left > 0:
+                lowest, over = middle, left
+            else:
+                highest, under = middle, left
+        return lowest
+
     pressures = _pressures(load, front)
-    (highest, side), (lowest, _side) = pressures[0], pressures[-1]
     for stresses in _stresses(load, along, close):
-        for pressure, on in pressures:
-            yield calculated(stresses, pressure, on)
-        if side != 'both sides':
+        for side, highest, lowest in pressures:
+            yield calculated(stresses, highest, side)
+            if lowest == highest:
+                continue
+            under = above()
+            # The moment from a tension in the stiffener acts against that of the pressure, so the lowest pressure counts too.
+            yield calculated(stresses, lowest, side)
             # The side opposite to the pressure counts below p0 of (7.8) only, and most just below it: the web is weakest there.
-            for limit in made._FlatStructure.pressures_p0:
-                just_below = limit * 1e6 * (1 - _CLOSE)
-                if lowest < just_below < highest:
-                    yield calculated(stresses, just_below, side)
+            ends = list(zip(above(), under))
+            for first, last in dict.fromkeys(ends):         # combinations of the end stresses can share a p0
+                number = ends.index((first, last))
+                close = _ROUNDING * highest / 1e6
+                if last <= 0 < first:
+                    at = [last_below_p0(stresses, side, lowest, highest, number, first, last)]
+                else:
+                    at = [end for end, left in ((lowest, first), (highest, last)) if end > 0 and abs(left) <= close]
+                for pressure in at:
+                    yield from next_to(pressure, stresses, side, lowest, highest)
 
 
 def _check(panel, models, load, gamma_M, about, close=False):
