@@ -1651,10 +1651,11 @@ def test_v1_no_jump_at_the_former_limit(panel):
 
 
 def test_v1_basis_depends_on_the_normalised_slenderness_only():
+    '''From the reference yield strain upwards; below it b / t counts, see test_w1.'''
     config = S.S3SolverConfig()
     for slenderness in (15, 22, 30, 41, 48, 60, 80, 100, 130):
         reference = S.plate_mode_pairs(u3(2000, 800, 800 / slenderness, sx=100), config)
-        for fy, modulus in ((235, 210000), (460, 190000), (690, 205000)):
+        for fy, modulus in ((355, 200000), (460, 190000), (690, 205000)):
             t = 800 / slenderness * math.sqrt(fy / 355 * 210000 / modulus)
             assert S.plate_mode_pairs(with_modulus(u3(2000, 800, t, fy=fy, sx=100), modulus), config) == reference
 
@@ -1681,8 +1682,8 @@ def test_v2_worst_panels_are_within_one_percent(panel, reference):
     (135, 1200, dict(fy=426, sx=41, sy=-185, tau=209, p=.061)), (165, 800, dict(fy=660, sx=-138, sy=-114, tau=359)),
 ])
 def test_v2_jump_at_a_row_is_below_one_percent(limit, length, load):
-    '''Guard for the rows of the normalised slenderness, limit = b / t (fy / 355)^0.5 at E = 210000.'''
-    slenderness = limit / math.sqrt(load['fy'] / 355)
+    '''Guard for the rows, limit = b / t max(1, fy / 355)^0.5 at E = 210000.'''
+    slenderness = limit / math.sqrt(max(1, load['fy'] / 355))
     panels = [u3(length, 800, 800 / (slenderness * f), **load) for f in (1 - 1e-6, 1 + 1e-6)]
     config = S.S3SolverConfig()
     assert len(S.plate_mode_pairs(panels[1], config)) > len(S.plate_mode_pairs(panels[0], config))
