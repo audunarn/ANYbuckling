@@ -35,6 +35,8 @@ Rules that are not in the standard. All are on the safe side, except that a free
   wider of the two panels.
 * A pressure up to 30 % above p0 of (7.8) has a warning with the usage factor just below p0, where the opposite side counts too.
   p0 follows from the stress across the stiffeners, so a small change of the stress can lead there.
+* Tension up to 25 MPa across a plate without stiffeners, but with shear, has a warning if the usage factor with the least
+  compression is higher: the shear resistance goes from (6.14) to (6.19) there at once.
 * A stress of exactly zero at one end, with tension at the
   other, is calculated as the least tension and as the least compression.
 * A plate thicker than one fifth of its shorter side is refused, and so is a flange that does not fit in
@@ -87,6 +89,8 @@ _LARGEST_STRESS = 1e12
 _ROUNDING = 8 * sys.float_info.epsilon
 _CLOSE_TO_P0 = 0.30         # of p0. It varies with the stresses, and coarse elements have moved it by 20 %
 _NEXT_TO_P0 = 1e-4          # of p0
+_CLOSE_TO_ZERO = 25e6       # Pa, tension across the plate: what 99 % of coarse meshes of two barges missed of it at most
+_LEAST = 1e3                # Pa, a compression or tension without any other effect
 _THICKEST = 0.2             # of the shorter side of a plate
 _JUST_PASSES = 0.98                 # above this a passing result is calculated at more places
 _BETAS = ('1.0', 'eq. 7.35 (stocky plates)')
@@ -373,7 +377,7 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
         result = _check(panel, models, load, gamma_M, about, limits)
         if result.passed and result.uf > _JUST_PASSES:
             result = _check(panel, models, load, gamma_M, about, limits, close=True)
-        results.append(_warned(result, limits))
+        results.append(_warned_of_shear(panel, models, load, gamma_M, about, _warned(result, limits)))
     return tuple(results)
 
 
@@ -391,6 +395,34 @@ def _warned(result, limits):
     ends = list(dict.fromkeys(f'{p0 / 1e3:.4g}' for p0 in (min(higher)[0], max(higher)[0])))
     text = (f"the pressure is above p0, the limit of the standard (7.8), but close to it (about {' to '.join(ends)} kPa): below p0 the "
             f'opposite side of the plate counts too, and the usage factor is up to {max(below for _p0, below in higher):.4g} and not {result.uf:.4g}')
+    return replace(result, warnings=(*result.warnings, text))
+
+
+def _warned_of_shear(panel, models, load, gamma_M, about, result):
+    '''
+    The result with a warning where the least compression across the plate has a higher usage factor, by more than about 0.1 %.
+
+    With any compression in that direction the shear resistance is that of (6.19), otherwise the higher one of (6.14). Both are for a
+    plate without stiffeners only.
+    '''
+    if result.status != 'calculated' or not any(load.tau_xy):
+        return result
+    worst, tension = result.uf, 0.0
+    for name in dict.fromkeys('sigma_y' if along else 'sigma_x' for _made, item, along, *_rest in models if item is None):
+        mean, *changes = getattr(load, name)
+        highest = mean + sum(map(abs, changes)) / 2
+        if not -_CLOSE_TO_ZERO <= highest <= 0:
+            continue
+        def use(stress):
+            there = _check(panel, models, replace(load, **{name: (mean - highest + stress, *changes)}), gamma_M, about, [])
+            return there.uf if there.status == 'calculated' else 0.0
+        least = use(_LEAST)
+        if least > worst * (1 + 10 * _NEXT_TO_P0) and least > use(-_LEAST) * (1 + 10 * _NEXT_TO_P0):      # the jump, not the lost tension
+            worst, tension = least, abs(highest)
+    if worst == result.uf:
+        return result
+    text = (f"the stress across the plate is close to zero ({f'{tension / 1e6:.3g} MPa tension' if tension else 'no compression'}): with any "
+            f'compression the standard gives a lower shear resistance (6.19), and the usage factor is up to {worst:.4g} and not {result.uf:.4g}')
     return replace(result, warnings=(*result.warnings, text))
 
 
