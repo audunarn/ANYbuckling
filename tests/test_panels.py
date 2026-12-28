@@ -480,6 +480,16 @@ def test_each_p0_is_calculated_from_just_below(monkeypatch):
     assert len(seen) < 100
 
 
+def test_the_search_for_p0_ends_where_the_pressures_are_nearly_equal(monkeypatch):
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    side = EdgeStiffener(StiffenerSection('T', .3049519695519072, .021845151598874797, .16284892147643593, .03160027936662716), 1.8719115051549422, (True, True))
+    made = Panel(7.103160198101611, 1.8719115051549422, .013471793993505586, ('girder', 'girder'), (side, side), 210e9, .3, 355e6)
+    low, high = 51799.67707674529, 51799.677092285194
+    result, = check_panel(made, [PanelLoad(0, 48860304.68013389, pressure=(low + high) / 2, pressure_spread=(high - low) / 2)])
+    assert result.uf == pytest.approx(4.574897653878209, rel=1e-7) and len(calls) <= 5
+
+
 def test_the_opposite_side_counts_below_p0_on_each_side():
     '''p0 is 29.3 kPa. Just below it the other side also gets p0, with a web that the shear force has nearly used up.'''
     made = panel(5.0, 1.5, 0.022, sides=(stiffener(StiffenerSection('T', 0.13, 0.006, 0.12, 0.008), 1.5, (True, False)),) * 2)

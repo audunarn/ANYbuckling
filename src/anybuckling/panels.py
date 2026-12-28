@@ -478,8 +478,13 @@ def _results(made, load, along, front, close):
         return made._FlatStructure.pressures_p0[number] * 1e6 - pressure
 
     def just_below_p0(stresses, side, lowest, highest, number, over, under):
-        '''The results at the pressure just below its own p0. p0 varies a little with the pressure, so it is searched for.'''
+        '''The results at the pressure just below its own p0. p0 varies a little with the pressure, so it is searched for.
+
+        The two pressures are on either side of one p0. More than one between them needs stresses far above yield.
+        '''
         for step in range(200):
+            if highest - lowest <= 4 * _CLOSE * highest:
+                return calculated(stresses, lowest, side)
             found = lowest + (highest - lowest) * (over / (over - under) if step % 3 < 2 else 0.5)
             pressure = max(found * (1 - _CLOSE), lowest)
             results = calculated(stresses, pressure, side)
