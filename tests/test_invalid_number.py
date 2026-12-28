@@ -239,3 +239,51 @@ def test_every_check_of_a_member_counts(monkeypatch, name, call):
     monkeypatch.setattr(ec3, name, one_invalid)
     with pytest.raises(ValueError, match='outside the range of numbers'):
         member()
+
+
+def cylinder_with(cylinder_builder, domain, **stresses):
+    made = cylinder_builder(domain)
+    made.set_stresses(**{'sasd': -20, 'smsd': 5, 'tQsd': 1, 'shsd': 0, **stresses})
+    return made
+
+
+@pytest.mark.parametrize('domain, owner, name', [
+    ('Longitudinal Stiffened shell', cylinders.Structure, 'get_torsional_moment_venant'),
+    ('Ring Stiffened shell', cylinders.Structure, 'get_torsional_moment_venant'),
+    ('Ring Stiffened shell', cylinders.Structure, 'get_moment_of_intertia'),
+    ('Ring Stiffened shell', cylinders.Structure, 'get_cross_section_area'),
+    ('Ring Stiffened shell', cylinders.CylinderAndCurvedPlate, '_ring_stress_alpha'),
+    ('Ring Stiffened shell', cylinders.CylinderAndCurvedPlate, '_maximum_axial_compression'),
+    ('Unstiffened shell', cylinders.CylinderAndCurvedPlate, '_unstiffened_shell_fak'),
+    ('Longitudinal Stiffened shell', cylinders.CylinderAndCurvedPlate, 'get_Itot')])
+@pytest.mark.parametrize('optimizing', [False, True])
+def test_a_step_with_an_invalid_number_stops_the_cylinder(cylinder_builder, monkeypatch, domain, owner, name, optimizing):
+    """An invalid number compared with a limit is on neither side of it, so each step stops with its own."""
+    made = cylinder_with(cylinder_builder, domain)
+    made.get_buckling_results()
+    kind = {staticmethod: staticmethod, classmethod: classmethod}.get(type(owner.__dict__[name]), lambda given: given)
+    monkeypatch.setattr(owner, name, kind(lambda *args, **options: NAN))
+    with pytest.raises(ValueError, match='not a number'):
+        made._CylinderMain.get_utilization_factors(optimizing=optimizing)
+
+
+@pytest.mark.parametrize('call', [0, 1])
+@pytest.mark.parametrize('minor', [False, True])
+def test_every_part_of_a_member_counts(monkeypatch, call, minor):
+    section, calls, real = MemberSection.welded_i(.3, .3, .0225, .033), [], ec3._cross_section_factor
+
+    def one_invalid(*args):
+        calls.append(None)
+        return NAN if len(calls) == call + 1 else real(*args)
+    monkeypatch.setattr(ec3, '_cross_section_factor', one_invalid)
+    parts = [(1e4, 1.0, False), (2e4, .9, minor)]
+    with pytest.raises(ValueError, match='outside the range of numbers'):
+        ec3._section_with_shear_lag(section, True, 355e6, 1e5, parts, [(0.0, 1.0, False)])
+
+
+def test_the_moments_and_lengths_of_a_member_count():
+    section = MemberSection.rolled_i(.3, .15, .0071, .0107, .015)
+    with pytest.raises(ValueError, match='outside the range of numbers'):
+        ec3._moment_with_shear_lag(section, 'y', True, [(1e4, 1.0, False), (NAN, 1.0, False)], section.Wpl_y)
+    with pytest.raises(ValueError, match='outside the range of numbers'):
+        ec3._shear_lag(NAN, 1e4, 2e4, 0.0, 4.0)

@@ -18,6 +18,18 @@ def _worst(results):
     return next((result for result in results if result['UF'] != result['UF']), None) or max(results, key=lambda result: result['UF'])
 
 
+def _valid(step, *values):
+    '''
+    Raises ValueError if one of the values is not a number.
+
+    Compared with a limit such a number is on neither side of it, so a check that compares it can be left out. Therefore each
+    step of the calculation stops with its own invalid numbers. nan stands for a stiffener that is not there: leave those out.
+    '''
+    for value in values:
+        if value != value:
+            raise ValueError('A calculated value is not a number: ' + step)
+
+
 class Shell():
     '''
     Small class to contain shell properties.
@@ -792,6 +804,11 @@ class CylinderAndCurvedPlate():
         tsd = np.array(np.abs(tsd))
         sjsd = np.sqrt(sxsd**2 - sxsd*shsd + shsd**2+3*tsd**2)
 
+        rings = [number for number, ring in enumerate([self._RingStf, self._RingFrame]) if ring is not None]
+        _valid('stresses and section data', sjsd[0], sxsd[0], *shsd.tolist(), *(cross_sec_data[0] if self._LongStf is not None else ()))
+        for number in rings:
+            _valid('stresses and section data', shRsd[number], *parameters[number], *cross_sec_data[number + 1])
+
         return {'sjsd': sjsd, 'parameters': parameters, 'cross section data': cross_sec_data,
                 'shRsd': shRsd, 'shsd': shsd, 'sxsd': sxsd}
 
@@ -881,6 +898,7 @@ class CylinderAndCurvedPlate():
             fks = fy/math.sqrt(1+math.pow(lambda_s,4 ))
             gammaM = self._material_factor(lambda_s)
             uf = sjsd/(fks/gammaM)
+        _valid('strength of the shell', sjsd, ratio_sum, fks, uf)
         return {'sjsd': sjsd, 'ratio sum': ratio_sum, 'lambda_s': lambda_s, 'fks': fks, 'gammaM': gammaM,
                 'fksd': fks/gammaM, 'UF': uf}
 
@@ -1043,6 +1061,7 @@ class CylinderAndCurvedPlate():
                 shell_data = self.shell_buckling()
                 unstiffened = self.unstiffened_shell(shell_data=shell_data)
                 uf = unstiffened['UF unstiffened circular cylinder']
+                _valid('conical shell', uf)
                 if envelope is None or uf > envelope['UF unstiffened conical shell']:
                     envelope = {
                         'UF unstiffened conical shell': uf,
@@ -1255,6 +1274,7 @@ class CylinderAndCurvedPlate():
         provide_data['compression point'] = compression_point
 
         provide_data['shsd'] = shsd
+        _valid('shell between stiffeners', shsd, *(value for name, value in provide_data.items() if name.startswith(('fE', 'max axial'))))
         return provide_data
 
     def ring_stiffened_shell(self, data_shell_buckling = None, column_buckling_data = None):
@@ -1442,6 +1462,11 @@ class CylinderAndCurvedPlate():
         fk = [ring_strength(idx) for idx in [0,1]]
         gammaM = self._mat_factor # LRFD
         fkd = [fk[idx]/gammaM for idx in [0,1]]
+        for idx, ring in enumerate([self._RingStf, self._RingFrame]):
+            if ring is not None:
+                _valid('ring stiffener or ring frame', *(float(values[idx]) for values in (
+                    A, lef_used, r0, Ixreq, Ixhreq, Stocky_profile_factor, fT, fr_used, shRsd, Ih, IR, Iy, uf_moment_of_inertia,
+                    Ihmax, ih2, alfa, C1, C2, my, fE, lambda_, fk)))
         psd = np.array([0.75*fk[idx]*t*rf[idx]*(1+betta[idx])/(gammaM*math.pow(r,2)*(1-0.3/2)) for idx in [0,1]])
 
         uf_refined = [0.0 if not external_pressure else abs(self._psd/1e6)/val if val != 0 else math.inf
@@ -1530,6 +1555,7 @@ class CylinderAndCurvedPlate():
                                        self._stress_ratio((-sa if sa < 0 else 0)+(-sm if sm < 0 else 0), fEax) +
                                        self._stress_ratio(-shsd if shsd < 0 else 0, fElat) +
                                        self._stress_ratio(tsd, fEtors))
+            _valid('longitudinal stiffener', Se, Iy, *vals, fy_used, sa, sm)
             return {'sxsd_used': sa+sm, 'sjsd_used': sjsd, 'fksd': res['fksd'], 'UF': res['UF'], 'Se': Se}
 
         # Panel stiffener buckling at every point of the shell check: both bending extremes of a complete cylinder.
@@ -1666,6 +1692,7 @@ class CylinderAndCurvedPlate():
             stab_uf = math.inf
         else:
             stab_uf = sa0sd/fkcd + (sm1sd/(1 - sa0sd/fE))/fakd                         # (3.8.2)
+        _valid('column buckling', ic, fE, fak, lambda_, fkc, fakd, fkcd, stab_uf)
 
         return {'Need to check column buckling': bool(need_check),
                 'Column stability check': bool(stab_uf <= 1),
@@ -1731,6 +1758,7 @@ class CylinderAndCurvedPlate():
                 fEt = beta * G * It / Ipo + math.pow(math.pi, 2) * E * math.pow(hs, 2) * Iz / (Ipo * math.pow(lT, 2))
 
             lambdaT = math.sqrt(fy/fEt)
+            _valid('torsional buckling', eta, C, fEt, lambdaT)
 
             mu = 0.35*(lambdaT-0.6)
             fT = (1+mu+math.pow(lambdaT,2)-math.sqrt(math.pow(1+mu+math.pow(lambdaT,2),2)-4*math.pow(lambdaT,2)))\
@@ -1809,6 +1837,7 @@ class CylinderAndCurvedPlate():
             stab_uf = math.inf
         else:
             stab_uf = sa0sd / fkcd + (abs(smsd) / (1 - sa0sd / fE)) / fakd
+        _valid('column buckling', i, fE, fak, Lambda_, fkc, fakd, fkcd, stab_uf)
         stab_chk = stab_uf <= 1
 
         #print("Stability requirement satisfied") if stab_chk else print("Not acceptable")
@@ -1892,6 +1921,10 @@ class CylinderAndCurvedPlate():
         # print(stf_req_b , '>', bf)
         # print(hw_div_tw , '<', req_hw_div_tw)
         # print(ef_div_tw , '<', ef_div_tw_req)
+
+        for idx, obj in enumerate([self._LongStf, self._RingStf, self._RingFrame]):
+            if obj is not None:
+                _valid('size of the stiffeners', stf_req_h[idx], bf[idx], *(() if idx == 0 else (hw_div_tw[idx-1], ef_div_tw[idx-1])))
 
         chk1 = stf_req_h>=np.array([np.nan if self._LongStf is None else self._LongStf.hw,
                                   np.nan if self._RingStf is None else self._RingStf.hw,
