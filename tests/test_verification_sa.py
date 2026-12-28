@@ -277,8 +277,9 @@ def flat_panel(sx1, sx2, sy=0.0, tau=0.0, p=0.0):
 
 @pytest.mark.parametrize('ends', [(-170, -10), (-10, -170)])
 def test_b5_the_less_stressed_end_can_govern_the_yield_check(ends):
-    '''sy = -340: von Mises at the end with sx = -10 is larger than at the end with sx = -170 (Astra H01).'''
-    exact = math.sqrt(10 ** 2 - 10 * 340 + 340 ** 2) / 355 * 1.15
+    '''sy = -340: von Mises at the end with sx = -10 is larger than at the end with sx = -170 (Astra H01).
+    The plate has the strain of the stiffener, A_s / A = 4000 / 10000: its sigma_x is -10 - 0.3 x 340 x 0.4 = -50.8.'''
+    exact = math.sqrt(50.8 ** 2 - 50.8 * 340 + 340 ** 2) / 355 * 1.15
     result = flat_panel(*ends, sy=-340)
     assert result['ultimate UF'] >= exact * (1 - 1e-3)
 
@@ -403,15 +404,15 @@ def test_a2_plate_membrane_action_does_not_relieve_the_beam_column():
 # Review round 1 of 2026-12-27 ----------------------------------------------------------------------------------------------
 @pytest.mark.parametrize('panel, reference, basis', [
     # First yield of an independent energy minimisation with the given half-waves (review of 588c78b).
-    (s3(4120, 738, 13, ('Angle', 238, 11, 238, 26), fy=325, sx=16.8, sy=84.8, tau=38.8), 1.026836, (13, 2)),
+    (s3(4120, 738, 13, ('Angle', 238, 11, 238, 26), fy=325, sx=16.8, sy=84.8, tau=38.8), 1.022283, (13, 2)),
     (s3(4911.919547136329, 632.6175532400342, 5.270820570211069,
         ('T-bar', 214.75840551508372, 9.62027875447307, 375.8730046972029, 21.244786421153485), fy=390,
         # 3.49494 was the yield beyond a limit point at 1 / 3.7571 with the imperfection (2,1), see test_s1_row_912.
         # The imperfection (1,1), within 1 % of the lowest elastic factor, yields at 1 / 4.0046.
-        sx=218.8561719468798, sy=103.86666529140159, tau=20.02036437141193), 4.0046, (25, 4)),
+        sx=218.8561719468798, sy=103.86666529140159, tau=20.02036437141193), 3.992647, (25, 4)),
     (s3(4118.3616764732315, 737.9833270617548, 12.965910476567755,
         ('Angle', 237.8705266374554, 10.946652293553255, 237.8705266374554, 25.98457173980806),
-        sx=41.95812130249663, sy=211.8531972426081, tau=97.09424901935166), 2.52625, (13, 2)),
+        sx=41.95812130249663, sy=211.8531972426081, tau=97.09424901935166), 2.516174, (13, 2)),
 ])
 @pytest.mark.parametrize('step', [0.005, 0.05, 0.5])
 def test_r1_unstable_equilibria_are_not_accepted(panel, reference, basis, step):
@@ -839,15 +840,18 @@ def test_s1_no_capacity_beyond_the_first_limit_point():
 def test_s2_pressure_does_not_hide_the_governing_imperfection_sign(monkeypatch):
     '''Review: independent energy continuation 0.961635 / 1.016334 for the two signs, both stable up to yield.'''
     panel = s3(3200, 800, 800 / 110, ('T-bar', 300, 14, 160, 20), sx=112, sy=28, tau=56, p=.0556)
-    # 1.024528 with 35 x 13 half-waves of the plate (reference_path.plate_yield_load, review round 4).
-    assert solve(panel).ultimate_usage_factor == pytest.approx(1.024528, rel=1e-3)
+    # 1.024528 with 35 x 13 half-waves of the plate (reference_path.plate_yield_load, review round 4) and the nominal sigma_x
+    # in the plate; equal axial strain of plate and stiffener multiplies it by 1.027993 / 1.025106 (the same check).
+    assert solve(panel).ultimate_usage_factor == pytest.approx(1.027413, rel=1e-3)
     # The review had the 18 x 7 half-waves of the adaptive basis at that time.
     long, short = tuple(range(1, 19)), tuple(range(1, 8))
     monkeypatch.setattr(S, 'plate_mode_tuples', lambda panel, config: (long, short))
     monkeypatch.setattr(S, 'plate_mode_pairs', lambda panel, config: [(m, n) for m in long for n in short], raising=False)
-    assert solve(panel).ultimate_usage_factor == pytest.approx(1.016334, rel=2e-4)
+    # Equal axial strain: 1.019706 / 1.016758 and 0.966982 / 0.962238 with reference_path.plate_yield_load.
+    assert solve(panel).ultimate_usage_factor == pytest.approx(1.019281, rel=2e-4)
     signs = [result.ultimate_usage_factor for result, _ in paths(panel)][:2]
-    assert sorted(signs) == pytest.approx([0.961635, 1.016334], rel=2e-4)
+    assert max(signs) == pytest.approx(1.019281, rel=2e-4)
+    assert min(signs) == pytest.approx(0.966376, rel=1e-3)
     assert solve(panel).ultimate_usage_factor == max(signs)
 
 
@@ -919,7 +923,7 @@ def test_s3_change_of_basis_stays_small_with_tied_modes(slenderness):
         assert above == pytest.approx(below, rel=5e-3)
 
 
-@pytest.mark.parametrize('convention, reference', [('puls', 1.010484), ('mechanical', 1.002230)])
+@pytest.mark.parametrize('convention, reference', [('puls', 1.009433), ('mechanical', 1.001750)])
 @pytest.mark.parametrize('side', ['stiffener', 'both'])
 def test_s4_yield_between_the_end_and_midspan_of_a_sniped_stiffener(convention, reference, side):
     '''Review: tensile beam-column with adverse sinusoidal bow and linearly varying sigma_y, critical at x/L = 0.655.'''
@@ -930,7 +934,10 @@ def test_s4_yield_between_the_end_and_midspan_of_a_sniped_stiffener(convention, 
 
 
 def beam_column_scan(panel, load, stations=4001):
-    '''Largest yield ratio along a sniped stiffener in tension: finite differences for E I w'' - N w = M0(x).'''
+    '''Largest yield ratio along a sniped stiffener in tension: finite differences for E I w'' - N w = M0(x).
+
+    The transverse stress of the plate would change its length by nu sigma_y / E: the strain stress is E eps = sigma in the
+    stiffener and sigma - nu sigma_y in the plate, and both the force N and the moment N e hold for the whole section.'''
     sec_ = section(panel)
     x = np.linspace(0, panel.length, stations)
     h = x[1]
@@ -940,7 +947,7 @@ def beam_column_scan(panel, load, stations=4001):
     for side in (0, 1, -1):
         for bow in (1, -1):
             lateral = side * panel.pressure * panel.stiffener_spacing * x * (panel.length - x) / 2
-            straight = -force * sec_.z + lateral + bow * -force * panel.length / 1000 * np.sin(math.pi * x / panel.length)
+            straight = -force * sec_.z - NU * transverse * sec_.plate * sec_.z + lateral + bow * -force * panel.length / 1000 * np.sin(math.pi * x / panel.length)
             # M'' = N / (E I) M + (straight)'' with M = straight at both ends
             k = force / (E * sec_.inertia)
             band = np.zeros((3, stations))
@@ -950,11 +957,12 @@ def beam_column_scan(panel, load, stations=4001):
             right[[0, -1]] = straight[[0, -1]]
             from scipy.linalg import solve_banded
             moment = solve_banded((1, 1), band, right)
-            axial = -force / sec_.area
+            axial = -force / sec_.area - NU * transverse * sec_.plate / sec_.area
             for distance, plate in ((-sec_.top, False), (sec_.z - .5 * panel.plate_thickness, False),
                                     (sec_.z - .5 * panel.plate_thickness, True), (sec_.bottom, True)):
                 stress = axial + moment * distance / sec_.inertia
                 if plate:
+                    stress = stress + NU * transverse
                     stress = np.sqrt(stress ** 2 - stress * transverse + transverse ** 2 + 3 * (load * panel.shear_stress) ** 2)
                 worst = max(worst, float(np.abs(stress).max()) / panel.yield_stress_plate)
     return worst
@@ -1434,7 +1442,7 @@ FINE_PANELS = [
     (u3(1680, 800, 800 / 105, fy=460, sx=103.66197183098592, tau=147.71830985915494, p=.06926077097505669), 1.092517),
     (u3(1280, 800, 800 / 109, sx=83, tau=66, p=.04302668125578655), 0.702146),
     (u3(1680, 800, 800 / 135, sx=80, tau=114, p=.032334705075445815), 1.239421),
-    (s3(2400, 800, 800 / 43, ('T-bar', 300, 12, 150, 20), fy=460, sx=150, sy=70, tau=150, p=.3), 0.701058),
+    (s3(2400, 800, 800 / 43, ('T-bar', 300, 12, 150, 20), fy=460, sx=150, sy=70, tau=150, p=.3), 0.707496),
 ]
 
 
@@ -1741,9 +1749,11 @@ MILD = 90 * math.sqrt(355 / 235)
 
 @pytest.mark.parametrize('panel, reference', [
     # Independent equilibrium and membrane yield of the review, 28 x 16 and refined half-waves.
+    # Were 1.020133 and 1.008132 with the nominal sigma_x in the plate; reference_path.plate_yield_load gives the ratio for
+    # equal axial strain: 1.005698 / 1.016437 and 1.012462 / 1.007795 (28 x 16).
     (replace(s3(1600, 800, 800 / MILD, ('Angle', 220, 10, 90, 14), fy=235, sx=32, sy=-45, tau=58, p=.97),
-             yield_stress_stiffener=690), 1.020133),
-    (s3(1064, 800, 800 / MILD, ('T-bar', 300, 12, 150, 20), fy=235, sx=7, sy=23, tau=-44, p=.85), 1.008132),
+             yield_stress_stiffener=690), 1.009371),
+    (s3(1064, 800, 800 / MILD, ('T-bar', 300, 12, 150, 20), fy=235, sx=7, sy=23, tau=-44, p=.85), 1.012801),
 ])
 def test_w1_mild_steel_with_very_high_pressure(panel, reference):
     '''Was 2.1 and 1.8 % below, the first one a false pass.  The pressure is far above the measured range: marked.'''
