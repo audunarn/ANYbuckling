@@ -25,14 +25,17 @@ Rules that are not in the standard. All are on the safe side, except that a free
   span. For the variation in the other direction the most compressive and the most tensile end are both calculated,
   and the places between them where the formulas jump. A close scan of 12000 random panels found none that passes although
   a place inside it fails; where that place has a usage factor from 0.5 to 2, the result was at most 0.5 % lower.
+  A result that passes with less than 2 % to spare is calculated at more places in between. Of 1313 random panels loaded until
+  they only just pass, two then had a place inside that fails, by at most 0.004 %.
 * The wider of the plates on the two sides of a stiffener is its spacing.
-* A pressure that changes sign within the panel acts on both sides, and no pressure is calculated too. One that only varies counts with its highest and its
-  lowest value and just below p0 of (7.8), because the opposite side is also checked where it is below p0.
+* A pressure that changes sign within the panel acts on both sides, and no pressure is calculated too. One that only
+  varies counts with its highest and its lowest value and just below p0 of (7.8), because the opposite side is also
+  checked where it is below p0.
 * At a stiffener that ends, the plate that takes over its force is half of the panel on each side. All other checks use the
   wider of the two panels.
 * A stress of exactly zero at one end, with tension at the
   other, is calculated as the least tension and as the least compression.
-* A plate thicker than one fifth of its shorter side is refused.
+* A plate thicker than one fifth of its shorter side is refused, and so is a flange wider than the panel.
 * The highest usage factor of all these governs.
 '''
 import math
@@ -80,6 +83,7 @@ _LARGEST = {'length': 1000.0, 'width': 1000.0, 'other_width': 1000.0, 'thickness
 _LARGEST_STRESS = 1e12
 _ROUNDING = 8 * sys.float_info.epsilon
 _THICKEST = 0.2             # of the shorter side of a plate
+_JUST_PASSES = 0.98                 # above this a passing result is calculated at more places
 _BETAS = ('1.0', 'eq. 7.35 (stocky plates)')
 
 
@@ -324,6 +328,8 @@ def panel_refusals(panel):
                 refusals.append(Refusal('stiffener-not-carried', 'a stiffener that no girder or plate carries at its ends'))
             if span < max(width, item.other_width) * (1 - _CLOSE):
                 refusals.append(Refusal('span-shorter-than-spacing', 'a stiffener whose span is shorter than its spacing', '3.6'))
+            if item.section.bf > width * (1 + _CLOSE):
+                refusals.append(Refusal('flange-wider-than-panel', 'a stiffener flange that is wider than the panel'))
             for part, size, largest, equation in item.section.slenderness(panel.fy):
                 if size > largest * (1 + _CLOSE):
                     refusals.append(Refusal('stiffener-too-slender', 'a stiffener too slender for the formulas (RP-C201 9.1): '
@@ -352,7 +358,13 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
     if 'free' in panel.ends:
         notes.append(FREE_END)
     about = dict(notes=tuple(notes), not_checked=(GIRDER,) if 'girder' in panel.ends + panel.sides else ())
-    return tuple(_check(panel, models, load, gamma_M, about) for load in loads)
+    results = []
+    for load in loads:
+        result = _check(panel, models, load, gamma_M, about)
+        if result.passed and result.uf > _JUST_PASSES:
+            result = _check(panel, models, load, gamma_M, about, close=True)
+        results.append(result)
+    return tuple(results)
 
 
 def check_panels(panels, loads, **options):
@@ -412,29 +424,32 @@ def _both(one, two, scale):
     return [(one, two)]
 
 
-def _places(value, own, other):
+def _places(value, own, other, close):
     '''
     The stresses at two opposite edges, as pairs, for every place that can give the highest usage factor.
 
     The stress changes by value[own] from edge to edge and by value[other] along the edges, for which the standard has no
     term. The highest usage factor is at one of the ends or where the formulas jump: where the stress at an edge changes
-    sign, and where the ratio of the two stresses passes -2 (6.6), just before or just after. In between it can be slightly higher (see the top).
+    sign, and where the ratio of the two stresses passes -2 (6.6), just before or just after.
+    In between it can be slightly higher (see the top); close: calculate places in between too.
     '''
     one, two = (value[0] + sign * value[own] / 2 for sign in (-1, 1))
     half, scale = abs(value[other]) / 2, sum(map(abs, value))
     shifts = [half, -half] if half else [0.0]
+    shifts += [half * part / 4 for part in range(-3, 4)] if close and half else []
     jumps = (-one, -two, -(one + 2 * two) / 3, -(2 * one + two) / 3)
     beside = [jump + side * _CLOSE * scale for jump in jumps for side in (1, -1)]
     shifts += [shift for shift in beside if abs(shift) < half]      # also just inside an end where the formulas jump
     return [pair for shift in shifts for pair in _both(one + shift, two + shift, scale)]
 
 
-def _stresses(load, along):
+def _stresses(load, along, close):
     '''The stresses to calculate, as FlatStru takes them: x at both sides, y at both ends, shear. x is along the stiffener.'''
     x, y = (load.sigma_x, load.sigma_y) if along else (load.sigma_y, load.sigma_x)
     own, other = (1, 2) if along else (2, 1)        # index of the change along x and along y
     shear = abs(load.tau_xy[0]) + (abs(load.tau_xy[1]) + abs(load.tau_xy[2])) / 2
-    return [(*x_pair, *y_pair, shear) for x_pair in _places(x, other, own) for y_pair in _places(y, own, other)]
+    return [(*x_pair, *y_pair, shear) for x_pair in _places(x, other, own, close)
+            for y_pair in _places(y, own, other, close)]
 
 
 def _pressures(load, front):
@@ -448,7 +463,7 @@ def _pressures(load, front):
     return [(highest, side), (max(lowest, 0.0), side)] if spread else [(highest, side)]
 
 
-def _results(made, load, along, front):
+def _results(made, load, along, front, close):
     '''(stresses, pressure, side, results of FlatStru) for every load to calculate.'''
     def calculated(stresses, pressure, side):
         x1, x2, y1, y2, shear = (value / 1e6 for value in stresses)
@@ -458,7 +473,7 @@ def _results(made, load, along, front):
 
     pressures = _pressures(load, front)
     (highest, side), (lowest, _side) = pressures[0], pressures[-1]
-    for stresses in _stresses(load, along):
+    for stresses in _stresses(load, along, close):
         for pressure, on in pressures:
             yield calculated(stresses, pressure, on)
         if side != 'both sides':
@@ -469,11 +484,11 @@ def _results(made, load, along, front):
                     yield calculated(stresses, just_below, side)
 
 
-def _check(panel, models, load, gamma_M, about):
+def _check(panel, models, load, gamma_M, about, close=False):
     kept, governing, uf, inputs, betas = {}, '', -1.0, {}, {}
     for made, item, along, support, spacing, use in models:
         try:
-            found_here = list(_results(made, load, along, item is None or item.face == 'front'))
+            found_here = list(_results(made, load, along, item is None or item.face == 'front', close))
         except (ArithmeticError, ValueError) as error:
             return _refused('no-result', f'the formulas give no result for this load: {error}', about)
         for (x1, x2, y1, y2, shear), pressure, side, results in found_here:

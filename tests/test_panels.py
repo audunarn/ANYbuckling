@@ -494,6 +494,32 @@ def test_both_sides_of_a_jump_in_the_stress_ratio_count():
     assert whole.uf >= above.uf * (1 - 1e-6)
 
 
+def test_a_result_that_only_just_passes_is_calculated_at_more_places():
+    '''A place inside this panel fails by 0.01 %, and neither the ends nor a jump show it.'''
+    side = stiffener(StiffenerSection('T', .1263, .008, .100, .010), .3653, (False, False), 'back')
+    made = panel(3.8361, .3653, .012, sides=(side, side), fy=235e6)
+    x, y = (25.38e6, -55.01e6, -95.11e6), (-4.576e6, -23.45e6, 21.58e6)
+    whole, inside = check_panel(made, [PanelLoad(x, y, 1.26e6, 27595), PanelLoad((x[0] - x[1] / 3, 0, x[2]), (y[0] + .499 * y[2], y[1], 0), 1.26e6, 27595)])
+    assert inside.uf == pytest.approx(1.00011934, abs=1e-7)
+    assert whole.uf >= inside.uf * (1 - 1e-4) and not whole.passed
+
+
+@pytest.mark.parametrize('along', [True, False])
+def test_the_places_in_between_are_in_both_directions(along):
+    load = PanelLoad((90e6, 8e6, 0), (50e6, 0, 8e6))
+    few, many = (panels._stresses(load, along, close) for close in (False, True))
+    assert len(few) == 4 and set(few) < set(many)
+    assert sorted({item[0] for item in many}) == pytest.approx([(90 if along else 50) * 1e6 + i * 1e6 for i in range(-4, 5)])
+    assert sorted({item[2] for item in many}) == pytest.approx([(50 if along else 90) * 1e6 + i * 1e6 for i in range(-4, 5)])
+
+
+def test_a_flange_wider_than_the_panel_is_refused():
+    wide = StiffenerSection('T', .150, .008, .240, .012)
+    result, = check_panel(panel(2.5, .2, sides=(stiffener(wide, .2),) * 2), [PanelLoad(80e6, pressure=18e3)])
+    assert result.status == 'refused' and result.uf is None and [item.code for item in result.refusals] == ['flange-wider-than-panel']
+    assert check_panel(panel(2.5, .25, sides=(stiffener(wide, .2),) * 2), [PanelLoad(80e6)])[0].status == 'calculated'
+
+
 @pytest.mark.parametrize('turned', [1, -1])
 @pytest.mark.parametrize('off', [-1e-6, 0, 1e-6])
 def test_a_jump_at_the_very_end_of_the_panel_counts(turned, off):
