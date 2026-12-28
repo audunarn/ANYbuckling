@@ -473,19 +473,39 @@ def _results(made, load, along, front, close):
         made.set_buckling_parameters(calculation_method=METHOD, pressure_side=side)
         return stresses, pressure, side, made.get_buckling_results()
 
+    def beyond(pressure, number):
+        '''How far p0 number of the last results is above the pressure.'''
+        return made._FlatStructure.pressures_p0[number] * 1e6 - pressure
+
+    def just_below_p0(stresses, side, lowest, highest, number, over, under):
+        '''The results at the pressure just below its own p0. p0 varies a little with the pressure, so it is searched for.'''
+        for step in range(200):
+            found = lowest + (highest - lowest) * (over / (over - under) if step % 3 < 2 else 0.5)
+            pressure = max(found * (1 - _CLOSE), lowest)
+            results = calculated(stresses, pressure, side)
+            left = beyond(pressure, number)
+            if 0 < left <= 4 * _CLOSE * pressure or not left == left:
+                break
+            if left > 0:
+                lowest, over = pressure, left
+            else:
+                highest, under = pressure, left
+        return results
+
     pressures = _pressures(load, front)
     for stresses in _stresses(load, along, close):
         for side, highest, lowest in pressures:
             yield calculated(stresses, highest, side)
             if lowest == highest:
                 continue
+            under = [beyond(highest, number) for number in range(len(made._FlatStructure.pressures_p0))]
             # The moment from a tension in the stiffener acts against that of the pressure, so the lowest pressure counts too.
             yield calculated(stresses, lowest, side)
+            over = [beyond(lowest, number) for number in range(len(under))]
             # The side opposite to the pressure counts below p0 of (7.8) only, and most just below it: the web is weakest there.
-            for limit in made._FlatStructure.pressures_p0:
-                just_below = limit * 1e6 * (1 - _CLOSE)
-                if lowest < just_below < highest:
-                    yield calculated(stresses, just_below, side)
+            for number, (above, below) in enumerate(zip(over, under)):
+                if below <= 0 < above:
+                    yield just_below_p0(stresses, side, lowest, highest, number, above, below)
 
 
 def _check(panel, models, load, gamma_M, about, close=False):
