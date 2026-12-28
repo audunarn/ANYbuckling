@@ -467,12 +467,12 @@ def test_a_pressure_just_above_p0_has_a_warning_with_the_result_below_it(turned)
     side = stiffener(StiffenerSection('T', 0.266, 0.011, 0.538, 0.029), 1.2, (False, False), 'front' if turned < 0 else 'back')
     made = Panel(3.32, 1.2, 0.0149, ('girder', 'girder'), (side, side), 210e9, 0.3, 460e6)
     load = lambda pressure, spread=0.0: PanelLoad(38e6, 66e6, pressure=turned * pressure, pressure_spread=spread)
-    below, above, more, varies, far, across = check_panel(made, [load(203e3), load(204e3), load(222e3), load(215e3, 10e3), load(230e3), load(210e3, 10e3)])
+    below, above, more, varies, far, across = check_panel(made, [load(203e3), load(204e3), load(222e3), load(215e3, 10e3), load(270e3), load(210e3, 10e3)])
     for result in (above, more, varies):
         warning, = result.warnings
         assert '(7.8)' in warning and 'usage factor is up to 1.009' in warning and '204 kPa' in warning
         assert result.uf < 1 < below.uf == pytest.approx(1.0093, abs=1e-3)
-    assert not below.warnings and not far.warnings and not across.warnings         # below it, 13 % above it, on both sides of it
+    assert not below.warnings and not far.warnings and not across.warnings         # below it, 33 % above it, on both sides of it
 
 
 def back_face(sigma_x=38e6, other=1.2, **load):
@@ -493,8 +493,8 @@ def test_the_warning_names_every_p0_that_is_close():
     assert '199 to 204 kPa' in warning and 'up to 1.026' in warning
 
 
-def test_the_warning_ends_10_percent_above_p0():
-    assert back_face(pressure=203.708e3 * 1.099).warnings and not back_face(pressure=203.708e3 * 1.101).warnings
+def test_the_warning_ends_30_percent_above_p0():
+    assert back_face(pressure=203.708e3 * 1.29).warnings and not back_face(pressure=203.708e3 * 1.31).warnings
 
 
 def test_no_warning_where_the_side_below_p0_does_not_matter(monkeypatch):

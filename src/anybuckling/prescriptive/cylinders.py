@@ -23,7 +23,8 @@ def _valid(step, *values):
     Raises ValueError if one of the values is not a number.
 
     Compared with a limit such a number is on neither side of it, so a check that compares it can be left out. Therefore each
-    step of the calculation stops with its own invalid numbers. nan stands for a stiffener that is not there: leave those out.
+    step of the calculation stops with its own invalid numbers. Inside a step they cannot arise from finite numbers: math raises an
+    error, for the root of a negative number too, and only numbers beyond the range of a computer give inf - inf. nan stands for a stiffener that is not there: leave those out.
     '''
     for value in values:
         if value != value:

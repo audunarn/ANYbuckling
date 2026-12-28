@@ -85,7 +85,7 @@ _KINDS = ('T', 'L', 'L-bulb', 'FB')
 _LARGEST = {'length': 1000.0, 'width': 1000.0, 'other_width': 1000.0, 'thickness': 0.5, 'hw': 5.0, 'tw': 0.5, 'bf': 5.0, 'tf': 0.5}     # m
 _LARGEST_STRESS = 1e12
 _ROUNDING = 8 * sys.float_info.epsilon
-_CLOSE_TO_P0 = 0.10         # of p0
+_CLOSE_TO_P0 = 0.30         # of p0. It varies with the stresses, and coarse elements have moved it by 20 %
 _NEXT_TO_P0 = 1e-4          # of p0
 _THICKEST = 0.2             # of the shorter side of a plate
 _JUST_PASSES = 0.98                 # above this a passing result is calculated at more places
@@ -378,7 +378,11 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
 
 
 def _warned(result, limits):
-    '''The result with a warning where a slightly lower pressure, below p0, has a higher usage factor.'''
+    '''
+    The result with a warning where a lower pressure, below p0, has a higher usage factor, by at least 0.1 %.
+
+    p0 is taken with the stresses and the pressure of the load; which p0 are close is decided with that value.
+    '''
     if result.status != 'calculated':
         return result
     higher = [(p0, below) for p0, below, above in limits if below > max(result.uf * (1 + _CLOSE), above * (1 + 10 * _NEXT_TO_P0))]
