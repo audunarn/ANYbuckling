@@ -331,7 +331,9 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
     loads = _several(loads, 'loads')
     if not all(isinstance(load, PanelLoad) for load in loads):
         raise PanelInputError('loads must be PanelLoad objects')
-    gamma_M = _number(gamma_M, 'gamma_M', 0)
+    gamma_M = _number(gamma_M, 'gamma_M')
+    if gamma_M < 1:
+        raise PanelInputError(f'gamma_M must be at least 1, not {gamma_M:g}')
     _choice(torsional_buckling_beta, 'torsional_buckling_beta', _BETAS)
     if refusals:
         return tuple(PanelCheck('refused', refusals=refusals) for _load in loads)
@@ -436,7 +438,7 @@ def _check(panel, models, load, gamma_M, about):
                 if not value >= 0:              # also NaN
                     return _refused('no-valid-number', f"the check '{name}' gave no valid number", about)
                 kept[name] = max(value, kept.get(name, 0.0))
-                if value > uf:
+                if value > uf or (value == math.inf and governing == SHEAR and name in (PLATE, PLATE_YIELD)):
                     uf, governing = value, name
                     if value == math.inf and name in (PLATE_SIDE, STIFFENER_SIDE) and found[SHEAR] >= 1:
                         governing = SHEAR

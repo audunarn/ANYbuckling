@@ -379,6 +379,7 @@ def test_an_end_without_stress_next_to_compression_is_not_tension(noise):
 
 
 @pytest.mark.parametrize('make', [
+    lambda: check_panel(panel(), [], gamma_M=0.999), lambda: check_panel(panel(), [], gamma_M=0.05),
     lambda: PanelLoad(10**400), lambda: panel_refusals(None), lambda: check_panel(panel(), ''), lambda: check_panel(panel(), {}),
     lambda: StiffenerSection(np.array(['T']), 0.2, 0.008, 0.1, 0.01), lambda: stiffener(face=np.array(['front'])),
     lambda: check_panel(panel(), [], torsional_buckling_beta=np.array(['1.0', '1.0'])), lambda: panel(length=3000.0),
@@ -437,3 +438,10 @@ def test_long_strips_and_thick_plates():
 def test_shear_and_plate_without_resistance_at_once():
     result, = check_panel(panel(), [PanelLoad(400e6, pressure=0.3e6)])
     assert result.uf == math.inf and result.governing == PLATE_YIELD and result.checks[SHEAR] > 1
+
+
+def test_plate_without_resistance_governs_also_at_another_place():
+    '''The shear uses up the web everywhere, the plate only where the stress is 300 MPa in tension.'''
+    result, = check_panel(panel(), [PanelLoad((0, 600e6, 0), 100e6, pressure=0.3e6)])
+    assert result.checks[PLATE_YIELD] == result.uf == math.inf and result.checks[SHEAR] > 1
+    assert result.governing == PLATE_YIELD and result.inputs['sigma_x1'] == pytest.approx(-300e6)

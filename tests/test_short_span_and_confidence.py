@@ -24,7 +24,8 @@ def test_a_span_of_half_the_spacing_and_less_is_calculated(ratio, stresses):
     '''c = 2 - s / l of (7.41) is zero or negative there. It is only used for beta of (7.35), which is 1.0 for s > l.'''
     result = stiffened(700, 700 / ratio, stresses).get_buckling_results()['Stiffener']
     beside = stiffened(700, 700 / (1.99 if ratio < 2.4 else ratio * 1.001), stresses).get_buckling_results()['Stiffener'] if min(stresses) > 0 else {}
-    assert all(math.isfinite(value) for value in result.values() if isinstance(value, float))
+    assert set(result) == {'Overpressure plate side', 'Overpressure stiffener side', 'Resistance between stiffeners', 'Shear capacity'}
+    assert all(math.isfinite(value) and value >= 0 for value in result.values()) and max(result.values()) > 0
     for name, value in beside.items():
         if isinstance(value, float):
             assert result[name] == pytest.approx(value, rel=0.03)
