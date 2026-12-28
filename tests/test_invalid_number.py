@@ -85,6 +85,37 @@ def test_every_place_of_z_star_counts(invalid):
     assert math.isnan(plates._z_star_usage(equations, 1.0, -1.0, 1.0))
 
 
+def test_the_exact_ends_of_z_star_count():
+    for end in (-0.2, 0.1):                 # -0.2 + 1.0 * 0.3 is not exactly 0.1
+        assert math.isnan(plates._z_star_usage(lambda z: [0.6, NAN if z == end else 0.5], 1.0, -0.2, 0.1))
+
+
+@pytest.mark.parametrize('method, domain, support, key', [
+    ('unstiffened_plate_buckling', 'Flat plate, unstiffened', 'Continuous', 'UF membrane yield'),
+    ('stiffened_panel', 'Flat plate, stiffened', 'Sniped', 'UF sniped end plate'),
+    ('stiffened_panel', 'Flat plate, stiffened', 'Continuous', 'UF Plate resistance'),
+    ('stiffened_panel', 'Flat plate, stiffened', 'Sniped', 'UF simply supported plate side'),
+    ('stiffened_panel', 'Flat plate, stiffened', 'Sniped', 'UF simply supported stf side'),
+    ('girder', 'Flat plate, stiffened with girder', 'Sniped', 'UF Simplified plate side'),
+    ('girder', 'Flat plate, stiffened with girder', 'Sniped', 'UF Simplified girder side')])
+@pytest.mark.parametrize('side, pressure, sigma_y', [('both sides', 0.0, 20), ('both sides', 0.03, 20), ('plate side', 0.03, 100)])
+def test_each_usage_factor_of_several_equations_keeps_it(monkeypatch, method, domain, support, key, side, pressure, sigma_y):
+    made, found = flat(domain, support, pressure=pressure, sigma_y1=sigma_y, sigma_y2=sigma_y), []
+    made.set_buckling_parameters(pressure_side=side)
+    calculate = getattr(made._FlatStructure, method)
+
+    def noted(*args, **options):
+        found.append(calculate(*args, **options)[key])
+        return calculate(*args, **options)
+    monkeypatch.setattr(made._FlatStructure, method, noted)
+    made.get_buckling_results()
+    assert found and not any(math.isnan(value) for value in found)
+    found.clear()
+    monkeypatch.setattr(plates, '_largest', lambda values: NAN)     # max() in its place would not notice
+    made.get_buckling_results()
+    assert found and all(math.isnan(value) for value in found)
+
+
 def test_an_optimising_run_that_is_not_stopped_keeps_it(monkeypatch):
     made = flat(sigma_x1=20, sigma_x2=20)._FlatStructure
     assert math.isfinite(made.plate_buckling(optimizing=True)['Plate']['Plate buckling'])

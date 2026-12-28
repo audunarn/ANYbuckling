@@ -52,7 +52,9 @@ def _least_maximum(values, lowest, highest):
         if (difference_first < 0 < difference_last) or (difference_last < 0 < difference_first):
             points.append(difference_first / (difference_first - difference_last))
     found = [_largest(values(lowest + point * (highest - lowest))) for point in points]
-    return _largest(found) if any(value != value for value in found) else min(found)
+    if any(value != value for value in (*first, *last, *found)):
+        return math.nan
+    return min(found)
 
 
 def _z_star_usage(equations, axial_force, lowest, highest):
