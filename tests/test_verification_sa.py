@@ -1077,7 +1077,7 @@ def test_s7_torsional_stress_is_the_warping_stress_of_the_rotating_stiffener(stf
         panel = scale_size(s3(3000, 600, 14, stf, sx=140, end=end), scale)
         torsion = S._stiffener_torsional_deformation_stress(
             panel, S.build_section_properties(panel), 40.0, S.S3SolverConfig())
-        length = panel.length * (0.7 if end == 'Cont' else 1)
+        length = panel.length / torsion['half_waves']  # sin(m pi x / L) between the frames
         web, flange = panel.stiffener_height, 0 if stf[0] == 'Flatbar' else panel.flange_thickness
         ratio = 40.0 / torsion['reference_stress']
         assert ratio < 1
