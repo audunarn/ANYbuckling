@@ -1,5 +1,6 @@
 '''An invalid number in one usage factor must not disappear when the largest of several is reported.'''
 import math
+import sys
 
 import pytest
 
@@ -85,6 +86,22 @@ def test_every_check_of_the_plate_counts(monkeypatch, key):
     assert math.isfinite(made.get_buckling_results()['Plate']['Plate buckling'])
     monkeypatch.setattr(made._FlatStructure, 'unstiffened_plate_buckling', spoiled(made._FlatStructure.unstiffened_plate_buckling, 0, key))
     assert math.isnan(made.get_buckling_results()['Plate']['Plate buckling'])
+
+
+@pytest.mark.parametrize('root', [2, 0])
+def test_both_directions_of_the_pressure_resistance_count(monkeypatch, root):
+    made, real, lines = flat('Flat plate, unstiffened', pressure=0.01), math.sqrt, []
+
+    def one_invalid(value):
+        frame = sys._getframe(1)
+        if frame.f_code.co_name != 'pressure_resistance':
+            return real(value)
+        lines.append(None)
+        return NAN if len(lines) % 3 == root else real(value)         # the 1st is von Mises, the 2nd psi_x and the 3rd psi_y
+    assert math.isfinite(made.get_buckling_results()['Plate']['Plate buckling'])
+    monkeypatch.setattr(plates.math, 'sqrt', one_invalid)
+    result = made.get_buckling_results()['Plate']['Plate buckling']
+    assert lines and not result <= 1
 
 
 @pytest.mark.parametrize('place', range(4))
