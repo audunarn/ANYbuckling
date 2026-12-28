@@ -51,7 +51,9 @@ def test_solve_s3_panel():
     # The fixed m <= 3 basis with Huber H gave the unconservative 0.9465671231264069.
     # Verification 2026-12-27: 1.1431898345126301 before the failure load was located
     # inside the last load step (F6).
-    assert result.ultimate_usage_factor == pytest.approx(1.1402006, rel=1e-6)
+    # Review round 4 (item 2): was 1.1402006 with m = 1..11, n = 1, 2; b / t = 57 has 27 x 6 half-waves now.
+    # 1.140184 with 34 x 10, independent equilibrium and yield check with them 1.140206.
+    assert result.ultimate_usage_factor == pytest.approx(1.1401842, rel=1e-6)
 
 
 def test_solve_u3_panel():
@@ -65,7 +67,9 @@ def test_solve_u3_panel():
     # First-yield ultimate capacity with the m = 1..11 basis (ceil(2 a/b) + 1,
     # review S1); m <= 16 gives 1.1483.  The fixed m <= 3 basis gave the
     # unconservative 0.9166210069632023 and m <= 6 gave 1.067753466419739.
-    assert result.ultimate_usage_factor == pytest.approx(1.1470649, rel=1e-6)
+    # Review round 4 (item 2): was 1.1470649; b / t = 57 has 27 x 6 half-waves now.
+    # 1.147011 with 34 x 10, independent equilibrium and yield check with them 1.147044.
+    assert result.ultimate_usage_factor == pytest.approx(1.1470122, rel=1e-6)
 
 
 def test_original_parity_with_fixed_mode_basis():

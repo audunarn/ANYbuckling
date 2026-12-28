@@ -3692,16 +3692,36 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 # buckles flatten and the yield point moves into narrow edge strips, which
 # takes more half-waves.  Rows: short side / t above which the row applies,
 # half-waves per aspect ratio and extra half-waves along the long side,
-# half-waves across the short side.  Each step starts where it changes the
-# first-yield usage factor by less than 0.5 %, so that the result does not
-# jump at the limit.
+# half-waves across the short side.  Bases with four or more half-waves across
+# leave out the products that are high in both directions, see
+# :func:`plate_mode_pairs`.
+#
+# Accuracy, measured against much finer bases (6 to 14 half-waves per aspect
+# ratio, 9 to 20 across), b / t 15 to 140, yield stress 235 to 460:
+# - 649 random panels, S3 and U3, a / b 1 to 6, all stresses and pressure, usage
+#   factor above 0.6: at most 0.6 % below the fine one, 0.1 % for 95 % of them.
+# - 14 load combinations chosen for a large error, U3, a / b 1 to 5.2, at the
+#   upper end of every row: at most 0.8 % below.  There the usage factor jumps
+#   by less than 0.5 % from one row to the next.
+# - 200 random panels with stresses that vary along the edges, S3 and U3, also
+#   wider than long: at most 0.5 % below.
+# Exceptions known: stiffened panels much wider than long (length / spacing 0.2
+# to 0.3) with high pressure or a high usage factor converge slowly.  Of 116
+# panels of the PULS sample wider than long, with usage factors of 0.5 to 2, one
+# is 10 % below and one 1.3 %; above 2 up to 21 % was found.  There is no warning.
+# Higher yield stresses and longer panels were not measured and can be worse.
+# Plates with short sides of 200 t: up to 2.0 % below.
+# The number of products costs time: a stiffened panel takes 0.07 s in the
+# median, above 60 t 0.5 s, and a long slender one with several critical shapes
+# can take one to several minutes.
 SLENDER_PLATE_BASIS = (
-    (45.0, 3, 1, 4),
-    (65.0, 4, 2, 7),
-    (110.0, 5, 2, 9),
+    (27.0, 3, 1, 3),
+    (45.0, 4, 1, 4),
+    (52.0, 5, 2, 6),
+    (70.0, 6, 2, 8),
+    (90.0, 7, 3, 10),
+    (115.0, 8, 3, 10),
 )
-# Up to 140 t the usage factor is at most 1 % below the one with
-# (7 a/b + 2) x 13 half-waves, above it up to 2.4 % (pure shear at 200 t).
 VERY_SLENDER_PLATE_RATIO = 140.0
 # Plates above 200 t are outside the range of validity in the PULS manual.
 MAX_SHORT_SIDE_SLENDERNESS = 200.0
@@ -3766,12 +3786,39 @@ def plate_mode_tuples(
     return longitudinal, transverse
 
 
+def plate_mode_pairs(
+    panel: S3PanelInput | U3PanelInput,
+    config: S3SolverConfig,
+) -> list[tuple[int, int]]:
+    """Return the half-waves (m, n) of the sine products of the plate family.
+
+    All pairs of :func:`plate_mode_tuples`, but for the adaptive basis with
+    four or more half-waves in both directions only those inside the ellipse
+    ``((m - 1) / m_max)^2 + ((n - 1) / n_max)^2 < 1``, and the configured ones.
+    The products outside have the smallest amplitudes: without them the error
+    of the usage factor is about the same, with 20 % fewer products.
+    """
+
+    longitudinal, transverse = plate_mode_tuples(panel, config)
+    top_m, top_n = max(longitudinal, default=0), max(transverse, default=0)
+    everything = not config.auto_mode_count or min(top_m, top_n) < 4
+    return [
+        (m, n)
+        for m in longitudinal
+        for n in transverse
+        if everything
+        or ((m - 1) * top_n) ** 2 + ((n - 1) * top_m) ** 2 < (top_m * top_n) ** 2
+        or (m in config.longitudinal_modes and n in config.transverse_modes)
+    ]
+
+
 def _ritz_basis_summary(panel: S3PanelInput | U3PanelInput, config: S3SolverConfig) -> dict[str, Any]:
     longitudinal, transverse = plate_mode_tuples(panel, config)
     summary: dict[str, Any] = {
         "auto_mode_count": config.auto_mode_count,
         "plate_longitudinal_modes": list(longitudinal),
         "plate_transverse_modes": list(transverse),
+        "plate_mode_count": len(plate_mode_pairs(panel, config)),
     }
     if isinstance(panel, S3PanelInput):
         summary["global_longitudinal_modes"] = list(config.longitudinal_modes)
@@ -3798,7 +3845,6 @@ def build_ritz_modes(
         if config.use_separate_s3_pressure_modes
         else config.pressure_global_share
     )
-    local_longitudinal_modes, local_transverse_modes = plate_mode_tuples(panel, config)
     for family, pressure_share in (
         ("local", config.pressure_local_share),
         ("global", global_pressure_share),
@@ -3806,34 +3852,31 @@ def build_ritz_modes(
         stiffness = build_orthotropic_stiffness(panel, section, family, config)
         if family == "global":
             stiffness = _with_longitudinal_stiffness_scale(stiffness, global_stiffness_scale)
-            longitudinal_modes = tuple(config.longitudinal_modes)
-            transverse_modes = tuple(config.transverse_modes)
+            pairs = list(itertools.product(config.longitudinal_modes, config.transverse_modes))
         else:
-            longitudinal_modes = local_longitudinal_modes
-            transverse_modes = local_transverse_modes
-        for m in longitudinal_modes:
-            for n in transverse_modes:
-                kx, ky, linear, geometric, nonlinear = _mode_linear_terms(
-                    panel,
-                    stiffness,
-                    config,
-                    m,
-                    n,
+            pairs = plate_mode_pairs(panel, config)
+        for m, n in pairs:
+            kx, ky, linear, geometric, nonlinear = _mode_linear_terms(
+                panel,
+                stiffness,
+                config,
+                m,
+                n,
+            )
+            modes.append(
+                RitzMode(
+                    family=family,
+                    m=m,
+                    n=n,
+                    kx=kx,
+                    ky=ky,
+                    linear_stiffness=linear,
+                    geometric_stiffness=geometric,
+                    pressure_force=_pressure_generalized_force(panel, m, n, pressure_share),
+                    imperfection=0.0,
+                    nonlinear_stiffness=max(nonlinear, EPS),
                 )
-                modes.append(
-                    RitzMode(
-                        family=family,
-                        m=m,
-                        n=n,
-                        kx=kx,
-                        ky=ky,
-                        linear_stiffness=linear,
-                        geometric_stiffness=geometric,
-                        pressure_force=_pressure_generalized_force(panel, m, n, pressure_share),
-                        imperfection=0.0,
-                        nonlinear_stiffness=max(nonlinear, EPS),
-                    )
-                )
+            )
     if config.use_separate_s3_pressure_modes and config.pressure_global_share > EPS:
         stiffness = build_orthotropic_stiffness(panel, section, "global", config)
         stiffness = _with_longitudinal_stiffness_scale(stiffness, global_stiffness_scale)
@@ -3954,30 +3997,28 @@ def build_u3_ritz_modes(
 
     modes: list[RitzMode] = []
     stiffness = _isotropic_plate_stiffness(panel)
-    longitudinal_modes, transverse_modes = plate_mode_tuples(panel, config)
-    for m in longitudinal_modes:
-        for n in transverse_modes:
-            kx, ky, linear, geometric, nonlinear = _mode_linear_terms(
-                panel,
-                stiffness,
-                config,
-                m,
-                n,
+    for m, n in plate_mode_pairs(panel, config):
+        kx, ky, linear, geometric, nonlinear = _mode_linear_terms(
+            panel,
+            stiffness,
+            config,
+            m,
+            n,
+        )
+        modes.append(
+            RitzMode(
+                family="plate",
+                m=m,
+                n=n,
+                kx=kx,
+                ky=ky,
+                linear_stiffness=linear,
+                geometric_stiffness=geometric,
+                pressure_force=_pressure_generalized_force(panel, m, n, 1.0),
+                imperfection=0.0,
+                nonlinear_stiffness=max(nonlinear, EPS),
             )
-            modes.append(
-                RitzMode(
-                    family="plate",
-                    m=m,
-                    n=n,
-                    kx=kx,
-                    ky=ky,
-                    linear_stiffness=linear,
-                    geometric_stiffness=geometric,
-                    pressure_force=_pressure_generalized_force(panel, m, n, 1.0),
-                    imperfection=0.0,
-                    nonlinear_stiffness=max(nonlinear, EPS),
-                )
-            )
+        )
     amplitude = config.plate_imperfection_breadth_fraction * min(panel.length, panel.width)
     if plate_imperfection is None:
         plate_imperfection = _plate_imperfection_shapes(panel, modes, "plate", amplitude)[0]

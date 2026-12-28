@@ -544,9 +544,10 @@ def test_r4_flat_panel_passes_the_pressure_side():
 
 
 def test_r5_shear_at_slenderness_140_matches_the_converged_reference():
-    '''Independent Gauss-integrated energy solution with 16 x 7 half-waves: 1.043128 (more half-waves raise it).'''
+    '''Independent Gauss-integrated energy solution with 16 x 7 half-waves: 1.043128, and more half-waves raise it:
+    1.068953 with 30 x 15 (reference_path.plate_yield_load, review round 4).'''
     result = S.solve_u3_panel(u3(2400, 800, 800 / 140, tau=120))
-    assert 1.043128 * (1 - 2e-3) <= result.ultimate_usage_factor <= 1.043128 * 1.015
+    assert 1.068953 * (1 - 5e-3) <= result.ultimate_usage_factor <= 1.068953 * (1 + 2e-3)
 
 
 def scale_size(panel, factor):
@@ -565,7 +566,7 @@ def test_r5_result_does_not_jump_when_the_dimensions_are_scaled(slenderness, loa
         assert max(factors) <= min(factors) * 1.005
 
 
-@pytest.mark.parametrize('slenderness', [50, 80, 110, 140])
+@pytest.mark.parametrize('slenderness', [50, 80, 110, 140, 27, 45, 52, 70, 90, 115])
 def test_r5_change_of_basis_is_small(slenderness):
     for load in (dict(tau=120), dict(sx=100, sy=50), dict(sx=100, tau=70), dict(sy=100)):
         below, above = [solve(u3(1600, 800, 800 / (slenderness * f), **load)).ultimate_usage_factor
@@ -824,9 +825,15 @@ def test_s1_no_capacity_beyond_the_first_limit_point():
     assert lost + check_against_follower(FOLDS[0][0], **basis) >= 1
 
 
-def test_s2_pressure_does_not_hide_the_governing_imperfection_sign():
+def test_s2_pressure_does_not_hide_the_governing_imperfection_sign(monkeypatch):
     '''Review: independent energy continuation 0.961635 / 1.016334 for the two signs, both stable up to yield.'''
     panel = s3(3200, 800, 800 / 110, ('T-bar', 300, 14, 160, 20), sx=112, sy=28, tau=56, p=.0556)
+    # 1.024528 with 35 x 13 half-waves of the plate (reference_path.plate_yield_load, review round 4).
+    assert solve(panel).ultimate_usage_factor == pytest.approx(1.024528, rel=1e-3)
+    # The review had the 18 x 7 half-waves of the adaptive basis at that time.
+    long, short = tuple(range(1, 19)), tuple(range(1, 8))
+    monkeypatch.setattr(S, 'plate_mode_tuples', lambda panel, config: (long, short))
+    monkeypatch.setattr(S, 'plate_mode_pairs', lambda panel, config: [(m, n) for m in long for n in short], raising=False)
     assert solve(panel).ultimate_usage_factor == pytest.approx(1.016334, rel=2e-4)
     signs = [result.ultimate_usage_factor for result, _ in paths(panel)][:2]
     assert sorted(signs) == pytest.approx([0.961635, 1.016334], rel=2e-4)
@@ -892,7 +899,7 @@ def test_s3_similar_panels_have_the_same_usage_factors():
                     assert getattr(scaled, name) == pytest.approx(getattr(base, name), rel=1e-6), (panel, factor)
 
 
-@pytest.mark.parametrize('slenderness', [45, 65, 110])
+@pytest.mark.parametrize('slenderness', [45, 65, 110, 27, 52, 70, 90, 115])
 def test_s3_change_of_basis_stays_small_with_tied_modes(slenderness):
     '''A guard only: it also passes on the code before the switch points were changed.'''
     for load in (dict(tau=120), dict(sx=100, sy=50), dict(sx=100, tau=70), dict(sx=60, sy=60, tau=60)):
@@ -1249,9 +1256,12 @@ def test_t2_derivative_of_the_tangent_stiffness():
 
 
 def test_t2_a_load_limit_next_to_a_near_fold_is_passed():
-    '''PULS row 2475, imperfection 11: the smallest eigenvalue is 1e-5 just below the load limit; was non-convergence.'''
+    '''PULS row 2475, imperfection 11 of the 43 x 9 basis: the smallest eigenvalue is 1e-5 just below the load limit.
+    A guard only.  It was non-convergence before dd191b9, but that depended on the last digits of the shape, which 898d350
+    changed.  Code before 617bf5a does not have this shape: no value to compare, the test ends there with an IndexError.'''
     panel = s3(7600, 930, 5, ('T-bar', 450, 12, 200, 50), sx=160, sy=-300, sy2=-220, tau=190, p=.09)
-    config, shared = S.S3SolverConfig(), {}
+    config, shared = S.S3SolverConfig(auto_mode_count=False, longitudinal_modes=tuple(range(1, 44)),
+                                      transverse_modes=tuple(range(1, 10))), {}
     assert S._solve_s3_path(panel, config, shared, None, None).valid
     result = S._solve_s3_path(panel, config, shared, shared['candidates'][11], 0.1953271441692494)
     # None: the path goes on at the limit.  The fold itself (depth 1e-7) comes and goes with the last digits of the shape.
@@ -1373,7 +1383,11 @@ def test_u1_a_mixture_without_a_rest_is_solved(step):
     '''Modes 1 and 3 with largest shares that add up to 1 - 5e-10.  Review: independent equilibrium and membrane yield 1.032678.'''
     panel = replace(ZERO_REST, transverse_stress_1=ZERO_REST.transverse_stress_1 + step,
                     transverse_stress_2=ZERO_REST.transverse_stress_2 + step)
-    assert solve(panel).ultimate_usage_factor == pytest.approx(1.032678, rel=5e-4)
+    # The half-waves of the review, 10 x 2.
+    basis = dict(auto_mode_count=False, longitudinal_modes=tuple(range(1, 11)), transverse_modes=(1, 2))
+    assert solve(panel, **basis).ultimate_usage_factor == pytest.approx(1.032678, rel=5e-4)
+    # 1.037334 with 33 x 10 half-waves (reference_path.plate_yield_load).
+    assert solve(panel).ultimate_usage_factor == pytest.approx(1.037334, rel=1e-3)
 
 
 def test_u1_imperfections_of_a_panel_are_continuous_where_the_rest_vanishes():
@@ -1388,6 +1402,68 @@ def test_u1_imperfections_of_a_panel_are_continuous_where_the_rest_vanishes():
     reference = shapes(1e-5)
     for step in (1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 0, -1e-10, -1e-9, -1e-8, -1e-7, -1e-6, -1e-5):
         assert set_distance(shapes(step), reference) <= 0.3 * abs(step - 1e-5) + 1e-9
+
+
+H2 = dict(sx=192, sy=62.4, tau=134.4, p=.2)
+
+FINE_PANELS = [
+    # Panel and independent first yield (reference_path.plate_yield_load) with 10 to 15 half-waves across and 19 to 35 along,
+    # 12 for the third one; products high in both directions are left out as in S.plate_mode_pairs.
+    (u3(2784, 800, 800 / 45, **H2), 1.006612),  # 24 x 10; review: 1.006716 with all 26 x 11
+    (u3(4160, 800, 800 / 40, fy=460, sx=283.77464788732397, sy=99.77464788732395, tau=68.67605633802818, p=.51175), 1.390544),
+    (u3(1160, 800, 800 / 44, fy=460, sx=154.19718309859155, sy=98.47887323943662, tau=191.77464788732397,
+        p=.4229338842975207), 1.040899),
+    (u3(2080, 800, 800 / 64, fy=460, sx=283.77464788732397, sy=99.77464788732395, tau=68.67605633802818,
+        p=.19990234375), 1.829331),
+    (u3(1680, 800, 800 / 105, fy=460, sx=103.66197183098592, tau=147.71830985915494, p=.06926077097505669), 1.092517),
+    (u3(1280, 800, 800 / 109, sx=83, tau=66, p=.04302668125578655), 0.702146),
+    (u3(1680, 800, 800 / 135, sx=80, tau=114, p=.032334705075445815), 1.239421),
+    (s3(2400, 800, 800 / 43, ('T-bar', 300, 12, 150, 20), fy=460, sx=150, sy=70, tau=150, p=.3), 0.701058),
+]
+
+
+@pytest.mark.parametrize('panel, reference', FINE_PANELS)
+def test_u2_adaptive_basis_is_at_most_one_percent_below_a_fine_one(panel, reference):
+    '''Loads for which the basis matters most.  Was up to 2.0 % below; the panels with b / t 64 and 109 and the stiffened one
+    were within 1 % before and are guards.'''
+    factor = solve(panel).ultimate_usage_factor
+    assert reference * (1 - 1e-2) <= factor <= reference * (1 + 2e-3)
+
+
+def test_u2_fine_reference_values():
+    '''Two of the values above again, from the independent equilibrium and yield check.'''
+    for (panel, reference), (m, n) in ((FINE_PANELS[0], (24, 10)), (FINE_PANELS[2], (12, 10))):
+        basis = dict(auto_mode_count=False, longitudinal_modes=tuple(range(1, m + 1)), transverse_modes=tuple(range(1, n + 1)))
+        factors = []
+        for result, energy in paths(panel, **basis):
+            load = 0.97 * result.diagnostics['yield_capacity_factor']
+            factors.append(1 / reference_path.plate_yield_load(energy, panel, load))
+        # All products here: up to 1e-4 higher than the values above.
+        assert max(factors) == pytest.approx(reference, rel=1e-4)
+
+
+@pytest.mark.parametrize('slenderness', [27, 45, 52, 65, 70, 90, 110, 115])
+def test_u2_change_of_basis_is_small_for_adverse_loads(slenderness):
+    '''Where the basis changes, now or before, the usage factor jumps by less than 0.5 %.  Was 1.1 % at 45, and more than
+    0.5 % at 65 and 110; the others are guards for the present limits.'''
+    scale = (45 / slenderness) ** 2
+    loads = [dict(H2, p=.2 * scale), dict(sx=80, tau=114, p=.29 * scale), dict(sx=219, sy=77, tau=53, p=.31 * scale)]
+    for load, length in zip(loads, (2784, 1680, 2400)):
+        below, above = [solve(u3(length, 800, 800 / (slenderness * factor), **load)).ultimate_usage_factor
+                        for factor in (1 - 1e-6, 1 + 1e-6)]
+        assert above == pytest.approx(below, rel=5e-3), load
+
+
+def test_u2_products_of_the_adaptive_basis():
+    '''A plate and the same one turned by 90 degrees have the same products; a given basis is used as it is.'''
+    for ratio, slenderness in ((1.1, 50), (2.7, 60), (4, 100), (1.3, 130), (3, 30)):
+        long, wide = u3(800 * ratio, 800, 800 / slenderness, sx=100), u3(800, 800 * ratio, 800 / slenderness, sy=100)
+        config = S.S3SolverConfig()
+        pairs = {(mode.m, mode.n) for mode in S.build_u3_ritz_modes(long, config, ())}
+        assert pairs == {(mode.n, mode.m) for mode in S.build_u3_ritz_modes(wide, config, ())}
+        assert {(m, n) for m in config.longitudinal_modes for n in config.transverse_modes} <= pairs
+        fixed = S.S3SolverConfig(auto_mode_count=False, longitudinal_modes=tuple(range(1, 8)), transverse_modes=(1, 2, 3, 4, 5))
+        assert len(S.build_u3_ritz_modes(long, fixed, ())) == 35
 
 
 PERFECT = dict(plate_imperfection_breadth_fraction=0.0)

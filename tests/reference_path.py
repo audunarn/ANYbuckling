@@ -216,7 +216,7 @@ def first_singular_load(energy, end, share=0.01, disturbance=1e-5):
 
 
 def plate_yield_load(energy, panel, start):
-    '''Load factor at first membrane yield (von Mises, no bending) of a U3 panel with uniform stresses, near ``start``.
+    '''Load factor at first membrane yield of the plate (von Mises, no bending) under uniform stresses, near ``start``.
 
     Stresses at 60 points per half-wave of the shortest wave, edges included; the path is followed at growing load.
     '''
@@ -225,7 +225,9 @@ def plate_yield_load(energy, panel, start):
     x = np.linspace(0, length, 60 * int(energy.m.max()) + 1)
     y = np.linspace(0, width, 60 * int(energy.n.max()) + 1)
     cx, sx, cy, sy = np.cos(np.outer(x, px)), np.sin(np.outer(x, px)), np.cos(np.outer(y, qy)), np.sin(np.outer(y, qy))
-    assert not np.any(sine)
+    # Airy function a cos(p x) f(q y): f is the cosine, or the sine for products with a cylindrical shape of the S3 panel.
+    fy, dy = np.where(sine, sy, cy), np.where(sine, -cy, sy)
+    axial = panel.axial_stress if hasattr(panel, 'stiffener_spacing') else panel.axial_stress_1
 
     def equilibrium(q, load):
         for _ in range(40):
@@ -238,10 +240,10 @@ def plate_yield_load(energy, panel, start):
         raise AssertionError('no equilibrium')
 
     def ratio(q, load):
-        a = energy.harmonics(q + energy.q0) * energy.airy  # Airy function a cos(p x) cos(q y), tension positive
-        stress_x = -(cx * (a * qy ** 2)) @ cy.T - load * panel.axial_stress_1
-        stress_y = -(cx * (a * px ** 2)) @ cy.T - load * panel.transverse_stress_1
-        shear = -(sx * (a * px * qy)) @ sy.T
+        a = energy.harmonics(q + energy.q0) * energy.airy  # tension positive
+        stress_x = -(cx * (a * qy ** 2)) @ fy.T - load * axial
+        stress_y = -(cx * (a * px ** 2)) @ fy.T - load * panel.transverse_stress_1
+        shear = -(sx * (a * px * qy)) @ dy.T
         # the load works on -N_xy w,x w,y, as compression does on -N_x (w,x)^2 / 2
         total = shear - load * panel.shear_stress
         return np.sqrt(stress_x ** 2 - stress_x * stress_y + stress_y ** 2 + 3 * total ** 2).max() / panel.yield_stress_plate
