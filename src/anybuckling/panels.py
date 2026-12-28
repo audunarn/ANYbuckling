@@ -517,7 +517,9 @@ def _results(made, load, along, front, close):
             # The moment from a tension in the stiffener acts against that of the pressure, so the lowest pressure counts too.
             yield calculated(stresses, lowest, side)
             # The side opposite to the pressure counts below p0 of (7.8) only, and most just below it: the web is weakest there.
-            for number, (first, last) in enumerate(zip(above(), under)):
+            ends = list(zip(above(), under))
+            for first, last in dict.fromkeys(ends):         # combinations of the end stresses can share a p0
+                number = ends.index((first, last))
                 close = _ROUNDING * highest / 1e6
                 if last <= 0 < first:
                     at = [last_below_p0(stresses, side, lowest, highest, number, first, last)]

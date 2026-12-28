@@ -522,6 +522,13 @@ def test_a_panel_without_p0_is_calculated_a_few_times_only(monkeypatch, mean, sp
     assert result.uf < .9 and len(calls) == number
 
 
+def test_a_p0_that_two_stress_combinations_share_is_searched_for_once(monkeypatch):
+    calls, calculate = [], FlatStru.get_buckling_results
+    monkeypatch.setattr(FlatStru, 'get_buckling_results', lambda self, *args, **options: calls.append(1) or calculate(self, *args, **options))
+    result, = check_panel(panel(), [PanelLoad((0, 0, 20e6), (5e6, 20e6, 0), pressure=20e3, pressure_spread=60e3)])
+    assert result.uf == pytest.approx(0.57626203024447, rel=1e-9) and len(calls) < 200         # 268 with every one searched for
+
+
 def test_the_opposite_side_counts_below_p0_on_each_side():
     '''p0 is 29.3 kPa. Just below it the other side also gets p0, with a web that the shear force has nearly used up.'''
     made = panel(5.0, 1.5, 0.022, sides=(stiffener(StiffenerSection('T', 0.13, 0.006, 0.12, 0.008), 1.5, (True, False)),) * 2)
