@@ -1776,6 +1776,40 @@ class AllStructure():
         return self._torsional_buckling_beta == STOCKY_PLATE_BETA and \
             self._Plate.spacing <= self._Plate.span * 1000 * (1 + 1e-9)     # the span is stored in m
 
+    def _stocky_plate_beta(self, sxsd, sysd, tsd):
+        '''beta of eq. (7.35), for s <= l.'''
+        E = self._E / 1e6
+        fy = self._mat_yield/1e6
+        t = self._Plate.t
+        s = self._Plate.spacing
+        l = self._Plate.span * 1000
+
+        fEpx = 0 if s == 0 else 3.62*E*math.pow(t/s,2) # eq 7.42, checked, ok
+        fEpy = 0 if s == 0 else 0.9*E*math.pow(t/s,2) # eq 7.43, checked, ok
+        fEpt = 0 if s == 0 else 5.0*E*math.pow(t/s,2) # eq 7.44, checked, ok
+        c = 0 if l == 0 else 2-(s/l) # eq 7.41, checked, ok
+
+        sjSd = math.sqrt(
+            math.pow(max([sxsd, 0]), 2) + math.pow(max([sysd, 0]), 2) - max([sxsd, 0]) * max([sysd, 0]) +
+            3 * math.pow(tsd, 2))  # eq 7.38, ok
+
+        if sjSd == 0:
+            alphae = 0
+        else:
+            alphae = math.sqrt((fy/sjSd) * math.pow(math.pow(max([sxsd, 0])/fEpx, c)+
+                                                    math.pow(max([sysd, 0])/fEpy, c)+
+                                                    math.pow(abs(tsd)/fEpt, c), 1/c)) # eq 7.40
+
+
+
+        fep = fy / math.sqrt(1+math.pow(alphae,4)) # eq 7.39
+        eta = min(sjSd/fep, 1) # eq. 7.377
+
+        C = 0 if self._Stiffener.tw == 0 else (self._Stiffener.hw / s) * math.pow(t / self._Stiffener.tw, 3) * \
+                                              math.sqrt((1 - eta)) # e 7.36, checked ok
+
+        return (3*C+0.2)/(C+0.2)
+
     def unstiffened_plate_buckling(self, optimizing = False):
 
         unstf_pl_data = dict()
@@ -2177,32 +2211,10 @@ class AllStructure():
             return stf_pl_data
         #7.5  Characteristic buckling strength of stiffeners
 
-        fEpx = 0 if s == 0 else 3.62*E*math.pow(t/s,2) # eq 7.42, checked, ok
-        fEpy = 0 if s == 0 else 0.9*E*math.pow(t/s,2) # eq 7.43, checked, ok
-        fEpt = 0 if s == 0 else 5.0*E*math.pow(t/s,2) # eq 7.44, checked, ok
-        c = 0 if l == 0 else 2-(s/l) # eq 7.41, checked, ok
-
-        sjSd = math.sqrt(
-            math.pow(max([sxsd, 0]), 2) + math.pow(max([sysd, 0]), 2) - max([sxsd, 0]) * max([sysd, 0]) +
-            3 * math.pow(tsd, 2))  # eq 7.38, ok
-
-        if sjSd == 0:
-            alphae = 0
-        else:
-            alphae = math.sqrt((fy/sjSd) * math.pow(math.pow(max([sxsd, 0])/fEpx, c)+
-                                                    math.pow(max([sysd, 0])/fEpy, c)+
-                                                    math.pow(abs(tsd)/fEpt, c), 1/c)) # eq 7.40
-
-
-
-        fep = fy / math.sqrt(1+math.pow(alphae,4)) # eq 7.39
-        eta = min(sjSd/fep, 1) # eq. 7.377
-
-        C = 0 if self._Stiffener.tw == 0 else (self._Stiffener.hw / s) * math.pow(t / self._Stiffener.tw, 3) * \
-                                              math.sqrt((1 - eta)) # e 7.36, checked ok
-
+        # C of eq. (7.36) is only used for beta of eq. (7.35). c of eq. (7.41) is zero or negative for s >= 2 l, where eq.
+        # (7.40) has no value; eq. (7.35) is not used for s > l.
         stocky = self._uses_stocky_plate_beta()
-        beta = (3*C+0.2)/(C+0.2) if stocky else 1.0 # sec 7.5.2, eq 7.35
+        beta = self._stocky_plate_beta(sxsd, sysd, tsd) if stocky else 1.0 # sec 7.5.2, eq 7.35
         stf_pl_data['torsional buckling beta'] = STOCKY_PLATE_BETA if stocky else '1.0'
         It = self._Stiffener.get_torsional_moment_venant(efficient_flange=False)
         Ipo = self._Stiffener.get_polar_moment()

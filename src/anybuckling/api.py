@@ -182,7 +182,7 @@ class FlatStru():
     def _design_yield_usage_factors(self, mat_fac):
         '''
         SemiAnalytical usage factors solved with fy / gamma_M, the lateral pressure held fixed.
-        Returns (buckling UF, ultimate UF, refusal reason).
+        Returns (buckling UF, ultimate UF, refusal reason, confidence, confidence reasons).
         '''
         solver = _semi_analytical
         try:
@@ -196,10 +196,12 @@ class FlatStru():
                 solved_ends.append((label, panel, solve(panel, config)))
             solved = solver._anystructure_envelope_result(solved_ends)
         except Exception as err:
-            return float("inf"), float("inf"), str(err)
+            return float("inf"), float("inf"), str(err), "low", [f"refused:{err}"]
         if not solved.valid or solved.buckling_usage_factor is None or solved.ultimate_usage_factor is None:
-            return float("inf"), float("inf"), solved.invalid_reason or "unsupported or invalid"
-        return float(solved.buckling_usage_factor), float(solved.ultimate_usage_factor), ""
+            refusal = solved.invalid_reason or "unsupported or invalid"
+            return float("inf"), float("inf"), refusal, "low", list(solved.confidence_reasons) + [f"refused:{refusal}"]
+        return float(solved.buckling_usage_factor), float(solved.ultimate_usage_factor), "", solved.confidence, \
+            list(solved.confidence_reasons)
 
     def _plate_lateral_pressure_uf(self):
         '''Plate between stiffeners under lateral pressure, DNV-RP-C201 clause 5 (as in the RP-C201 path).'''
@@ -228,6 +230,7 @@ class FlatStru():
                 "ultimate_usage_factor": float("inf"),
                 "panel_family": None,
                 "confidence": "low",
+                "confidence_reasons": ["solver-error"],
                 "valid_label": "SemiAnalytical S3/U3 error",
                 "invalid_reason": str(err),
                 "csr_vector": [0, 0, 0, 0],
@@ -242,10 +245,15 @@ class FlatStru():
         ultimate_uf = ultimate_raw * mat_fac
         error = result.get("invalid_reason") or ""
         valid_label = result.get("valid_label", "SemiAnalytical S3/U3 unsupported or invalid")
+        confidence = result.get("confidence", None)
+        confidence_reasons = list(result.get("confidence_reasons") or [])
         design_pressure = self._FlatStructure.lat_press * self._FlatStructure._lat_load_factor
         if valid_prediction and design_pressure > 0 and mat_fac != 1:
             # The pressure is held fixed in the solve, so UF * gamma_M is not the design value.
-            design_buckling, design_ultimate, refusal = self._design_yield_usage_factors(mat_fac)
+            design_buckling, design_ultimate, refusal, design_confidence, design_reasons = \
+                self._design_yield_usage_factors(mat_fac)
+            confidence = min(confidence, design_confidence, key=("low", "medium", "high").index)
+            confidence_reasons += [f"fy/gamma_M:{reason}" for reason in design_reasons if reason not in confidence_reasons]
             buckling_uf = max(buckling_uf, design_buckling)
             ultimate_uf = max(ultimate_uf, design_ultimate)
             if refusal:
@@ -265,7 +273,8 @@ class FlatStru():
             "material factor": mat_fac,
             "acceptance": 1.0,
             "panel family": result.get("panel_family", None),
-            "confidence": result.get("confidence", None),
+            "confidence": confidence,
+            "confidence reasons": confidence_reasons,
             "error": error,
             "available": valid_prediction,
             "valid prediction": 1 if valid_prediction else 0,
@@ -360,6 +369,8 @@ class FlatStru():
         Raw UFs are the solver values with the nominal yield stress. 'buckling UF' and 'ultimate UF' are the raw\n
         values times gamma_M; with lateral pressure (held fixed in the solve) each is the larger of that and the\n
         UF solved with fy / gamma_M, and the result is unavailable if that solve is refused.\n
+        'confidence' is the lowest of these solves, 'confidence reasons' a list with the reasons of both; those that\n
+        only the solve with fy / gamma_M has start with 'fy/gamma_M:'.\n
         'plate lateral pressure UF' / 'plate lateral pressure OK' is a separate check of plate bending under\n
         lateral pressure (DNV-RP-C201 clause 5). It is not part of the buckling, ultimate or selected UF\n
         (as in PULS), so it has to be checked in addition to them.\n
