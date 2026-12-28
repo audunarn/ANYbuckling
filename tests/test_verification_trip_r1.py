@@ -181,6 +181,29 @@ def test_envelope_of_the_wave_stresses():
     assert torsion['stress'] == pytest.approx(expected.max())
 
 
+@pytest.mark.parametrize('stiffener', [('T-bar', 330, 12, 100, 15), ('Angle', 300, 11, 90, 14), ('Flatbar', 220, 14, 0, 0)])
+def test_warping_stress_of_the_coupled_half_waves(stiffener):
+    '''Uniform stress: the hand formula of every half-wave number, a_0 / (critical / stress - 1) in curvature, with the critical stress of
+    the plate at this load.  Varying stress: it grows without limit towards the coupled critical load, like 1 / (1 - l / l_cr).'''
+    panel = s3(3000, 700, 30, stiffener, sx=100)
+    model = S._CoupledTripping(panel)
+    x = S._CONTINUOUS_STATIONS
+    waves = np.arange(1, len(model.k) + 1)
+    twist = E * 50 * 1e-4 * 3000 * np.ones(len(waves)) / waves
+    _, critical, share = S._tripping_stresses(panel, 100.0)
+    crest = share * twist * (waves * math.pi / 3000) ** 2 / (critical / 100 - 1)
+    distance = np.minimum(x, 1 - x)
+    shapes = np.where(np.outer(waves, distance) < 0.5, np.sin(np.outer(waves, distance) * math.pi), 1)
+    assert model.warping_stress(1.0, 0.0, (0.0,), 1.0, twist) == pytest.approx((crest[:, None] * shapes).max(axis=0), rel=0.05)
+
+    panel = replace(panel, pressure=0.05, transverse_stress_2=-60.0)
+    model = S._CoupledTripping(panel)
+    limit = min(model.factor(50.0, (sign,), 1.0)[0] for sign in (1.0, 0.0))
+    near = [model.warping_stress(limit * (1 - gap), 0.0, (1.0, 0.0), 1.0, twist).max() * gap for gap in (1e-2, 1e-3)]
+    assert near[0] == pytest.approx(near[1], rel=0.04) and near[0] > 0
+    assert model.warping_stress(limit * 1.001, 0.0, (1.0, 0.0), 1.0, twist) is None
+
+
 @pytest.mark.parametrize('seed', range(6))
 def test_usage_factor_is_continuous(seed):
     '''One dimension or load changed by 3 % in 40 steps: no step more than 1 % away from the mean of its neighbours.'''
