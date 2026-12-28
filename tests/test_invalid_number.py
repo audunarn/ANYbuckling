@@ -321,6 +321,30 @@ def test_an_input_that_gives_an_invalid_number_does_not_pass(beyond, optimizing)
         cylinder(**beyond).get_utilization_factors(optimizing=optimizing)
 
 
+@pytest.mark.parametrize('optimizing', [False, True])
+def test_an_invalid_limit_for_the_web_of_a_ring_does_not_pass(optimizing):
+    '''float32 ends near 1e38, and a comparison with an invalid limit counted as satisfied.'''
+    def ring(number):
+        made = CylStru(calculation_domain='Ring Stiffened shell')
+        made.set_material(mat_yield=number(1e23), emodule=number(6e25), material_factor=1.15, poisson=0.3)
+        made.set_imperfection()
+        made.set_fabrication_method()
+        made.set_end_cap_pressure_included_in_stress(False)
+        made.set_uls_or_als()
+        made.set_length_between_girder(val=2e7)
+        made.set_panel_spacing(val=700)
+        made.set_shell_geometry(radius=3e6, thickness=1e4, tot_length_of_shell=2e7, distance_between_rings=5e5)
+        made.set_ring_stiffener(hw=5e5, tw=2e4, bf=9e5, tf=1e5, stf_type='T', spacing=5e5)
+        made.set_shell_buckling_parmeters()
+        made.set_stresses(sasd=0, smsd=0, tQsd=0, tTsd=0, psd=0, shsd=0)
+        return made._CylinderMain.get_utilization_factors(optimizing=optimizing)
+
+    found = ring(float)
+    assert found[:2] == (False, 'Stiffener check') if optimizing else found['Stiffener check']['ring stiffener'] is False
+    with pytest.raises(ValueError, match='not a number'):
+        ring(np.float32)
+
+
 def test_the_shell_alone_does_not_pass_either():
     with pytest.raises(ValueError, match='not a number'):
         cylinder(**BEYOND).unstiffened_shell()

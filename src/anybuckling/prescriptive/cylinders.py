@@ -1930,7 +1930,9 @@ class CylinderAndCurvedPlate():
 
         for idx, obj in enumerate([self._LongStf, self._RingStf, self._RingFrame]):
             if obj is not None:
-                _valid('size of the stiffeners', stf_req_h[idx], bf[idx], *(() if idx == 0 else (hw_div_tw[idx-1], ef_div_tw[idx-1])))
+                _valid('size of the stiffeners', stf_req_h[idx], bf[idx], *(() if idx == 0 else (hw_div_tw[idx-1], ef_div_tw[idx-1])),
+                       *(() if obj.get_stiffener_type() == 'FB' else (stf_req_b[idx],)),
+                       *(() if idx == 0 or obj.b*obj.tf == 0 else (req_hw_div_tw[idx-1], ef_div_tw_req[idx-1])))
 
         chk1 = stf_req_h>=np.array([np.nan if self._LongStf is None else self._LongStf.hw,
                                   np.nan if self._RingStf is None else self._RingStf.hw,
