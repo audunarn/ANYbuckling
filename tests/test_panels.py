@@ -209,9 +209,11 @@ def test_side_of_the_pressure(push, face, side):
 
 
 def test_pressure_that_can_change_sign_acts_on_both_sides():
-    result, = check_panel(panel(), [PanelLoad(60e6, 20e6, 10e6, 0.004e6, 0.016e6)])
+    result, = check_panel(panel(), [PanelLoad(60e6, 20e6, 10e6, 0.004e6, 0.016e6)])         # 20 kPa to the front, 12 kPa to the back
+    one, other = flat(700, 3000, side='plate side', **LOAD), flat(700, 3000, side='stiffener side', **{**LOAD, 'pressure': .012})
+    assert result.uf == pytest.approx(max(one, other), rel=1e-12)
+    result, = check_panel(panel(), [PanelLoad(60e6, 20e6, 10e6, 0, 0.02e6)])                # the same on both sides
     assert result.uf == pytest.approx(flat(700, 3000, side='both sides', **LOAD), rel=1e-12)
-    assert result.inputs['pressure_side'] == 'both sides'
 
 
 # --- which plate and stiffener ---------------------------------------------------------------------------------------------
@@ -425,9 +427,36 @@ def test_a_pressure_acts_on_both_sides_only_if_it_changes_sign():
     above, zero, below = (check_panel(made, [PanelLoad(55e6, pressure=(mean, 1000, 0), pressure_spread=4000)])[0] for mean in (4500.000001, 4500, 4499.999999))
     assert above.uf == pytest.approx(0.9900597280330035, rel=1e-9) and zero.uf == pytest.approx(above.uf, rel=1e-8)
     assert above.inputs['pressure_side'] == zero.inputs['pressure_side'] == 'stiffener side'
-    assert below.inputs['pressure_side'] == 'both sides' and below.uf > 1.3
+    assert below.inputs['pressure_side'] == 'stiffener side' and below.uf == pytest.approx(above.uf, rel=1e-8)
     onwards, = check_panel(panel(sides=(stiffener(continues=(True, False)),) * 2), [PanelLoad(50e6, 30e6, pressure=20e3, pressure_spread=20e3)])
     assert onwards.uf == pytest.approx(0.995490, abs=1e-6)
+
+
+@pytest.mark.parametrize('face', ['front', 'back'])
+@pytest.mark.parametrize('turned', [1, -1])
+def test_each_side_gets_its_own_highest_pressure(face, turned):
+    '''From 9 kPa on one side to a pressure on the other: no jump at zero, and as with 9 kPa on both sides at the end.'''
+    made = panel(6.0, sides=(stiffener(face=face, continues=(False, False)),) * 2)
+    def result(low):
+        return check_panel(made, [PanelLoad(55e6, pressure=(turned * (9000 + low) / 2, 9000 - low, 0))])[0]
+    zero, lows = result(0).uf, (-1.5e-11, -1, -100, -1000, -3000, -6000, -9000)
+    ufs = [result(low).uf for low in lows]
+    assert ufs[0] == pytest.approx(zero, rel=1e-9) and ufs[1] == pytest.approx(zero, rel=1e-3) and ufs[2] == pytest.approx(zero, rel=5e-3)
+    assert ufs == sorted(ufs)
+    assert ufs[-1] == pytest.approx(flat(700, 6000, 'Sniped', sigma_x1=55, sigma_x2=55, pressure=.009), rel=1e-9)
+    for low, uf in zip(lows, ufs):
+        alone = [check_panel(made, [PanelLoad(55e6, pressure=value)])[0].uf for value in (turned * 9000, turned * low, 0)]
+        assert uf == pytest.approx(max(alone), rel=1e-12)
+
+
+def test_the_opposite_side_counts_below_p0_on_each_side():
+    '''p0 is 29.3 kPa. Just below it the other side also gets p0, with a web that the shear force has nearly used up.'''
+    made = panel(5.0, 1.5, 0.022, sides=(stiffener(StiffenerSection('T', 0.13, 0.006, 0.12, 0.008), 1.5, (True, False)),) * 2)
+    load = lambda low, high: PanelLoad(-45e6, 167e6, 5e6, pressure=(low + high) / 2, pressure_spread=(high - low) / 2)
+    for low, high, there in ((-1e3, 30e3, (29.3e3,)), (-30e3, 1e3, (-29.3e3,)), (-29.5e3, 30.5e3, (-29.3e3, 29.3e3)), (-30.5e3, 29.5e3, (-29.3e3, 29.3e3))):
+        changing, *even = check_panel(made, [load(low, high)] + [load(p, p) for p in (low, 0, *there, high)])
+        for name in changing.checks:
+            assert changing.checks[name] >= max(item.checks[name] for item in even), (low, high, name)
 
 
 def test_the_lowest_pressure_counts_where_the_other_side_must_be_checked():
