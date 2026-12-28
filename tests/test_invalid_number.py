@@ -129,6 +129,15 @@ def test_the_section_in_tension_counts(moment):
         assert math.isnan(plates._tension_section_usage(*given))
 
 
+@pytest.mark.parametrize('place', ['_flange_width', '_web_height'])
+def test_the_local_check_of_the_stiffener_keeps_it(monkeypatch, place):
+    stiffener = flat()._FlatStructure._Stiffener
+    assert math.isfinite(stiffener.buckling_local_stiffener()[1])
+    monkeypatch.setattr(stiffener, place, NAN)
+    acceptable, usage = stiffener.buckling_local_stiffener()
+    assert not acceptable and math.isnan(usage)
+
+
 def test_a_panel_with_an_invalid_number_is_refused(monkeypatch):
     side = EdgeStiffener(StiffenerSection('T', 0.2, 0.008, 0.1, 0.01), 0.7, (True, True))
     panel, load = Panel(3.0, 0.7, 0.012, ('girder', 'girder'), (side, side), 210e9, 0.3, 355e6), PanelLoad((0, 0, 120e6), 20e6)

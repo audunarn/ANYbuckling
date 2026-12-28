@@ -1381,7 +1381,7 @@ class CalcScantlings(Structure):
         # print('')
 
         return c <= (14  * self._flange_th * epsilon) and self._web_height <= 42 * self._web_th * epsilon, \
-               max(c/(14  * self._flange_th * epsilon), self._web_height / (42 * self._web_th * epsilon))
+               _largest([c/(14  * self._flange_th * epsilon), self._web_height / (42 * self._web_th * epsilon)])
 
     def is_acceptable_pl_thk(self, design_pressure):
         '''
