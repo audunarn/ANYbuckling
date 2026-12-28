@@ -2,6 +2,7 @@
 import math
 import sys
 
+import numpy as np
 import pytest
 
 from anybuckling import CylStru, FlatStru
@@ -306,15 +307,23 @@ def cylinder(domain='Unstiffened panel', fy=355, E=210000, radius=6500, thicknes
     return made._CylinderMain
 
 
+BEYOND = dict(E=1e200, radius=1e154, thickness=1e-10, rings=1e153, spacing=1e153, axial=1)
+
+
 @pytest.mark.parametrize('optimizing', [False, True])
 @pytest.mark.parametrize('beyond', [
-    dict(domain='Unstiffened shell', fy=1e154, axial=1),            # inf - inf in a root: these two passed
-    dict(E=1e200, radius=1e154, thickness=1e-10, rings=1e153, spacing=1e153, axial=1),
-    dict(radius=2.8e161, pressure=1.9e160), dict(axial=1e12), dict(thickness=1e-13), dict(domain='Longitudinal Stiffened shell', spacing=1e19)])
-def test_inputs_beyond_any_structure_are_refused(beyond, optimizing):
-    '''The numbers of a computer end near 1e308, and the formulas have high powers.'''
-    with pytest.raises(ValueError, match='beyond any real'):
+    dict(domain='Unstiffened shell', fy=1e154, axial=1),            # inf - inf in a root
+    BEYOND, {name: np.longdouble(value) for name, value in BEYOND.items()},                         # inf * 0 in the strengths in shear
+    dict(E=np.float32(210000), thickness=1e-6, spacing=1e17, axial=1)])
+def test_an_input_that_gives_an_invalid_number_does_not_pass(beyond, optimizing):
+    '''These four passed, because the invalid number belonged to a stress of zero or was compared with another one.'''
+    with pytest.raises(ValueError, match='not a number'):
         cylinder(**beyond).get_utilization_factors(optimizing=optimizing)
+
+
+def test_the_shell_alone_does_not_pass_either():
+    with pytest.raises(ValueError, match='not a number'):
+        cylinder(**BEYOND).unstiffened_shell()
 
 
 @pytest.mark.parametrize('change', [dict(), dict(axial=0), dict(axial=-1e-300), dict(pressure=-1e-30), dict(radius=1e6), dict(thickness=0.01)])
@@ -322,9 +331,21 @@ def test_ordinary_and_tiny_loads_are_not_refused(change):
     assert cylinder(**change).get_utilization_factors()
 
 
+@pytest.mark.parametrize('moment, radius, length', [(1e-16, 4000, 5000), (0, 4000.0000000000005, 100000)])
+def test_a_cone_with_a_tiny_moment_or_angle_is_calculated(moment, radius, length):
+    def use(moment, radius):
+        made = CylStru(calculation_domain='Unstiffened conical shell')
+        made.set_material(mat_yield=355, emodule=210000, material_factor=1.15, poisson=0.3)
+        made.set_conical_shell_geometry(r1=4000, r2=radius, length=length, thickness=20)
+        made.set_conical_forces(Nsd=-2000, M2sd=moment, psd=-0.1)
+        return made._CylinderMain.get_utilization_factors()['Unstiffened conical shell']
+
+    assert use(moment, radius) == pytest.approx(use(0, 4000), rel=1e-6) and use(0, 4000) > 0
+
+
 @pytest.mark.parametrize('strength', [
     lambda: cylinders.CylinderAndCurvedPlate._unstiffened_shell_fak(1e154, 200.0, 5.0, 0.0),
-    lambda: cylinders.CylinderAndCurvedPlate._maximum_axial_compression(1e154, 200.0, 200.0, 5.0, 100.0, 0.0, 0.0, 1e160, 0.0)])
+    lambda: cylinders.CylinderAndCurvedPlate._maximum_axial_compression(1e154, 200.0, 200.0, 5.0, 100.0, 0.0, 0.0, 0.0, 0.0)])
 def test_an_invalid_strength_of_the_shell_is_not_zero(strength):
-    with pytest.raises((ValueError, OverflowError)):
+    with pytest.raises(ValueError, match='not a number'):
         strength()

@@ -31,22 +31,6 @@ def _valid(step, *values):
             raise ValueError('A calculated value is not a number: ' + step)
 
 
-_LOADS = ('_sasd', '_smsd', '_tTsd', '_tQsd', '_psd', '_shsd')
-
-
-def _within_range(*parts):
-    '''
-    Raises ValueError for an input (m, Pa) beyond 1e15, or a size or material value other than zero below 1e-15.
-
-    No structure has them, and with such numbers the powers in the formulas can end beyond the range of a computer, where an
-    invalid number arises that a comparison hides.
-    '''
-    for part in parts:
-        for name, value in vars(part).items() if part is not None else ():
-            if type(value) in (float, int, np.float64) and (abs(value) > 1e15 or 0 < abs(value) < 1e-15 and name not in _LOADS):
-                raise ValueError(f'An input is beyond any real structure: {name.strip("_")} = {value:g}')
-
-
 class Shell():
     '''
     Small class to contain shell properties.
@@ -522,8 +506,6 @@ class CylinderAndCurvedPlate():
         Raises ValueError when an input or a calculated utilisation factor is not a number: such a design has no valid
         result and must not be accepted.
         '''
-        if not empty_result_dict:
-            _within_range(self, self._Shell, self._LongStf, self._RingStf, self._RingFrame)
         utilization = self._calculate_utilization_factors(optimizing=optimizing, empty_result_dict=empty_result_dict)
         for key, value in (utilization[2] if isinstance(utilization, tuple) else utilization).items():
             if isinstance(value, (float, np.floating)) and math.isnan(value):
@@ -890,6 +872,7 @@ class CylinderAndCurvedPlate():
         One term of (3.2.2): a zero stress contributes nothing; a stress without a positive elastic buckling
         strength gives infinite slenderness instead of being dropped.
         '''
+        _valid('elastic buckling strength', stress, fE)
         if stress == 0:
             return 0.0
         return stress/fE if fE > 0 else math.inf
