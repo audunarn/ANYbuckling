@@ -1656,3 +1656,34 @@ def test_v1_basis_depends_on_the_normalised_slenderness_only():
         for fy, modulus in ((235, 210000), (460, 190000), (690, 205000)):
             t = 800 / slenderness * math.sqrt(fy / 355 * 210000 / modulus)
             assert S.plate_mode_pairs(with_modulus(u3(2000, 800, t, fy=fy, sx=100), modulus), config) == reference
+
+
+WORST_PANELS = [
+    # Largest errors found by the search, at the ends of the rows: panel and independent first yield as above.
+    (with_modulus(u3(1200, 800, 800 / 139, fy=690, sx=-187, sy=-255, tau=255, p=.008), 195000.0), 1.287916),  # 26 x 24
+    (with_modulus(s3(800, 800, 800 / 69.8, ('T-bar', 300, 12, 150, 20), fy=690, sx=86, sy=-46, tau=489, p=.85), 194000.0),
+     1.660632),  # 20 x 20
+    (u3(1504, 800, 800 / 21.9, fy=235, sx=-121, sy=-149, tau=143, p=.95), 1.285541),  # 18 x 12, guard: just below the first row
+]
+
+
+@pytest.mark.parametrize('panel, reference', WORST_PANELS)
+def test_v2_worst_panels_are_within_one_percent(panel, reference):
+    '''The first two were 2.1 and 1.2 % below.'''
+    factor = solve(panel).ultimate_usage_factor
+    assert reference * (1 - 1e-2) <= factor <= reference * (1 + 2e-3)
+
+
+@pytest.mark.parametrize('limit, length, load', [
+    # Largest jumps found by the search, at fy = 235, 591 and 426.
+    (18, 4800, dict(fy=235, sx=0, sy=-200, tau=23, p=1.0)), (45, 4448, dict(fy=591, sx=145, sy=100, tau=235, p=1.0)),
+    (135, 1200, dict(fy=426, sx=41, sy=-185, tau=209, p=.061)), (165, 800, dict(fy=660, sx=-138, sy=-114, tau=359)),
+])
+def test_v2_jump_at_a_row_is_below_one_percent(limit, length, load):
+    '''Guard for the rows of the normalised slenderness, limit = b / t (fy / 355)^0.5 at E = 210000.'''
+    slenderness = limit / math.sqrt(load['fy'] / 355)
+    panels = [u3(length, 800, 800 / (slenderness * f), **load) for f in (1 - 1e-6, 1 + 1e-6)]
+    config = S.S3SolverConfig()
+    assert len(S.plate_mode_pairs(panels[1], config)) > len(S.plate_mode_pairs(panels[0], config))
+    below, above = [solve(panel).ultimate_usage_factor for panel in panels]
+    assert above == pytest.approx(below, rel=1e-2)

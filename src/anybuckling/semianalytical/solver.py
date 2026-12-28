@@ -3703,42 +3703,46 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 
 # Slender plates are loaded far beyond local buckling at first yield: the
 # buckles flatten and the yield point moves into narrow edge strips, which
-# takes more half-waves.  How far beyond depends on b / t (fy / E)^0.5, so the
-# rows apply above the short side / t of a plate with
-# ``BASIS_REFERENCE_YIELD_STRAIN``.  Then: half-waves per aspect ratio and extra half-waves along the long side,
+# takes more half-waves.  How far beyond depends on b / t (fy / E)^0.5, not on
+# b / t alone: the rows apply above the short side / t of a plate with
+# ``BASIS_REFERENCE_YIELD_STRAIN`` (:func:`_basis_slenderness`).  Then:
+# half-waves per aspect ratio and extra half-waves along the long side,
 # half-waves across the short side.  Bases with four or more half-waves across
 # leave out the products that are high in both directions, see
 # :func:`plate_mode_pairs`.
 #
-# Accuracy, measured against much finer bases (6 to 14 half-waves per aspect
-# ratio, 9 to 20 across), b / t 15 to 140, yield stress 235 to 460:
-# - 649 random panels, S3 and U3, a / b 1 to 6, all stresses and pressure, usage
-#   factor above 0.6: at most 0.6 % below the fine one, 0.1 % for 95 % of them.
-# - 14 load combinations chosen for a large error, U3, a / b 1 to 5.2, at the
-#   upper end of every row: at most 0.8 % below.  There the usage factor jumps
-#   by less than 0.5 % from one row to the next.
-# - 200 random panels with stresses that vary along the edges, S3 and U3, also
-#   wider than long: at most 0.5 % below.
-# Exceptions known: stiffened panels much wider than long (length / spacing 0.2
-# to 0.3) with high pressure or a high usage factor converge slowly.  Of 116
-# panels of the PULS sample wider than long, with usage factors of 0.5 to 2, one
-# is 10 % below and one 1.3 %; above 2 up to 21 % was found.  They are marked, see
-# ``VERY_WIDE_PANEL_RATIO``, not corrected.
-# Higher yield stresses and longer panels were not measured and can be worse.
-# Plates with short sides of 200 t: up to 2.0 % below.
+# Accuracy, measured against finer bases (6 to 14 half-waves per aspect ratio,
+# 9 to 20 across; the worst cases again with 10 to 18 and 14 to 25) by a search
+# for the largest error: random starts with local improvement, S3 and U3, a / b
+# 1 to 6, b / t 15 to 140, yield stress 235 to 690, E 190000 to 210000, axial and
+# transverse stress of both signs, shear, pressure up to 1 MPa, usage factor 0.5
+# to 2:
+# - the usage factor is at most 0.9 % below the one of the finer basis.  The
+#   largest errors are just below a row, most of them with high pressure.
+# - from one row to the next it changes by at most 0.9 %.
+# - for b / t above 90 the search was limited to a / b up to about 2; single
+#   longer panels were compared.
+# 200 random panels with stresses that vary along the edges were compared with
+# an earlier table only: at most 0.5 % below.
+# Not covered: stiffened panels wider than long, see
+# ``VERY_WIDE_PANEL_RATIO``.  Plates with short sides above 140 t are
+# marked (``VERY_SLENDER_PLATE_RATIO``).
 # The number of products costs time: a stiffened panel takes 0.07 s in the
 # median, above 60 t 0.5 s, and a long slender one with several critical shapes
-# can take one to several minutes.
+# can take several minutes (the slowest of 6,000: a / b 8, 186 t, 14 minutes).
 SLENDER_PLATE_BASIS = (
+    (18.0, 2, 1, 3),
     (27.0, 3, 1, 3),
     (45.0, 4, 1, 4),
     (52.0, 5, 2, 6),
     (70.0, 6, 2, 8),
     (90.0, 7, 3, 10),
     (115.0, 8, 3, 10),
+    (135.0, 10, 3, 12),
+    (165.0, 11, 3, 13),
 )
 BASIS_REFERENCE_YIELD_STRAIN = 355.0 / 210000.0
-# On the plain b / t, unlike the rows above.
+# On the plain b / t, unlike the rows above: 140 is the end of the measured range.
 VERY_SLENDER_PLATE_RATIO = 140.0
 # Stiffened panels shorter than this share of the stiffener spacing are marked:
 # the basis converges slowly there (the known cases are at 0.2 to 0.3).
