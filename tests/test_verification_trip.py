@@ -16,7 +16,7 @@ import pytest
 
 from anybuckling.semianalytical import solver as S
 from strip_reference import strip_model, tripping_factor
-from test_verification_sa import E, NU, s3, scale_size, section
+from test_verification_sa import E, NU, s3, scale_size, section, solve
 
 G = E / 2 / (1 + NU)
 
@@ -179,19 +179,65 @@ def test_plate_near_its_own_buckling_load_does_not_hold_the_stiffener():
     assert lost
 
 
-# 20-node solid elements (CalculiX), sigma_x alone, mesh refined until the factor is stable: work/fe-validation/c12.log, work/trip/solid.log
+# 20-node solid elements (CalculiX), elastic buckling, two spans, table of work/fe-tripping of 2026-12-28: 38 panels chosen and calculated
+# before they were compared with the solver (32 tripping, 6 mixed with plate or web buckling) and 9 older ones.  Lowest mode in which the web
+# top moves sideways.  The last mesh refinement changed them by up to 1.9 %, always downwards, hence 5 %.
+# length, spacing, plate, stiffener, sigma_x, sigma_y, tau, load factor
 SOLIDS = [
-    ((2500, 780, 42, ('L-bulb', 260, 14, 62, 29.18)), 210, 5.73),
-    ((3000, 760, 26, ('T-bar', 355, 12, 120, 15)), 130, 6.32),
-    ((4100, 810, 45, ('T-bar', 330, 12, 100, 15)), 220, 3.63),
-    ((3000, 700, 36, ('L-bulb', 280, 12, 52, 29.7)), 240, 3.59),
-    ((2400, 750, 44, ('L-bulb', 160, 9, 31, 15.5)), 150, 7.81),
+    (2400, 800, 34, ('T-bar', 350, 11, 100, 14), 100, 0, 0, 6.628),
+    (6000, 850, 25, ('T-bar', 700, 13, 180, 25), 100, 0, 0, 3.19),
+    (4800, 700, 26, ('Angle', 450, 11, 90, 14), 100, 0, 0, 5.049),
+    (3600, 650, 28, ('L-bulb', 260, 10, 40, 22), 100, 0, 0, 6.509),
+    (3000, 700, 30, ('Flatbar', 250, 14, 0, 0), 100, 0, 0, 7.003),
+    (4800, 800, 28, ('Flatbar', 300, 16, 0, 0), 100, 0, 0, 6.112),
+    (3500, 750, 18, ('T-bar', 450, 12, 150, 20), 100, -60, 0, 4.954),
+    (4500, 800, 24, ('L-bulb', 400, 12, 55, 30), 100, -100, 0, 3.824),
+    (2700, 900, 22, ('Angle', 350, 10, 90, 13), 80, -120, 0, 6.574),
+    (2500, 600, 15, ('Flatbar', 220, 12, 0, 0), 100, -50, 0, 5.025),
+    (4200, 800, 20, ('T-bar', 500, 12, 120, 20), 100, 0, 60, 4.153),
+    (3300, 750, 20, ('Angle', 400, 11, 100, 14), 100, -40, 60, 6.448),
+    (2700, 600, 17, ('L-bulb', 300, 10, 50, 22), 100, 0, -60, 4.933),
+    (3000, 850, 18, ('T-bar', 420, 11, 120, 16), 100, 0, 0, 4.231),
+    (4000, 900, 20, ('Angle', 550, 12, 120, 18), 100, 0, 0, 4.177),
+    (5200, 850, 19, ('L-bulb', 430, 13, 60, 32), 100, 0, 0, 3.71),
+    (3500, 850, 18, ('Flatbar', 280, 15, 0, 0), 100, 0, 0, 3.279),
+    (5000, 700, 14, ('T-bar', 400, 11, 100, 15), 100, 0, 0, 3.585),
+    (3600, 800, 20, ('T-bar', 450, 11, 150, 18), 100, 25, 0, 3.733),
+    (3000, 750, 20, ('Angle', 430, 11, 90, 16), 100, 20, 0, 4.284),
+    (4200, 700, 22, ('L-bulb', 370, 12, 48, 27), 100, 30, 0, 4.082),
+    (2800, 700, 18, ('Flatbar', 260, 13, 0, 0), 100, 20, 0, 3.685),
+    (2200, 900, 32, ('T-bar', 650, 11, 150, 20), 100, 40, 0, 5.114),
+    (4500, 800, 22, ('Angle', 450, 11, 120, 16), 100, 20, 40, 4.937),
+    (5400, 750, 18, ('T-bar', 300, 11, 100, 14), 100, -30, 50, 6.93),
+    (4800, 650, 20, ('Flatbar', 220, 13, 0, 0), 100, 0, 50, 5.943),
+    (3400, 800, 20, ('T-bar', 430, 11, 110, 16), 100, 15, 0, 4.064),
+    (4400, 750, 20, ('Angle', 480, 12, 110, 16), 100, 0, 30, 5.865),
+    (3000, 700, 20, ('L-bulb', 340, 11, 50, 26), 100, 20, 0, 4.221),
+    (3800, 700, 20, ('Flatbar', 270, 14, 0, 0), 100, 0, -30, 4.916),
+    (4200, 800, 22, ('T-bar', 480, 11, 130, 16), 100, 0, 0, 4.496),
+    (3600, 750, 22, ('T-bar', 500, 11, 140, 18), 100, 25, 0, 3.797),
+    (4000, 800, 24, ('Angle', 520, 11, 120, 16), 100, 20, 0, 4.596),
+    (4400, 750, 23, ('L-bulb', 430, 12, 55, 30), 100, 20, 0, 3.764),
+    (3200, 700, 22, ('Flatbar', 300, 14, 0, 0), 100, 0, 0, 4.541),
+    (5200, 900, 26, ('T-bar', 600, 12, 140, 18), 100, 15, 0, 3.659),
+    (3600, 800, 24, ('Flatbar', 300, 13, 0, 0), 100, 10, 0, 4.24),
+    (3400, 700, 20, ('Angle', 470, 10.5, 100, 14), 100, 30, 0, 3.907),
+    (3000, 700, 36, ('L-bulb', 280, 12, 52, 29.703), 240, 0, 0, 3.572),
+    (4200, 780, 17, ('Angle', 500, 12.5, 120, 25), 100, 0, 0, 4.632),
+    (3000, 760, 26, ('T-bar', 355, 12, 120, 15), 130, 0, 0, 6.328),
+    (3800, 930, 20, ('T-bar', 595, 14, 160, 45), 210, 0, 0, 1.908),
+    (4500, 770, 31, ('T-bar', 810, 12, 200, 30), 170, 0, 0, 1.848),
+    (2400, 750, 44, ('L-bulb', 160, 9, 31, 15.464), 150, 0, 0, 7.805),
+    (4100, 810, 45, ('T-bar', 330, 12, 100, 15), 220, 0, 0, 3.64),
+    (2500, 780, 42, ('L-bulb', 260, 14, 62, 29.183), 210, 0, 0, 5.71),
+    (4900, 860, 27, ('Angle', 350, 11.5, 120, 18), 140, 0, 0, 6.038),
 ]
 
 
-@pytest.mark.parametrize('panel, sx, expected', SOLIDS)
-def test_tripping_factor_against_solid_elements(panel, sx, expected):
-    assert 0.8 * expected <= S._stiffener_torsional_buckling(s3(*panel, sx=sx))['factor'] <= 1.05 * expected
+@pytest.mark.parametrize('length, spacing, plate, stiffener, sx, sy, tau, expected', SOLIDS)
+def test_tripping_factor_against_solid_elements(length, spacing, plate, stiffener, sx, sy, tau, expected):
+    panel = s3(length, spacing, plate, stiffener, sx=sx, sy=sy, tau=tau)
+    assert S._stiffener_torsional_buckling(panel)['factor'] == pytest.approx(expected, rel=0.05)
 
 
 # --- behaviour -----------------------------------------------------------------------------------------------------
@@ -311,3 +357,48 @@ def test_restraint_factor_scales_the_reference_and_is_one():
     panel = s3(3000, 700, 14, ('T-bar', 300, 11, 100, 14), sx=100)
     assert S.S3SolverConfig().torsional_restraint_factor == 1
     assert reference(panel, torsional_restraint_factor=0.5)['critical_stress'] == pytest.approx(0.5 * reference(panel)['critical_stress'])
+
+
+# --- options, off by default ---------------------------------------------------------------------------------------
+
+def test_options_are_off_by_default():
+    config = S.S3SolverConfig()
+    assert (config.continuous_pressure_side, config.continuous_bow_amplification) == ('both', 'global')
+    for name in ('continuous_pressure_side', 'continuous_bow_amplification'):
+        with pytest.raises(ValueError):
+            S.S3SolverConfig(**{name: 'other'})
+
+
+@pytest.mark.parametrize('sx', [60, -60])
+def test_option_pressure_side_of_a_continuous_panel(sx):
+    '''No bow, no tripping stress.  p s L^2 / 12 at the frame, half of it with the other sign at midspan (axial force left out by
+    the small length).  Pressure on the plate side compresses the flange at the frame.'''
+    base = s3(1200, 600, 14, ('T-bar', 250, 12, 120, 14), sx=sx, p=0.6)
+    sec_ = section(base)
+    moment = 0.6 * 600 * 1200 ** 2 / 12
+    ratios = {}
+    for side in ('plate', 'stiffener', 'both'):
+        panel = replace(base, pressure_side=side)
+        config = S.S3SolverConfig(continuous_pressure_side='panel', torsional_imperfection_scale=0.0)
+        properties = S.build_section_properties(panel)
+        modes = S.build_ritz_modes(panel, properties, config)
+        state = S.yield_utilization(panel, properties, properties, modes, [0.0] * len(modes), 1.0, config)
+        ratios[side] = state['stiffener_induced'], state['plate_induced']
+        signs = {'plate': (1,), 'stiffener': (-1,), 'both': (1, -1)}[side]
+        flange = max(abs(sx + sign * m * sec_.top / sec_.inertia) for sign in signs for m in (moment, -moment / 2)) / 355
+        plate = max(abs(sx - sign * m * sec_.bottom / sec_.inertia) for sign in signs for m in (moment, -moment / 2)) / 355
+        assert ratios[side] == pytest.approx((flange, plate), rel=0.01)
+    assert ratios['both'][0] == pytest.approx(max(ratios['plate'][0], ratios['stiffener'][0]))
+    assert abs(ratios['plate'][0] - ratios['stiffener'][0]) > 0.05
+
+
+def test_option_bow_amplified_by_the_axial_force():
+    '''N L / 1000 / (1 - N / F_E), as a sniped stiffener has it; the transverse stress has no part in it.'''
+    panel = s3(3000, 700, 14, ('T-bar', 250, 12, 120, 14), sx=80, sy=60)
+    sec_ = section(panel)
+    force, euler = 80 * sec_.area, math.pi ** 2 * E * sec_.inertia / 3000 ** 2
+    properties = S.build_section_properties(panel)
+    moment = lambda q: S._stiffener_lateral_deformation_moment(q, properties, 1.0, 1.5, 'stiffener')['moment']
+    assert moment(panel) == pytest.approx(force * 3 / (1 - force / euler), rel=1e-9)
+    assert moment(replace(panel, axial_stress=-80.0)) == 0
+    assert solve(panel, continuous_bow_amplification='stiffener').ultimate_usage_factor < solve(panel).ultimate_usage_factor

@@ -352,8 +352,22 @@ class S3SolverConfig:
     # A / A_plate in the ultimate capacity, as PULS does; "mechanical" uses the
     # applied stresses.  See ``_ultimate_load_panel``.
     sniped_stress_convention: str = "puls"
+    # Continuous stiffeners, lateral pressure: "both" checks either side in
+    # every span; "panel" uses ``pressure_side`` of the panel, as for sniped
+    # stiffeners (the pressure may still be absent from the span).
+    continuous_pressure_side: str = "both"
+    # Continuous stiffeners, bow: "global" amplifies it up to the global
+    # elastic factor of all stresses; "stiffener" by the axial force in the
+    # stiffener with its plating alone, as for sniped stiffeners.
+    continuous_bow_amplification: str = "global"
 
     def __post_init__(self) -> None:
+        for name, allowed in (
+            ("continuous_pressure_side", ("both", "panel")),
+            ("continuous_bow_amplification", ("global", "stiffener")),
+        ):
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"{name} must be one of {allowed}, got {getattr(self, name)!r}")
         unused = [
             item.name for item in fields(self)
             if item.name in UNUSED_CONFIG_FIELDS and getattr(self, item.name) != item.default
@@ -7609,6 +7623,7 @@ def _continuous_stiffener_yield_ratios(
     torsional: Mapping[str, float],
     bow_moment: float,
     column_force: float,
+    pressure_side: str = "both",
 ) -> dict[str, Any]:
     """Return the first-yield ratios of a continuous stiffener with its plating.
 
@@ -7622,8 +7637,9 @@ def _continuous_stiffener_yield_ratios(
       (:func:`_tripping_stress_shape`).
 
     The pressure may act on either side or be absent in the span considered,
-    whatever ``pressure_side`` is, and the bow has both directions.  The moments
-    therefore add with either sign.  Checked are the free edge and the root of
+    and the bow has both directions.  The moments therefore add with either
+    sign.  With ``pressure_side`` "plate" or "stiffener" the pressure acts on
+    that side or is absent.  Checked are the free edge and the root of
     the stiffener and the outer surface of the plate; axial stresses of
     :func:`_transverse_strain_shares`.
     """
@@ -7633,7 +7649,7 @@ def _continuous_stiffener_yield_ratios(
     # Several half-waves reach their first crest where the pressure moment is not at a peak.
     x = (
         _CONTINUOUS_SECTIONS
-        if uniform and (pressure_moment <= 0.0 or torsional["half_waves"] == 1)
+        if uniform and (pressure_moment <= 0.0 or (torsional["half_waves"] == 1 and pressure_side == "both"))
         else _CONTINUOUS_STATIONS
     )
     transverse = load_factor * (
@@ -7643,21 +7659,27 @@ def _continuous_stiffener_yield_ratios(
     axial = force_stress + stiffener_share * transverse
     plate_axial = force_stress + plate_share * transverse
     # An infinite bow (load beyond the global elastic factor) is infinite at every section.
-    moment = bow_moment * np.sin(math.pi * x) if math.isfinite(bow_moment) else np.full(len(x), math.inf)
+    bow = bow_moment * np.sin(math.pi * x) if math.isfinite(bow_moment) else np.full(len(x), math.inf)
+    # Moments that compress the flange are positive.
+    moments = (bow, -bow)
     if pressure_moment > 0.0:
         ratio = load_factor * panel.axial_stress * gross_section.area / max(column_force, EPS)
         parameter = math.copysign(0.5 * math.pi * math.sqrt(abs(ratio)), ratio)
         # Beyond the column load there is no equilibrium: the bow is infinite there.
         shape = _clamped_beam_column_shape(min(parameter, 0.5 * math.pi), x)
-        moment = moment + pressure_moment * np.abs(shape)
+        if pressure_side == "both":
+            largest_moment = bow + pressure_moment * np.abs(shape)
+            moments = (largest_moment, -largest_moment)
+        else:
+            # Pressure on the plate side compresses the flange at the frames.
+            signed = pressure_moment * shape * (-1.0 if pressure_side == "plate" else 1.0)
+            moments = (signed + bow, signed - bow, bow, -bow)
     warping = torsional["stress"] * _tripping_stress_shape(torsional["half_waves"], x)
-    edge_bending = moment / max(stiffener_section.top_section_modulus, EPS) + warping
-    outer_bending = moment / max(stiffener_section.attached_plate_section_modulus, EPS)
-    root_bending = (
-        moment
-        * abs(stiffener_section.centroid_from_plate_midplane - 0.5 * panel.plate_thickness)
-        / max(stiffener_section.inertia_x, EPS)
-    )
+    top_modulus = max(stiffener_section.top_section_modulus, EPS)
+    plate_modulus = max(stiffener_section.attached_plate_section_modulus, EPS)
+    # Positive where the root is on the plate side of the centroid.
+    root_distance = stiffener_section.centroid_from_plate_midplane - 0.5 * panel.plate_thickness
+    inertia = max(stiffener_section.inertia_x, EPS)
     stiffener_yield = max(panel.yield_stress_stiffener, EPS)
     # A flange in compression reaches its outstand buckling stress before yield
     # when c / t_f is large.  The stiffener has then lost its flange, so no
@@ -7669,9 +7691,9 @@ def _continuous_stiffener_yield_ratios(
         else max(min(stiffener_yield, flange_critical_stress), EPS)
     )
 
-    def branch(checks: Sequence[tuple[np.ndarray, np.ndarray, float, float]]) -> dict[str, float]:
+    def branch(checks: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]]) -> dict[str, float]:
         largest: dict[str, float] | None = None
-        for stress, bending, sign, limit in checks:
+        for stress, bending, moment, sign, limit in checks:
             total = sign * stress + bending
             index = int(np.argmax(total))
             usage = float(total[index]) / limit
@@ -7681,26 +7703,18 @@ def _continuous_stiffener_yield_ratios(
                     "signed_bending_stress": sign * float(bending[index]),
                     "ratio": usage,
                     "position": float(x[index]),
-                    "moment": sign * float(moment[index]),
+                    "moment": float(moment[index]),
                 }
         return largest
 
-    return {
-        "stiffener_induced": branch(
-            (
-                (axial, edge_bending, 1.0, compression_limit),
-                (axial, edge_bending, -1.0, stiffener_yield),
-                (axial, root_bending, 1.0, stiffener_yield),
-                (axial, root_bending, -1.0, stiffener_yield),
-            )
-        ),
-        "plate_induced": branch(
-            (
-                (plate_axial, outer_bending, 1.0, max(panel.yield_stress_plate, EPS)),
-                (plate_axial, outer_bending, -1.0, max(panel.yield_stress_plate, EPS)),
-            )
-        ),
-    }
+    stiffener_checks, plate_checks = [], []
+    for sign, edge_limit in ((1.0, compression_limit), (-1.0, stiffener_yield)):
+        for moment in moments:
+            along = sign * moment
+            stiffener_checks.append((axial, along / top_modulus + warping, moment, sign, edge_limit))
+            stiffener_checks.append((axial, -along * root_distance / inertia, moment, sign, stiffener_yield))
+            plate_checks.append((plate_axial, -along / plate_modulus, moment, sign, max(panel.yield_stress_plate, EPS)))
+    return {"stiffener_induced": branch(stiffener_checks), "plate_induced": branch(plate_checks)}
 
 
 def _tripping_stress_shape(half_waves: int, x: np.ndarray) -> np.ndarray:
@@ -8114,8 +8128,13 @@ def _stiffener_lateral_deformation_moment(
     stiffener_section: S3SectionProperties,
     load_factor: float,
     global_elastic_factor: float | None,
+    amplification_by: str = "global",
 ) -> dict[str, float | None]:
-    """Return guide-style stiffener moment from lateral deformation."""
+    """Return guide-style stiffener moment from lateral deformation.
+
+    ``amplification_by="stiffener"``: moment ``N w0 / (1 - N / F_E)`` of the
+    axial force in the bow ``w0 = L / 1000``; none in tension.
+    """
 
     slenderness = _global_slenderness_reduction(panel, global_elastic_factor)
     if (
@@ -8150,6 +8169,16 @@ def _stiffener_lateral_deformation_moment(
     )
     amplification = load_factor / max(global_elastic_factor - load_factor, EPS)
     assumed_imperfection = effective_length / 1000.0
+    if amplification_by == "stiffener":
+        share = max(load_factor * panel.axial_stress * stiffener_section.area, 0.0) / max(ideal_elastic_force, EPS)
+        amplification = share / (1.0 - share) if share < 1.0 else math.inf
+        return {
+            "moment": ideal_elastic_force * amplification * assumed_imperfection,
+            "ideal_elastic_buckling_force": ideal_elastic_force,
+            "assumed_imperfection": assumed_imperfection,
+            "amplification": amplification,
+            **slenderness,
+        }
     moment = (
         ideal_elastic_force
         * float(slenderness["reduction_factor"])
@@ -8198,6 +8227,7 @@ def _stiffener_yield_ratios(
         stiffener_section,
         load_factor,
         global_elastic_factor,
+        config.continuous_bow_amplification,
     )
     if column_force is None:
         column_force = _sniped_column_force(panel, gross_section, stiffener_section, None)
@@ -8259,6 +8289,7 @@ def _stiffener_yield_ratios(
             torsional_deformation,
             float(lateral_deformation["moment"]),
             column_force,
+            "both" if config.continuous_pressure_side == "both" else panel.pressure_side,
         )
         si_stress, pi_stress = branches["stiffener_induced"], branches["plate_induced"]
         si_moment, pi_moment = si_stress["moment"], pi_stress["moment"]
