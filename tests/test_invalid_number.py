@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from anybuckling import FlatStru
+from anybuckling import CylStru, FlatStru
 from anybuckling.panels import EdgeStiffener, Panel, PanelLoad, StiffenerSection, check_panel
 from anybuckling.members import MemberSection, ec3
 from anybuckling.prescriptive import cylinders, plates
@@ -287,3 +287,22 @@ def test_the_moments_and_lengths_of_a_member_count():
         ec3._moment_with_shear_lag(section, 'y', True, [(1e4, 1.0, False), (NAN, 1.0, False)], section.Wpl_y)
     with pytest.raises(ValueError, match='outside the range of numbers'):
         ec3._shear_lag(NAN, 1e4, 2e4, 0.0, 4.0)
+
+
+@pytest.mark.parametrize('domain, radius, pressure, fy', [
+    ('Unstiffened shell', 6500, 0, 1e154), ('Unstiffened panel', 2.8e161, 1.9e160, 355)])
+def test_numbers_beyond_the_range_of_a_computer_are_not_a_strength_of_zero(domain, radius, pressure, fy):
+    '''inf - inf in the root of a quadratic equation; the check passed with a usage factor of 0.'''
+    made = CylStru(calculation_domain=domain)
+    made.set_material(mat_yield=fy, emodule=210000, material_factor=1.15, poisson=0.3)
+    made.set_imperfection()
+    made.set_fabrication_method()
+    made.set_end_cap_pressure_included_in_stress(True)
+    made.set_uls_or_als()
+    made.set_length_between_girder(val=3300)
+    made.set_panel_spacing(val=700)
+    made.set_shell_geometry(radius=radius, thickness=19, tot_length_of_shell=20000, distance_between_rings=3300)
+    made.set_shell_buckling_parmeters()
+    made.set_stresses(sasd=1 if not pressure else -80, smsd=0, tQsd=0, tTsd=0, psd=pressure, shsd=0)
+    with pytest.raises(ValueError, match='not a number'):
+        made._CylinderMain.get_utilization_factors(optimizing=False)

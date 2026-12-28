@@ -924,7 +924,9 @@ class CylinderAndCurvedPlate():
         discriminant = math.pow(b, 2) - 4*a*c
         if discriminant < 0:
             return 0.0
-        return max(0.0, (-b + math.sqrt(discriminant))/(2*a))
+        strength = (-b + math.sqrt(discriminant))/(2*a)
+        _valid('axial strength of the shell', strength)
+        return max(0.0, strength)
 
     def _shell_hoop_stress(self, sxsd, shell_data):
         '''
@@ -1635,7 +1637,9 @@ class CylinderAndCurvedPlate():
         discriminant = math.pow(b, 2) - 4 * a * c
         if discriminant < 0:
             return 0.0
-        return max(0.0, (b + math.sqrt(discriminant)) / (2 * a))                        # (3.8.8)
+        strength = (b + math.sqrt(discriminant)) / (2 * a)                              # (3.8.8)
+        _valid('axial strength of the shell', strength)
+        return max(0.0, strength)
 
     def unstiffened_column_buckling(self, shell_bukcling_data = None, unstf_shell_data = None):
         '''

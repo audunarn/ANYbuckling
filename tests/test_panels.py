@@ -766,10 +766,10 @@ def test_an_invalid_number_below_p0_gives_a_warning(monkeypatch):
 
     def spoiled(self, *args, **options):
         results = calculate(self, *args, **options)
-        if self._FlatStructure._lat_press < 0.2038:
+        if self._FlatStructure._lat_press < 0.2037:
             results['Stiffener']['Overpressure plate side'] = math.nan
         return results
     before = back_face(pressure=215e3)
     monkeypatch.setattr(FlatStru, 'get_buckling_results', spoiled)
     result = back_face(pressure=215e3)
-    assert result.uf == before.uf and 'up to inf' in result.warnings[0]
+    assert result.uf == before.uf and 'up to inf' in result.warnings[0]           # p0 is 203.708 kPa, just below it 203.686

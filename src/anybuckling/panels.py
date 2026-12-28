@@ -33,7 +33,7 @@ Rules that are not in the standard. All are on the safe side, except that a free
   on that side, just below p0, and with no pressure.
 * At a stiffener that ends, the plate that takes over its force is half of the panel on each side. All other checks use the
   wider of the two panels.
-* A pressure up to 10 % above p0 of (7.8) has a warning with the usage factor just below p0, where the opposite side counts too.
+* A pressure up to 30 % above p0 of (7.8) has a warning with the usage factor just below p0, where the opposite side counts too.
   p0 follows from the stress across the stiffeners, so a small change of the stress can lead there.
 * A stress of exactly zero at one end, with tension at the
   other, is calculated as the least tension and as the least compression.
