@@ -1712,3 +1712,11 @@ def test_v3_an_unstiffened_plate_can_be_turned(ratio, slenderness, load):
     assert wide.ultimate_usage_factor == pytest.approx(long.ultimate_usage_factor, rel=1e-6)
     assert wide.elastic_buckling_usage_factor == pytest.approx(long.elastic_buckling_usage_factor, rel=1e-6)
     assert not any('wider' in reason for reason in wide.confidence_reasons)
+
+
+@pytest.mark.parametrize('fy', [235.0, 355.0, 460.0])
+def test_v4_one_mode_with_buckling_at_yield(fy):
+    '''Guard for the stated error of 1e-4: the critical stress is the yield stress, so the usage factor is 1 (review: 1.0000569).'''
+    slenderness = math.sqrt(4 * math.pi ** 2 * E / (12 * (1 - NU ** 2) * fy))
+    result = solve(u3(800, 800, 800 / slenderness, fy=fy, sx=fy), **ONE_MODE)
+    assert result.ultimate_usage_factor == pytest.approx(1, rel=1e-4)

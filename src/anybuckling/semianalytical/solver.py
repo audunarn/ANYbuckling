@@ -3444,7 +3444,8 @@ CRITICAL_MODE_YIELD_RANGE = 100.0
 # of buckling modes, and round-off would decide what happens there.  With this
 # amplitude the path turns smoothly into each of the critical shapes.
 # Bifurcations into other shapes can remain, as for any imperfection, and are
-# located.  Plates with one mode agree with the closed form to 4e-5.
+# located.  Plates with one mode agree with the closed form to 1e-4
+# (largest difference found 5.7e-5, where buckling and yield coincide).
 # Amplitudes of 1e-7, 1e-6 and 1e-5 were compared for 197 random panels: 180
 # agree within 0.1 % and 3 within 0.2 %.  In 14 stiffened panels one of them
 # has a load loss (limit point, which counts as capacity) that another one has
@@ -3557,7 +3558,15 @@ def _plate_imperfection_shapes(
 
 
 def _critical_mode_weight(ratio: float) -> float:
-    """Return the largest share of a mode in the imperfection, see ``CRITICAL_MODE_END``."""
+    """Return the largest share of a mode in the imperfection, see ``CRITICAL_MODE_END``.
+
+    Modes with equal factors must not differ by round-off, so a ratio within
+    1e-9 of the margin counts as at the margin.  A share that differs from 1 by
+    less than 2.6e-8 is thereby taken as 1, and its mixture with another mode is
+    left out; likewise :func:`_plate_imperfection_shapes` removes a mixture with
+    a share below 1e-9 as equal to the shape without it.  In the two cases
+    measured this changed the governing usage factor by less than 1e-9.
+    """
 
     margin = 1.0 + CRITICAL_MODE_MARGIN
     if ratio <= margin * (1.0 + 1.0e-9):
