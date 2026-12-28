@@ -172,7 +172,8 @@ def first_singular_load(energy, end, share=0.01, disturbance=1e-5):
             gradient += (1 - fraction) * size * energy.pressure
             step = np.linalg.solve(hessian, -gradient)
             y = y + step
-            if np.abs(step).max() <= 1e-10 * (np.abs(y).max() + np.abs(size * energy.pressure).max() + 1e-30):
+            if np.abs(step).max() <= 1e-10 * (np.abs(y).max() + np.abs(size * energy.pressure).max()
+                                           + 1e-12 * np.abs(energy.q0 / size).max()):
                 break
         else:
             return 0.0

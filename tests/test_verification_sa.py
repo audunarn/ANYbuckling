@@ -1294,12 +1294,18 @@ def test_t4_former_controls_are_accepted_with_a_warning(name, value, recwarn):
     assert S.solve_u3_panel(panel, config).ultimate_usage_factor == solve(panel).ultimate_usage_factor
 
 
-def test_t5_yield_in_the_first_step_on_the_branch_is_located():
+def test_t5_yield_in_the_first_step_on_the_branch_is_located(monkeypatch):
     '''Bifurcation just below yield: 0.999509 (closed form), was 1.000310 at a yield ratio of 0.998.'''
     slenderness = 46.29123307348308
-    result = solve(u3(800, 800, 800 / slenderness, sx=354.4), auto_mode_count=False, longitudinal_modes=(1, 2),
-                   transverse_modes=(1,), plate_imperfection_breadth_fraction=0.0)
-    assert result.ultimate_usage_factor == pytest.approx(one_mode_usage_factor(slenderness, 354.4), rel=2e-6)
+    exact = one_mode_usage_factor(slenderness, 354.4)
+    options = dict(auto_mode_count=False, longitudinal_modes=(1, 2), transverse_modes=(1,), plate_imperfection_breadth_fraction=0.0)
+    panel = u3(800, 800, 800 / slenderness, sx=354.4)
+    # The amplitude used for a perfect plate since review round 4 (1e-6 of the thickness) changes it by 1.2e-5.
+    assert solve(panel, **options).ultimate_usage_factor == pytest.approx(exact, rel=2e-5)
+    # Without it, exactly flat, the path takes the branch of the bifurcation.
+    monkeypatch.setattr(S, 'PERFECT_PLATE_IMPERFECTION', 0.0, raising=False)
+    result = solve(panel, **options)
+    assert result.ultimate_usage_factor == pytest.approx(exact, rel=2e-6)
     assert result.ultimate_usage_factor == pytest.approx(0.999509, abs=1e-6)
     assert result.diagnostics['final_yield_utilization']['max'] == pytest.approx(1, abs=1e-6)
 
@@ -1382,3 +1388,139 @@ def test_u1_imperfections_of_a_panel_are_continuous_where_the_rest_vanishes():
     reference = shapes(1e-5)
     for step in (1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 0, -1e-10, -1e-9, -1e-8, -1e-7, -1e-6, -1e-5):
         assert set_distance(shapes(step), reference) <= 0.3 * abs(step - 1e-5) + 1e-9
+
+
+PERFECT = dict(plate_imperfection_breadth_fraction=0.0)
+ONE_MODE = dict(auto_mode_count=False, longitudinal_modes=(1,), transverse_modes=(1,), **PERFECT)
+
+
+@pytest.mark.parametrize('step', [0.5, 0.2, 0.075, 0.05, 0.025])
+def test_u3_a_perfect_plate_with_one_mode_does_not_depend_on_round_off(step):
+    '''Closed form.  At b / t 110 the eigenvalue is exactly zero at a step of 0.025 (was 1.0 instead of 0.360001), at 46.25
+    the bifurcation is just below yield (was 1.025641 instead of 0.999912 at a step of 0.075).'''
+    for slenderness, stress in ((110, 62.743829631845884), (46.25, 354.9219990277681), (90, 200.0), (60, 250.0)):
+        exact = one_mode_usage_factor(slenderness, stress)
+        for modes in ((1,), (1, 2)):
+            result = solve(u3(800, 800, 800 / slenderness, sx=stress), **{**ONE_MODE, 'longitudinal_modes': modes},
+                           initial_load_step=step)
+            assert result.ultimate_usage_factor == pytest.approx(exact, rel=1e-4)
+            assert result.diagnostics['final_yield_utilization']['max'] == pytest.approx(1, abs=1e-6)
+
+
+@pytest.mark.parametrize('ratio', [2, 6, 12])
+def test_u3_a_tie_of_a_perfect_plate_is_solved_at_every_size(ratio):
+    '''Aspect ratio sqrt(m (m + 1)): two modes with the same factor.  Was refused or solved, 22 % apart, depending on the size.'''
+    panel = u3(800 * ratio ** .5, 800, 10, sx=210)
+    results = [solve(scale_size(panel, factor), **PERFECT) for factor in (1, 0.3, 0.69, 1.63, 0.001, 10)]
+    assert all(result.valid for result in results)
+    factors = [result.ultimate_usage_factor for result in results]
+    assert max(factors) <= min(factors) * (1 + 1e-6)
+    if ratio == 2:
+        # An imperfection of 1 / 10000 of the thickness in either mode, solved as an ordinary one.
+        small = solve(panel, plate_imperfection_breadth_fraction=1e-4 * 10 / 800)
+        assert max(factors) == pytest.approx(small.ultimate_usage_factor, rel=1e-3)
+
+
+def test_u3_a_stop_just_below_a_critical_point_is_no_failure():
+    '''The path of the second shape is stopped at the load limit of the first one, 5e-8 below its own.  Was refused at some
+    sizes during the work on this round, for want of a state between the two loads.'''
+    panel = u3(3361.104373815505, 800, 5.831595230513393, sx=125.50736551749478, sy=-120.42635409200628)
+    factors = [solve(scale_size(panel, factor), **PERFECT).ultimate_usage_factor for factor in (1, 0.3, 0.69)]
+    assert None not in factors and max(factors) <= min(factors) * (1 + 1e-6)
+
+
+def test_u3_perfect_plates_do_not_depend_on_the_size_of_the_smallest_imperfection(monkeypatch):
+    '''Unstiffened plates and stiffened panels without interaction with the bow; two decades around the value used.'''
+    def factor(panel, seed):
+        monkeypatch.setattr(S, 'PERFECT_PLATE_IMPERFECTION', seed, raising=False)
+        result = solve(panel, **PERFECT)
+        assert result.valid
+        return result.ultimate_usage_factor
+    stiffener = ('T-bar', 350, 14, 180, 20)
+    for panel in (u3(1700, 800, 9, sx=200), u3(800, 800, 8, sx=100, sy=100), u3(1600, 800, 10, sx=100, tau=100),
+                  u3(800 * 6 ** .5, 800, 9, sx=200), u3(2000, 800, 10, sx=150, p=.02), u3(1600, 800, 12, sx=-200, tau=100),
+                  s3(2400, 800, 9, stiffener, sx=180), s3(2000, 800, 10, stiffener, sx=100, tau=100, end='Sniped')):
+        factors = [factor(panel, seed) for seed in (1e-7, 1e-6, 1e-5)]
+        assert max(factors) <= min(factors) * (1 + 1e-3), panel
+
+
+def test_u3_perfect_plates_against_the_independent_follower():
+    basis = dict(auto_mode_count=False, longitudinal_modes=(1, 2, 3, 4), transverse_modes=(1, 2, 3), **PERFECT)
+    lost = 0
+    for panel in slender_panels(24, 11):
+        for result, energy in paths(panel, **basis):
+            capacity = result.diagnostics['yield_capacity_factor']
+            loss = result.diagnostics['continuation_stability_loss']
+            # The disturbance is far below the imperfection of 1e-6 t.
+            singular = reference_path.first_singular_load(energy, (1.02 if loss else 0.998) * capacity, disturbance=1e-8)
+            assert singular is None if loss is None else singular == pytest.approx(capacity, rel=2e-3), panel
+            lost += loss is not None
+    assert lost >= 1
+
+
+@pytest.mark.parametrize('length, t, fy, sx, sy', [
+    (1650.802969, 9.690188, 3000, 89.423915, -0.0),
+    (1290.009714, 9.208943, 3000, 87.066615, 20.477167),
+    (1600, 6.119851, 3000, 32.768337, -0.0)])
+def test_u3_secondary_bifurcation_of_an_imperfect_plate(length, t, fy, sx, sy):
+    '''A yield stress so high that a second buckled shape joins the first one: unstable in the first two cases, where the path
+    ends, stable in the third, where it goes on to a limit point.  The located load must not depend on the steps.'''
+    panel = u3(length, 800, t, fy=fy, sx=sx, sy=sy)
+    basis = dict(auto_mode_count=False, longitudinal_modes=(1, 2, 3, 4), transverse_modes=(1, 2, 3))
+    capacities = []
+    for step in (0.5, 0.2, 0.075, 0.05, 0.025):
+        for result, energy in paths(panel, initial_load_step=step, **basis):
+            loss = result.diagnostics['continuation_stability_loss']
+            assert abs(loss['lowest_scaled_eigenvalue']) <= 1.1e-5
+            capacities.append(result.diagnostics['yield_capacity_factor'])
+    assert max(capacities) <= min(capacities) * (1 + 1e-6)
+    # A small disturbance lowers the load at an unstable bifurcation: here by less than 0.03 %.
+    assert reference_path.first_singular_load(energy, 1.02 * capacities[0]) == pytest.approx(capacities[0], rel=3e-4)
+
+
+class DeepSpring(S._LoadPath):
+    '''One amplitude y = load.  With ''blind'' no equilibrium is found for loads between two states, as from a bad start value.'''
+
+    def __init__(self, blind):
+        self.config, self.kink, self.reduced, self.blind = S.S3SolverConfig(initial_load_step=0.4), None, False, blind
+        self.size, self.offset = np.ones(1), np.zeros(1)
+        self.runtime = SimpleNamespace(modes=[SimpleNamespace(family='plate', label='y')])
+
+    def equations(self, y, load, with_tangent=True):
+        return y - load, np.eye(1), -np.ones(1), max(abs(load), 1e-12)
+
+    def tangent_rate(self, state, change):
+        return np.zeros((1, 1))
+
+    def solve(self, y, load, direction=None, with_tangent=True, polish=0):
+        return None if polish and self.blind(load) else super().solve(y, load, direction, with_tangent, polish)
+
+
+@pytest.mark.parametrize('blind, kind', [(lambda load: False, 'yield'), (lambda load: load > 0.95, 'non-convergence'),
+                                         (lambda load: load < 0.99, 'yield')])
+def test_u3_a_failed_equilibrium_is_not_yield(blind, kind):
+    '''Yield at the load 1.  Without an equilibrium above 0.95 it was reported there, at a yield ratio of 0.95.  The first and
+    the last case are guards.'''
+    result = S._follow_load_path(DeepSpring(blind), [0.0], 0.0, lambda state, load: float(state[0]), 1.0,
+                                 dict(load_range=5.0, elastic_factor=None, yield_factor=2.0))
+    assert result.kind == kind
+    if kind == 'yield':
+        assert result.load == pytest.approx(1, rel=1e-9) and result.amplitudes[0] == pytest.approx(1, rel=1e-9)
+
+
+def test_u4_lowest_eigenvalue_of_a_close_pair():
+    '''The value is the lowest one within 1e-5 of itself; the vector is a soft direction and may be any mixture of the pair.'''
+    matrix = np.diag([0.05, 0.05000025] + [1.0] * 59)
+    for start in (np.eye(61)[0], np.eye(61)[1], np.ones(61) / 61 ** 0.5):
+        value, vector, negative = S._lowest_eigenpair(matrix, start)
+        assert 0.05 * (1 - 1e-12) <= value <= 0.05 * (1 + 1e-5) and negative == 0
+        assert vector[:2] @ vector[:2] > 0.999999 and vector @ matrix @ vector == pytest.approx(value, rel=1e-9)
+
+
+def test_u4_the_report_of_a_stability_loss_does_not_depend_on_the_start_vector():
+    '''Two shapes, one global, singular together: half of the lost stiffness is global (was 0 or 1, by the start vector).'''
+    modes = [SimpleNamespace(family='global' if i == 0 else 'plate', label=str(i)) for i in range(61)]
+    path = SimpleNamespace(runtime=SimpleNamespace(modes=modes))
+    for start in np.eye(61)[:2]:
+        state = S._PathState(np.zeros(61), 1.0, np.diag([1e-6, 1e-6 * (1 + 1e-6)] + [1.0] * 59), np.zeros(61), start)
+        assert S._stability_record(path, state, state, 'bifurcation')['global_share'] == pytest.approx(0.5, abs=1e-6)

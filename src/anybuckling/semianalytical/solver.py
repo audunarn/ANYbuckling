@@ -3433,6 +3433,12 @@ CRITICAL_MODE_END = 1.05
 # shape goes over into the fundamental one, so that it is continuous when the
 # compression or shear that defines the critical mode vanishes.
 CRITICAL_MODE_YIELD_RANGE = 100.0
+# Smallest amplitude of the plate imperfection, relative to the plate thickness.
+# An exactly flat plate has bifurcations and exact ties of its buckling modes,
+# and round-off would decide what happens there.  With this amplitude the path
+# has none: it turns into one of the buckled shapes, and every critical shape
+# is solved as for an ordinary imperfection.
+PERFECT_PLATE_IMPERFECTION = 1.0e-6
 
 
 def _plate_imperfection_shapes(
@@ -3450,14 +3456,16 @@ def _plate_imperfection_shapes(
     weakly and the first-yield load is overestimated.  Modes with a slightly
     higher factor are used as well, alone or mixed (:func:`_mode_mixtures`).
     Without compression and shear the fundamental shape is used, see also
-    ``CRITICAL_MODE_YIELD_RANGE``.  Shapes that are mirror images of another
+    ``CRITICAL_MODE_YIELD_RANGE``.  The amplitude is at least
+    ``PERFECT_PLATE_IMPERFECTION`` times the plate thickness.  Shapes that are mirror images of another
     one in the same problem are left out (:func:`_equivalent_deflections`).
     """
 
     count = len(modes)
     indices = np.asarray([index for index, mode in enumerate(modes) if mode.family == family])
-    if not len(indices) or amplitude <= 0.0:
+    if not len(indices):
         return [np.zeros(count)]
+    amplitude = max(amplitude, PERFECT_PLATE_IMPERFECTION * panel.plate_thickness)
     family_modes = [modes[index] for index in indices]
     linear = np.asarray([mode.linear_stiffness for mode in family_modes])
     m = np.asarray([mode.m for mode in family_modes])
@@ -5616,8 +5624,8 @@ def _refine_failure_load(
     upper: float,
     upper_ratio: float,
     limit: float,
-) -> float:
-    """Return the load at which ``evaluate(load)`` reaches ``limit``.
+) -> float | None:
+    """Return the load at which ``evaluate(load)`` reaches ``limit``, None when it cannot be evaluated.
 
     ``lower`` is a passing and ``upper`` a failing load of one checked step,
     between which the ratio is continuous.  Bracketed secant (Illinois).  An
@@ -5637,7 +5645,10 @@ def _refine_failure_load(
             trial = min(max(trial, lower + 1.0e-3 * (upper - lower)), upper - 1.0e-3 * (upper - lower))
         else:
             trial = 0.5 * (lower + upper)
-        gap = evaluate(trial) - limit
+        value = evaluate(trial)
+        if value is None:
+            return None
+        gap = value - limit
         if abs(gap) <= FAILURE_LOAD_TOLERANCE * limit:
             return trial
         if gap >= 0.0:
@@ -5838,6 +5849,8 @@ ARC_TOLERANCE_FACTOR = 1.0e-4
 # Smallest arc length relative to the size of the state.
 PATH_MIN_ARC = 1.0e-7
 PATH_MAX_STEPS = 3000
+# A state counts as the bifurcation when its lowest eigenvalue is at most this part of that of the unloaded flat panel.
+CRITICAL_EIGENVALUE = 1.0e-5
 # A limit point is located within this relative distance in load.
 LIMIT_POINT_TOLERANCE = 2.0e-5
 
@@ -5870,7 +5883,15 @@ class _PathState:
 
     @property
     def vector(self) -> np.ndarray:
+        """A soft direction, for a start value only, see :func:`_lowest_eigenpair`."""
+
         return self._lowest_pair[1]
+
+    @cached_property
+    def spectrum(self) -> tuple[np.ndarray, np.ndarray]:
+        """All eigenvalues, the lowest first, and their vectors."""
+
+        return np.linalg.eigh(self.tangent)
 
 
 @dataclass
@@ -6136,11 +6157,6 @@ class _LoadPath:
         result.flat[:: len(shape) + 1] += load_change * stiffness_rate
         return result
 
-    def eigenvalue_rate(self, state: _PathState, rate: np.ndarray) -> float:
-        """Return the derivative of the lowest eigenvalue along the path."""
-
-        return float(state.vector @ (self.tangent_rate(state, rate) @ state.vector))
-
 
 def _bordered(tangent: np.ndarray, load_gradient: np.ndarray, direction: np.ndarray) -> np.ndarray:
     count = len(load_gradient)
@@ -6152,12 +6168,19 @@ def _bordered(tangent: np.ndarray, load_gradient: np.ndarray, direction: np.ndar
 
 
 def _lowest_eigenpair(matrix: np.ndarray, near: np.ndarray | None = None) -> tuple[float, np.ndarray, int]:
-    """Return the lowest eigenvalue, its vector and the number of eigenvalues that are not positive.
+    """Return the lowest eigenvalue, a vector and the number of eigenvalues that are not positive.
 
     Large positive definite matrices use inverse iteration from ``near``.
     That can end at another eigenvalue, so the count of eigenvalues below the
     result is checked: a Cholesky factor of ``matrix - shift I`` exists only
     when all of them are above ``shift``.  Otherwise all are computed.
+
+    The value is never below the lowest eigenvalue and at most 1e-5 of itself
+    above it.  The vector has this value as its Rayleigh quotient.  With a
+    second eigenvalue within that tolerance it can be any mixture of the two
+    vectors, or the second one: it is a soft direction, not a unique shape.
+    It is used as the start of the next iteration only; what needs the
+    buckling shape itself uses ``_PathState.spectrum``.
     """
 
     if near is not None and len(matrix) > 60:
@@ -6347,23 +6370,36 @@ def _follow_load_path(
 
     def locate_yield(
         start: _PathState, between: Any, low_ratio: float, high_load: float, high_ratio: float
-    ) -> _PathResult:
-        """Return the load from ``start`` to ``high_load`` at which yield is reached; ``between(load)`` is a guess."""
+    ) -> _PathResult | None:
+        """Return the load from ``start`` to ``high_load`` at which yield is reached; ``between(load)`` is a guess.
+
+        None when an equilibrium between them is not found: that says nothing
+        about yield, and the step has to be shorter.
+        """
 
         def amplitudes_at(load: float) -> np.ndarray | None:
             # Closer than on the path: the yield load is located to FAILURE_LOAD_TOLERANCE.
             found = path.solve(between(load), load, None, False, polish=2)
             return None if found is None else found[0] * path.size
 
-        def evaluate(load: float) -> float:
+        def evaluate(load: float) -> float | None:
             state = amplitudes_at(load)
-            return math.inf if state is None else yield_ratio(state, load)
+            return None if state is None else yield_ratio(state, load)
 
         load = _refine_failure_load(evaluate, start.load, low_ratio, high_load, high_ratio, limit)
-        final = amplitudes_at(load)
-        result.kind, result.load = "yield", load
-        result.amplitudes = path.amplitudes(start) if final is None else final
+        final = None if load is None else path.solve(between(load), load, None, True, polish=2)
+        if final is None or not _is_positive_definite(final[2]):
+            return None
+        result.kind, result.load, result.amplitudes = "yield", load, final[0] * path.size
         return result
+
+    def arc_length(state: _PathState, rate: np.ndarray, length: float) -> float:
+        """Return the length along the arc of a step ``length`` in the load."""
+
+        weight = path_weight(path, state) if state.load > 0.0 else path_weight(
+            path, replace(state, y=state.y + length * rate[:-1], load=state.load + length)
+        )
+        return length * math.sqrt(float(rate[:-1] @ rate[:-1]) + weight * weight)
 
     while state.load < end_load * (1.0 - 1.0e-9) and result.steps + result.rejected < PATH_MAX_STEPS:
         if path.kink is not None and not path.reduced and state.load >= path.kink * (1.0 - 1.0e-12):
@@ -6390,11 +6426,9 @@ def _follow_load_path(
                 if rate is None:
                     result.kind = "non-convergence"
                     return result
-                weight = path_weight(path, state) if state.load > 0.0 else path_weight(
-                    path, replace(state, y=state.y + length * rate[:-1], load=target)
-                )
-                arc = 0.5 * length * math.sqrt(float(rate[:-1] @ rate[:-1]) + weight * weight)
+                arc = 0.5 * arc_length(state, rate, length)
                 continue
+            shorter = 0.5 * arc_length(state, rate, length)
         else:
             weight = path_weight(path, state) if state.load > 0.0 else 1.0 / max(allowed, EPS)
             rate = path.rate(state, None)
@@ -6421,6 +6455,7 @@ def _follow_load_path(
                 arc *= 0.5
                 continue
             segment, between = checked
+            shorter = 0.5 * arc
             top = segment.load_maximum()
             if top is not None or segment.end.negative or between.negative:
                 outcome = _critical_point(path, segment, top)
@@ -6432,6 +6467,13 @@ def _follow_load_path(
                 if critical.load >= barrier:
                     # The critical point is beyond the end of this part of the path.
                     segment = _segment_to_load(path, segment, barrier)
+                    if (
+                        segment is None
+                        and barrier == stop
+                        and yield_ratio(path.amplitudes(critical), critical.load) < limit
+                    ):
+                        # Just below a critical point no state may be found, but the path has passed the load asked for.
+                        return result
                     if segment is None:
                         result.rejected += 1
                         arc *= 0.5
@@ -6440,19 +6482,35 @@ def _follow_load_path(
                     value = yield_ratio(path.amplitudes(critical), critical.load)
                     if value >= limit:
                         short = _segment_to_load(path, segment, critical.load, critical)
-                        return locate_yield(state, (short or segment).at_constant_load, ratio, critical.load, value)
-                    branch = _stable_branch(path, critical, segment) if kind == "bifurcation" else None
+                        located = locate_yield(state, (short or segment).at_constant_load, ratio, critical.load, value)
+                        if located is not None:
+                            return located
+                        result.rejected += 1
+                        arc = shorter
+                        continue
+                    before, share, branch = value, math.inf, None
+                    while kind == "bifurcation":
+                        branch = _stable_branch(path, critical, share)
+                        if branch is None:
+                            break
+                        value = yield_ratio(path.amplitudes(branch[0]), branch[0].load)
+                        if value < limit:
+                            break
+                        guess = _branch_guess(critical, branch[0])
+                        located = locate_yield(critical, guess, before, branch[0].load, value)
+                        if located is not None:
+                            return located
+                        share = branch[0].load / critical.load - 1.0
                     if branch is None:
                         result.kind, result.load = "stability", critical.load
+                        if math.isfinite(share):
+                            # The branch is stable, but yield on it was not located.
+                            result.kind = "non-convergence"
                         result.amplitudes = path.amplitudes(critical)
                         result.stability = _stability_record(path, critical, state, kind)
                         return result
                     result.steps += 1
                     state, arc = branch
-                    ratio = value
-                    value = yield_ratio(path.amplitudes(state), state.load)
-                    if value >= limit:
-                        return locate_yield(critical, _branch_guess(critical, state), ratio, state.load, value)
                     ratio = value
                     continue
             elif segment.end.load > barrier:
@@ -6468,11 +6526,17 @@ def _follow_load_path(
 
         taken = segment.end.load - segment.start.load
         value = yield_ratio(path.amplitudes(segment.end), segment.end.load)
+        if value >= limit:
+            located = locate_yield(segment.start, segment.at_constant_load, ratio, segment.end.load, value)
+            if located is None:
+                result.rejected += 1
+                arc = shorter
+                continue
         result.steps += 1
         result.smallest = taken if result.smallest is None else min(result.smallest, taken)
         result.largest = taken if result.largest is None else max(result.largest, taken)
         if value >= limit:
-            return locate_yield(segment.start, segment.at_constant_load, ratio, segment.end.load, value)
+            return located
         state, ratio = segment.end, value
         result.load, result.amplitudes = state.load, path.amplitudes(state)
         step = min(step * config.load_step_growth, largest_step)
@@ -6511,8 +6575,11 @@ def _critical_point(
     """Return the first point of the segment at which the tangent stiffness is singular.
 
     At a limit point the load is stationary; at a bifurcation the load still
-    grows.  None when the point is not isolated, or when there is none and only
-    the interpolated state half-way is unstable (shorter step needed).
+    grows.  Of the states found on both sides of a bifurcation the one closest
+    to it counts; its lowest eigenvalue is at most ``CRITICAL_EIGENVALUE``,
+    positive, negative or exactly zero.  None when there is no such state, when
+    the point is not isolated, or when there is none and only the interpolated
+    state half-way is unstable (shorter step needed).
     """
 
     low, high = 0.0, segment.length
@@ -6549,7 +6616,7 @@ def _critical_point(
             high = base + (top or 0.0)
         else:
             return state, "limit-point"
-    good, bad, near = None, None, None
+    best, passed, near = None, segment.end.negative > 0, None
     for _ in range(60):
         middle = 0.5 * (low + high)
         point = segment.point(middle)
@@ -6560,22 +6627,25 @@ def _critical_point(
         near = state.vector
         if state.negative > 1:
             return None
+        if best is None or abs(state.lowest) < abs(best.lowest):
+            best = state
         if state.negative:
-            high, bad = middle, state
+            high, passed = middle, True
         else:
-            low, good = middle, state
+            low = middle
         if abs(state.lowest) <= 1.0e-7 or high - low <= 1.0e-9 * segment.length:
             break
-    if bad is None and not segment.end.negative:
+    if not passed or best is None or abs(best.lowest) > CRITICAL_EIGENVALUE:
         return None
-    state = good or bad
-    return (state, "bifurcation") if state is not None else None
+    return best, "bifurcation"
 
 
 def _stable_branch(
-    path: _LoadPath, critical: _PathState, segment: _Segment
+    path: _LoadPath, critical: _PathState, below: float = math.inf
 ) -> tuple[_PathState, float] | None:
     """Return a state on the stable branch beyond a symmetric bifurcation, or None.
+
+    Its load is above the critical one by less than the part ``below``.
 
     A deflection that is symmetric in the imperfection and the loads reaches a
     point where an antimetric shape ``v`` joins it.  Koiter's reduced energy
@@ -6584,13 +6654,18 @@ def _stable_branch(
     """
 
     field = path.runtime.membrane
-    rate = path.rate(critical, segment.direction)
-    if rate is None or float(rate[-1]) <= 0.0:
+    # The stiffness is singular, or almost, in the direction v alone.  The path
+    # of the symmetric deflection has no part in it: the other directions give
+    # its rate, whatever the last digits of the eigenvalue are.
+    values, vectors = critical.spectrum
+    if np.any(values[1:] <= 0.0):
         return None
-    fall = path.eigenvalue_rate(critical, rate) / float(rate[-1])
+    v = vectors[:, 0]
+    primary = -vectors[:, 1:] @ ((vectors[:, 1:].T @ critical.load_gradient) / values[1:])
+    along = float(v @ critical.load_gradient)
+    fall = float(v @ path.tangent_rate(critical, np.append(primary, 1.0)) @ v)
     if fall >= 0.0:
         return None
-    v = critical.vector
     shape = v * path.size
     if field is None:
         q = critical.y * path.size
@@ -6606,20 +6681,19 @@ def _stable_branch(
         load_vector = path.size * (2.0 * gradients.T @ energy_square + 2.0 * shape_gradients.T @ energy_linear)
         own_energy = 0.5 * float(square @ energy_square)
     # The other shapes follow the deflection in ``v`` and lower its energy; a single mode has none.
-    values, vectors = np.linalg.eigh(critical.tangent)
-    if np.any(values[1:] <= 0.0):
-        return None
     parts = (vectors.T @ load_vector)[1:]
     second = -vectors[:, 1:] @ (parts / values[1:])
     quartic = own_energy - 0.5 * float(np.sum(parts * parts / values[1:]))
     if quartic <= 0.0:
         return None
-    primary = rate[:-1] / float(rate[-1])
     direction = np.append(v, 0.0)
     for share in (1.0e-3, 1.0e-4, 1.0e-5):
+        if share >= 0.5 * below:
+            continue
         growth = share * critical.load
         size = math.sqrt(-fall * growth / (4.0 * quartic))
-        if abs(cubic) > 1.0e-2 * quartic * size:
+        if abs(cubic) > 1.0e-2 * quartic * size or abs(along) > 1.0e-2 * abs(fall) * size:
+            # Not symmetric in v: no branch point.
             return None
         guess = critical.y + primary * growth + size * v + size * size * second
         found = path.solve(guess, critical.load + growth, direction)
@@ -6641,7 +6715,8 @@ def _branch_guess(critical: _PathState, end: _PathState) -> Any:
     """
 
     change = end.y - critical.y
-    shape = float(critical.vector @ change) * critical.vector
+    vector = critical.spectrum[1][:, 0]
+    shape = float(vector @ change) * vector
 
     def guess(load: float) -> np.ndarray:
         part = max(0.0, (load - critical.load) / (end.load - critical.load))
@@ -6654,7 +6729,10 @@ def _stability_record(
     path: _LoadPath, critical: _PathState, last: _PathState, kind: str
 ) -> dict[str, Any]:
     modes = path.runtime.modes
-    weights = critical.vector**2
+    # All directions that are singular together count: which vectors they are
+    # described by is arbitrary.
+    values, vectors = critical.spectrum
+    weights = np.sum(vectors[:, values <= values[0] + 1.0e-3] ** 2, axis=1)
     share = float(
         sum(weight for mode, weight in zip(modes, weights) if mode.family in GLOBAL_STABILITY_FAMILIES)
     ) / max(float(np.sum(weights)), EPS)
