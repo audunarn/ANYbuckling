@@ -1708,6 +1708,10 @@ def predict_anystructure_uf_with_acceptance(
     A candidate is accepted when its usage factor is not above the limit, also
     with lateral pressure (:func:`_design_yield_usage`).  A candidate rejected
     with the nominal yield stress keeps that value.
+
+    The vector has no place for the confidence: a candidate with low confidence
+    (pressure above the measured range, wider than long, very slender) looks like
+    any other.  Solve the chosen panel to read ``confidence_reasons``.
     """
 
     buckling, ultimate, valid, acceptance = _predict_anystructure_uf_core(
@@ -3726,8 +3730,8 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 # for the largest error: random starts with local improvement, S3 and U3, a / b
 # 1 to 6, b / t 15 to 140, yield stress 235 to 690, E 190000 to 210000, axial and
 # transverse stress of both signs, shear, pressure up to 1.5 times the plastic
-# capacity of the plate strip (``MEASURED_PRESSURE_RATIO``) and at most 1 MPa,
-# usage factor 0.5 to 2:
+# capacity of the plate strip (``MEASURED_PRESSURE_RATIO``), usage factor 0.5 to
+# 2.  Above 1 MPa only a short search was made (at most 0.3 % below).
 # - the usage factor is at most 0.9 % below the one of the finer basis.  The
 #   largest errors are just below a row, most of them with high pressure.
 # - from one row to the next it changes by at most 0.9 %.
@@ -3744,7 +3748,7 @@ def _auto_half_wave_count(loaded_length: float, other_length: float, minimum: in
 SLENDER_PLATE_BASIS = (
     (18.0, 2, 1, 3),
     (27.0, 3, 1, 3),
-    (45.0, 4, 1, 4),
+    (42.0, 4, 1, 4),
     (52.0, 5, 2, 6),
     (70.0, 6, 2, 8),
     (90.0, 7, 3, 10),
@@ -3765,8 +3769,9 @@ VERY_SLENDER_PLATE_RATIO = 140.0
 # at most 1e-5, below the first row by up to 0.9 % (three half-waves along and two
 # across are kept for either direction).
 SHORTEST_MEASURED_PANEL_RATIO = 1.0
-# Pressure / (4 fy (t / b)^2), the plastic capacity of a clamped plate strip across
-# the short side.  Panels above are marked.
+# Pressure / (4 fy (t / b)^2), the plastic capacity of a clamped plate strip; b is
+# the stiffener spacing (S3, as in :func:`_local_pressure_imperfection`) or the
+# short side (U3).  Panels above are marked.
 MEASURED_PRESSURE_RATIO = 1.5
 # Plates above 200 t are outside the range of validity in the PULS manual.
 MAX_SHORT_SIDE_SLENDERNESS = 200.0
@@ -8217,7 +8222,8 @@ def _slender_plate_downgrades(panel: S3PanelInput | U3PanelInput) -> list[str]:
         downgrades.append(
             "stiffened-panel-wider-than-long:first-yield-may-be-far-unconservative"
         )
-    capacity = 4.0 * panel.yield_stress_plate / max(_short_side_slenderness(panel), EPS) ** 2
+    strip = panel.width if isinstance(panel, S3PanelInput) else min(panel.length, panel.width)
+    capacity = 4.0 * panel.yield_stress_plate * (panel.plate_thickness / max(strip, EPS)) ** 2
     if _exceeds(panel.pressure, MEASURED_PRESSURE_RATIO * capacity):
         downgrades.append("pressure-above-measured-range:first-yield-accuracy-not-verified")
     return downgrades

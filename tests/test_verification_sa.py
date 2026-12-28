@@ -1458,7 +1458,7 @@ def test_u2_fine_reference_values():
         assert max(factors) == pytest.approx(reference, rel=1e-4)
 
 
-@pytest.mark.parametrize('slenderness', [27, 45, 52, 65, 70, 90, 110, 115])
+@pytest.mark.parametrize('slenderness', [27, 42, 45, 52, 65, 70, 90, 110, 115])
 def test_u2_change_of_basis_is_small_for_adverse_loads(slenderness):
     '''Where the basis changes, now or before, the usage factor jumps by less than 0.5 %.  Was 1.1 % at 45, and more than
     0.5 % at 65 and 110; the others are guards for the present limits.'''
@@ -1678,7 +1678,7 @@ def test_v2_worst_panels_are_within_one_percent(panel, reference):
 
 @pytest.mark.parametrize('limit, length, load', [
     # Largest jumps found by the search, at fy = 235, 591 and 426.
-    (18, 4800, dict(fy=235, sx=0, sy=-200, tau=23, p=1.0)), (45, 4448, dict(fy=591, sx=145, sy=100, tau=235, p=1.0)),
+    (18, 4800, dict(fy=235, sx=0, sy=-200, tau=23, p=1.0)), (42, 4448, dict(fy=591, sx=145, sy=100, tau=235, p=1.0)),
     (135, 1200, dict(fy=426, sx=41, sy=-185, tau=209, p=.061)), (165, 800, dict(fy=660, sx=-138, sy=-114, tau=359)),
 ])
 def test_v2_jump_at_a_row_is_below_one_percent(limit, length, load):
@@ -1769,3 +1769,18 @@ def test_w3_mark_and_basis_agree_on_wider_than_long():
         result = solve(s3(length, 800, 16, stiffener, fy=235, sy=100))
         assert any('wider-than-long' in reason for reason in result.confidence_reasons) == marked
         assert result.ultimate_usage_factor == pytest.approx(solve(s3(800, 800, 16, stiffener, fy=235, sy=100)).ultimate_usage_factor, rel=1e-5)
+
+
+# Review round 7 ------------------------------------------------------------------------------------------------------------
+def test_x1_long_plate_just_below_b_t_45():
+    '''Independent 1.006495 (51 x 12 half-waves), 1.006589 (59 x 14).  Was 0.996290, a false pass.'''
+    factor = solve(u3(4800, 800, 800 / 45, fy=355, sx=170, sy=30, tau=104, p=.35)).ultimate_usage_factor
+    assert 1 < factor == pytest.approx(1.006589, rel=6e-3)
+
+
+def test_x2_pressure_range_of_a_stiffened_panel_uses_the_spacing():
+    '''The deflection from pressure is that of a strip between the stiffeners, also when the panel is shorter.'''
+    stiffener, capacity = ('T-bar', 300, 12, 150, 20), 4 * 355 * (16 / 1600) ** 2
+    for factor, marked in ((1.49, False), (1.51, True)):
+        result = solve(s3(800, 1600, 16, stiffener, sx=40, p=factor * capacity))
+        assert any('pressure-above-measured' in reason for reason in result.confidence_reasons) == marked
