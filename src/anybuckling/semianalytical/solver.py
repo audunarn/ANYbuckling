@@ -7800,6 +7800,8 @@ class _SnipedPlate:
 # error is then about a tenth of it or less), with at most this many load paths.
 SNIPED_PLATE_TOLERANCE = 1.0e-3
 SNIPED_PLATE_MAX_PATHS = 40
+# Below this share of the capacity without the check the panel is refused.
+SNIPED_PLATE_LOWEST_LOAD = 1.0e-4
 
 
 def _sniped_plate_capacity(plate: _SnipedPlate, capacity: float, runtime: RitzRuntime) -> float | None:
@@ -7862,12 +7864,16 @@ def _sniped_plate_capacity(plate: _SnipedPlate, capacity: float, runtime: RitzRu
         else:
             highest = min(highest, load)
         following = predicted(load, value, power, capacity)
-        if abs(gap) <= SNIPED_PLATE_TOLERANCE:
+        if following is None:
+            # No failure load with this power, which is a guess at first: with
+            # pressure and hardly any axial force it is not -1.
+            following = value
+        elif abs(gap) <= SNIPED_PLATE_TOLERANCE:
             return following
-        if following is None and lowest == 0.0:
-            return None  # the pressure alone is too much for the plate
-        if following is None or not lowest < following < highest or count > 8:
+        if not lowest < following < highest or count > 8:
             following = math.sqrt(lowest * highest) if lowest > 0.0 else 0.5 * highest
+        if following < SNIPED_PLATE_LOWEST_LOAD * capacity:
+            return None  # the pressure alone is too much for the plate
         load = following
     return None
 

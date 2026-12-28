@@ -224,6 +224,15 @@ def test_failure_load_is_where_the_plate_just_carries_its_stresses():
         assert model.capacity(load * 1.001) < load * 1.001
 
 
+@pytest.mark.parametrize('loads', [dict(tau=50, p=0.074), dict(sy=-49, tau=-78, p=0.074), dict(sx=1, tau=50, p=0.074)])
+def test_pressure_without_axial_force_has_a_value(loads):
+    '''The stress from the pressure is constant: the plate fails a little earlier, the panel is not refused.'''
+    shape = (2200, 800, 17, ('L-bulb', 350, 14, 60, 38), 315)
+    with_side, other = (solve(replace(sniped(shape, **loads), pressure_side=side)) for side in ('plate', 'stiffener'))
+    assert with_side.valid and other.valid
+    assert other.ultimate_usage_factor <= with_side.ultimate_usage_factor <= 1.1 * other.ultimate_usage_factor
+
+
 def test_loads_scale_the_usage_factor_and_dimensions_do_not_change_it():
     for shape in (BULB_3037, TEE_3503, (2500, 900, 11, ('Flatbar', 250, 18, 0, 0), 355)):
         panel = sniped(shape, sx=90, sy=10, sy2=25, tau=20)
