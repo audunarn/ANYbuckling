@@ -509,6 +509,9 @@ def test_the_numbers_next_to_p0_count():
     whole, there = check_panel(made, [PanelLoad(37.98478469142926e6, 65.96734921932652e6, pressure=mean, pressure_spread=spread)
                                       for mean, spread in ((-101500, 102500), (-203387.5567010801, 0))])
     assert there.uf > 1.002 and whole.uf >= there.uf
+    mean = -203387.55670108012                          # both ends of the range reach p0, and one number between them does not
+    narrow, = check_panel(made, [PanelLoad(37.98478469142926e6, 65.96734921932652e6, pressure=mean, pressure_spread=2 * math.ulp(mean))])
+    assert narrow.uf >= there.uf
 
 
 def test_the_opposite_side_counts_below_p0_on_each_side():
