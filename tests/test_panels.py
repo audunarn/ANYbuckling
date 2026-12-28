@@ -484,6 +484,16 @@ def test_a_small_pressure_counts_where_the_stiffener_is_in_tension():
                 assert changing.checks[name] >= max(result.checks[name] for result in even) * (1 - 1e-6), (face, continues, sigma_x, name)
 
 
+def test_both_sides_of_a_jump_in_the_stress_ratio_count():
+    '''Here the panel is worse just before the ratio of -2 is reached than just after it.'''
+    made = Panel(3.05, 0.477, 0.013125, ('girder', 'girder'), ('girder', 'girder'), 210e9, 0.3, 420e6)
+    y = (147.5e6, -62e6, 0)
+    whole, below, above = check_panel(made, [PanelLoad((x, change, -258e6), y, 42e6, 37e3) for x, change in (
+        (-30e6, 46e6), (-43.0001e6, 0), (-42.9999e6, 0))])
+    assert below.uf == pytest.approx(1.536586514, abs=1e-6) and above.uf == pytest.approx(1.583113697, abs=1e-6)
+    assert whole.uf >= above.uf * (1 - 1e-6)
+
+
 def test_no_place_in_a_panel_is_worse_than_the_result():
     '''A close scan over the length, the width and the pressure, with every value at its own place in its range.'''
     rng = np.random.default_rng(5)

@@ -414,13 +414,13 @@ def _places(value, own, other):
 
     The stress changes by value[own] from edge to edge and by value[other] along the edges, for which the standard has no
     term. The highest usage factor is at one of the ends or where the formulas jump: where the stress at an edge changes
-    sign, and where the ratio of the two stresses passes -2 (6.6). In between it can be about 1 % higher (see the top).
+    sign, and where the ratio of the two stresses passes -2 (6.6), just before or just after. In between it can be about 1 % higher (see the top).
     '''
     one, two = (value[0] + sign * value[own] / 2 for sign in (-1, 1))
     half, scale = abs(value[other]) / 2, sum(map(abs, value))
     shifts = [half, -half] if half else [0.0]
-    low = _CLOSE * scale                        # the ratio is below -2 on the side of the tension
-    shifts += [shift for shift in (-one, -two, -(one + 2 * two) / 3 - low, -(2 * one + two) / 3 - low) if abs(shift) < half]
+    jumps = (-one, -two, -(one + 2 * two) / 3, -(2 * one + two) / 3)
+    shifts += [jump + side * _CLOSE * scale for jump in jumps if abs(jump) < half for side in (1, -1)]
     return [pair for shift in shifts for pair in _both(one + shift, two + shift, scale)]
 
 
