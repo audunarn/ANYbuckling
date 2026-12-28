@@ -262,6 +262,7 @@ class S3SolverConfig:
     # IACS Rec.47): plate imperfection b/200 of the plate breadth and stiffener
     # imperfection L/1000 of the stiffener length, applied to the critical mode
     # shape of each Ritz family.
+    # Zero means almost flat, see ``PERFECT_PLATE_IMPERFECTION``.
     plate_imperfection_breadth_fraction: float = 1.0 / 200.0
     stiffener_imperfection_length_fraction: float = 1.0 / 1000.0
     nonlinear_membrane_factor: float = 0.75
@@ -3425,6 +3426,11 @@ def _assign_family_imperfections(
 # input.  And where two modes of equal parity tie (half-waves m and m + 2 in
 # long plates), a very small shear stress turns them into their sum and
 # difference.
+# The usage factor is the highest one over the extreme shapes only, not over
+# all permitted shapes: one between them can be much worse in long plates.
+# Example: a / b = sqrt(48), b / t = 80, sigma_x = 180, fy = 355: 0.979 for the
+# extreme shapes of 6, 7 and 8 half-waves, 1.514 (a limit point) for a mixture
+# of 58 % of the shape with 6 and 42 % of the one with 8.
 CRITICAL_MODE_MARGIN = 0.01
 CRITICAL_MODE_END = 1.05
 # The critical mode gives the shape of the plate imperfection up to an elastic
@@ -3434,10 +3440,17 @@ CRITICAL_MODE_END = 1.05
 # compression or shear that defines the critical mode vanishes.
 CRITICAL_MODE_YIELD_RANGE = 100.0
 # Smallest amplitude of the plate imperfection, relative to the plate thickness.
-# An exactly flat plate has bifurcations and exact ties of its buckling modes,
-# and round-off would decide what happens there.  With this amplitude the path
-# has none: it turns into one of the buckled shapes, and every critical shape
-# is solved as for an ordinary imperfection.
+# An exactly flat plate has a bifurcation at the critical load, with exact ties
+# of buckling modes, and round-off would decide what happens there.  With this
+# amplitude the path turns smoothly into each of the critical shapes.
+# Bifurcations into other shapes can remain, as for any imperfection, and are
+# located.  Plates with one mode agree with the closed form to 4e-5.
+# Amplitudes of 1e-7, 1e-6 and 1e-5 were compared for 197 random panels: 180
+# agree within 0.1 % and 3 within 0.2 %.  In 14 stiffened panels one of them
+# has a load loss (limit point, which counts as capacity) that another one has
+# not, and the usage factor differs by up to a factor of 3.9: the bow of the
+# stiffener makes one sign of the buckle unstable at first.  In one panel the
+# located load loss also depends on the size of the panel, by 0.07 %.
 PERFECT_PLATE_IMPERFECTION = 1.0e-6
 
 
@@ -5873,8 +5886,8 @@ def _is_positive_definite(matrix: np.ndarray) -> bool:
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Load path.  The equilibrium path is followed from the unloaded (pressure) state to the first of yield, limit point
-# (fold) and loss of stability at a bifurcation.  Every step between two states is checked, see
-# :func:`_checked_segment`, so that a limit point between them is not passed unseen.
+# (fold) and loss of stability at a bifurcation that is found.  Every step is checked at its two ends and half-way, see
+# :func:`_checked_segment`; a pair of limit points close together between these points can still be passed unseen.
 # ---------------------------------------------------------------------------------------------------------------------
 
 # A step is accepted when the cubic through both ends meets the equilibrium half-way within this part of the step ...

@@ -1095,7 +1095,8 @@ def test_s8_diagnostics_describe_the_state_at_the_capacity(panel, step):
     (1128 / 800, 45, dict(sx=270, tau=75), 1.032763), (1128 / 800, 45.00001, dict(sx=270, tau=75), 1.032156),
     (2.42545, 65, dict(sx=216, tau=36), 1.077567), (2.4199114, 110.00001, dict(sx=180, tau=10), 1.253578)])
 def test_t1_a_mode_at_the_limit_of_the_critical_modes_counts(ratio, width, load, reference):
-    '''Review: independent Fourier solution for the second mode, elastic factor about 1.01 x the lowest; was 0.92 to 0.96.'''
+    '''Review: independent Fourier solution for the second mode, elastic factor about 1.01 x the lowest; was 0.92 to 0.96.
+    At 45.00001 the mode counted before as well: that case is a guard only.'''
     assert solve(u3(ratio * 800, 800, 800 / width, **load)).ultimate_usage_factor == pytest.approx(reference, rel=5e-3)
 
 
@@ -1117,7 +1118,8 @@ def jump(panel, change=1e-6):
     (1, 85, dict(sx=180), None), (2, 60, dict(sx=200, p=0.02), None), (1, 45, dict(sx=250), None),
     (3, 90, dict(sx=170), ('T-bar', 350, 14, 180, 20))])
 def test_t1_no_jump_where_a_second_mode_comes_in(low, slenderness, load, stf, ratio):
-    '''Closed form: factor of m half-waves proportional to (m b / a + a / (m b))^2.'''
+    '''Closed form: factor of m half-waves proportional to (m b / a + a / (m b))^2.
+    The ratio 1.01 failed before review round 3, 1.05 is a limit since then: a guard only.'''
     size = (800 * aspect_with_ratio(low, low + 1, ratio), 800, 800 / slenderness)
     assert abs(jump(u3(*size, **load) if stf is None else s3(*size, stf, **load))) < 1e-4
 
@@ -1132,6 +1134,7 @@ THREE_MODES = [
 
 @pytest.mark.parametrize('panel', THREE_MODES)
 def test_t1_no_jump_where_modes_change_place_and_a_third_one_is_mixed(panel):
+    '''The first two jump with the simpler mixtures named above, not on the code before them: guards only.'''
     assert abs(jump(panel, 1e-5)) < 1e-3
 
 
@@ -1152,7 +1155,8 @@ def test_t1_usage_factor_is_continuous_along_the_aspect_ratio():
 @pytest.mark.parametrize('panel', THREE_MODES[:2] + [
     u3(1160, 800, 9, sx=180, tau=30, p=.01), s3(2900, 800, 10, ('T-bar', 300, 12, 150, 20), sx=170), u3(1160, 800, 9, sx=180)])
 def test_t1_imperfections_are_near_critical_shapes_at_the_tolerance_amplitude(panel):
-    '''Largest deflection b / 200; ratio of bending energy to work of the loads (independent energy) at most 1.05 x the lowest.'''
+    '''Largest deflection b / 200; ratio of bending energy to work of the loads (independent energy) at most 1.05 x the lowest.
+    The first two panels are guards only.  The others had one shape before review round 3.'''
     solved = 0
     for _, energy in paths(panel, auto_mode_count=False, longitudinal_modes=tuple(range(1, 11)), transverse_modes=(1, 2)):
         plate = ~energy.global_
@@ -1241,7 +1245,8 @@ def test_t2_lowest_eigenvalue_does_not_depend_on_the_start_vector():
 
 
 def test_t2_derivative_of_the_tangent_stiffness():
-    '''Against central differences of the tangent stiffness, S3 with all families, below and above local buckling.'''
+    '''Against central differences of the tangent stiffness, S3 with all families, below and above local buckling.
+    Checks a function that is new in review round 3: older code has no value to compare and fails on the missing name.'''
     panel, config = FOLDS[0][0], S.S3SolverConfig(auto_mode_count=False)
     properties = S.build_section_properties(panel)
     runtime = S._build_ritz_runtime(panel, S.build_ritz_modes(panel, properties, config), config)
