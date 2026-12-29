@@ -8376,6 +8376,47 @@ def _tripping_transverse_strain_stress(panel: S3PanelInput, section: S3SectionPr
     )
 
 
+def _sniped_tripping_relief(
+    panel: S3PanelInput,
+    gross_section: S3SectionProperties,
+    stiffener_section: S3SectionProperties,
+    load_factor: float,
+    column_force: float,
+) -> float:
+    """Return the stress that the bending of a sniped stiffener adds to the compression that drives tripping.
+
+    The axial force enters at the plate, so its moment ``N e`` bends the
+    stiffener: the compression falls with the distance ``z`` from the plate and
+    the flange is mostly in tension.  In tripping the stiffener rotates about
+    the plate, and the work of a stress goes with ``z^2``.  Returned is the
+    mean of ``-M (z - z_c) / I`` over the stiffener with this weight, negative
+    for a relief; under axial tension it is a compression.
+
+    ``M`` is the lowest moment that counts: the end moment without its growth
+    in the span, less the bow towards the plate and less the pressure on the
+    stiffener side, both at midspan.  Pressure on the plate side is not
+    credited, it may be absent.  The released transverse strain is in
+    :func:`_tripping_transverse_strain_stress`.
+    """
+
+    moments = _sniped_stiffener_moments(panel, gross_section, stiffener_section, load_factor, column_force)
+    if math.isinf(moments["bow_midspan"]):
+        return 0.0  # no equilibrium: the yield check fails anyway
+    moment = moments["end"] - abs(moments["bow_midspan"])
+    if -1.0 in PRESSURE_SIDE_SIGNS[panel.pressure_side]:
+        moment -= moments["pressure_midspan"]
+    root = 0.5 * panel.plate_thickness
+    top = root + panel.stiffener_height
+    square = panel.web_thickness * (top**3 - root**3) / 3.0
+    cube = panel.web_thickness * (top**4 - root**4) / 4.0
+    if panel.stiffener_type != "Flatbar":
+        flange_area, level = panel.flange_width * panel.flange_thickness, top + 0.5 * panel.flange_thickness
+        square += flange_area * level**2
+        cube += flange_area * level**3
+    lever = cube / max(square, EPS) - moments["eccentricity"]
+    return -moment * lever / max(stiffener_section.inertia_x, EPS)
+
+
 def _stiffener_effective_axial_stress(
     panel: S3PanelInput,
     gross_section: S3SectionProperties,
@@ -8559,11 +8600,18 @@ def _stiffener_yield_ratios(
         runtime,
         amplitudes,
     )
+    if column_force is None:
+        column_force = _sniped_column_force(panel, gross_section, stiffener_section, None)
     torsional_deformation = _stiffener_torsional_deformation_stress(
         panel,
         stiffener_section,
         effective_axial["force_stress"]
-        + load_factor * _tripping_transverse_strain_stress(panel, stiffener_section),
+        + load_factor * _tripping_transverse_strain_stress(panel, stiffener_section)
+        + (
+            _sniped_tripping_relief(panel, gross_section, stiffener_section, load_factor, column_force)
+            if panel.stiffener_boundary == "Sniped"
+            else 0.0
+        ),
         config,
     )
     lateral_deformation = _stiffener_lateral_deformation_moment(
@@ -8573,8 +8621,6 @@ def _stiffener_yield_ratios(
         global_elastic_factor,
         config.continuous_bow_amplification,
     )
-    if column_force is None:
-        column_force = _sniped_column_force(panel, gross_section, stiffener_section, None)
     max_curvature = 0.0
     if runtime is not None:
         amplitude_array = np.asarray(amplitudes, dtype=float)

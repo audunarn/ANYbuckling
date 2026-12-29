@@ -83,6 +83,62 @@ def test_plate_stress_of_a_linear_shell_model(shape, first, middle):
     assert whole.area / (whole.plate + model.transfer * model.bar_area) == pytest.approx(first, rel=0.025)
 
 
+# --- tripping of a stiffener whose flange is in tension ------------------------------------------------------------
+
+# panels 8 and 13 of the finite element series: s/t 75 and 118
+TEE_8 = (2400, 600, 8, ('T-bar', 262.5, 7.5, 74.5, 9.5), 390)
+TEE_13 = (2800, 650, 5.5, ('T-bar', 251, 7, 71, 9), 355)
+
+
+@pytest.mark.parametrize('shape,loads,expected,highest', [
+    (TEE_8, dict(sx=100, sy=10, tau=20), 0.590, 1.20),
+    (TEE_13, dict(sx=100, tau=30, p=0.0305), 0.856, 1.45),
+])
+def test_flange_in_tension_does_not_trip(shape, loads, expected, highest):
+    '''The axial force enters at the plate and bends the flange into tension.
+
+    The finite element flange has less than half of the yield stress at the maximum load; the check of the initial
+    twist had the mean stress in it and gave 1.23 and 1.42 (with the PULS factor 1.47 and 1.73) times the finite
+    element usage factor.
+    '''
+    result = solve(sniped(shape, **loads), sniped_stress_convention='mechanical')
+    assert 0.95 * expected <= result.ultimate_usage_factor <= highest * expected
+    yields = result.diagnostics['final_yield_utilization']
+    assert yields is None or not yields.get('torsional_deformation_stress') or yields['torsional_deformation_stress'] < 40
+
+
+def relief(panel, load, **changes):
+    panel = replace(panel, **changes)
+    whole = S.build_section_properties(panel)
+    euler = math.pi ** 2 * E * whole.inertia_x / panel.length ** 2
+    return S._sniped_tripping_relief(panel, whole, whole, load, euler), euler
+
+
+@pytest.mark.parametrize('stiffener', [('Flatbar', 200, 12, 0, 0), ('T-bar', 300, 10, 120, 16), ('Angle', 300, 10, 120, 16)])
+def test_stress_that_drives_tripping_is_the_mean_over_the_height_with_the_square_of_the_movement(stiffener):
+    panel = sniped((3000, 800, 12, stiffener, 355), sx=80, p=0.02)
+    whole = section(panel)
+    _, hw, tw, bf, tf = stiffener
+    heights = 6 + (np.arange(20000) + 0.5) * hw / 20000
+    parts = [(heights, np.full(20000, hw * tw / 20000)), (np.array([6 + hw + tf / 2]), np.array([bf * tf]))]
+    for side, pressure in (('plate', 0.0), ('stiffener', 0.02), ('both', 0.02)):
+        value, euler = relief(panel, 1.3, pressure_side=side)
+        force = 1.3 * 80 * whole.area
+        r = force / euler
+        u = math.pi / 2 * math.sqrt(r)
+        moment = force * whole.z - force * 3.0 / (1 - r)
+        moment -= pressure * 800 * 3000 ** 2 / 8 * 2 * (1 / math.cos(u) - 1) / u ** 2
+        top = sum(np.sum(a * z ** 2 * (-moment * (z - whole.z) / whole.inertia)) for z, a in parts)
+        assert value == pytest.approx(top / sum(np.sum(a * z ** 2) for z, a in parts), rel=1e-4)
+
+
+def test_axial_tension_of_a_sniped_panel_compresses_the_flange():
+    panel = sniped((3000, 800, 12, ('T-bar', 300, 10, 120, 16), 355), sx=-80)
+    assert relief(panel, 1.0)[0] > 0 > relief(panel, 1.0, axial_stress=80.0)[0]
+    # a deflection without end: the yield check refuses, no relief here
+    assert relief(panel, 1e6, axial_stress=80.0)[0] == 0
+
+
 # --- the stiffener as a bar --------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize('stiffener', [('Flatbar', 200, 12, 0, 0), ('T-bar', 300, 10, 120, 16), ('Angle', 300, 10, 120, 16)])
