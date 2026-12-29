@@ -181,7 +181,7 @@ def test_stress_of_the_twist_grows_steadily_from_tension_to_compression():
 
 # --- cache of the optimiser ----------------------------------------------------------------------------------------
 
-OTHER = {'sniped_stress_convention': 'mechanical', 'continuous_pressure_side': 'panel', 'continuous_bow_amplification': 'stiffener',
+OTHER = {'sniped_stress_convention': 'puls', 'continuous_pressure_side': 'panel', 'continuous_bow_amplification': 'stiffener',
          'global_stiffened_strip_capacity_factor': 0.9, 'max_load_step': 0.3}
 
 

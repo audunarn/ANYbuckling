@@ -7217,6 +7217,8 @@ PATH_SOFT_EIGENVALUE = 1.0
 # The Newton tolerance is relative to the largest term of all equations.  Steps along the arc are taken where one
 # direction is soft; it needs a smaller residual for the same accuracy.
 ARC_TOLERANCE_FACTOR = 1.0e-4
+# Round-off of the membrane forces, relative to the terms that cancel.
+MEMBRANE_ROUND_OFF = 1.0e-15
 # Smallest arc length relative to the size of the state.
 PATH_MIN_ARC = 1.0e-7
 PATH_MAX_STEPS = 3000
@@ -7366,6 +7368,16 @@ class _LoadPath:
         self.geometric = runtime.geometric * self.size[:, None] * self.size[None, :]
         self.offset = runtime.imperfection / self.size
         self.pressure = runtime.pressure * self.size
+        # The membrane forces of the imperfection alone cancel; what is left of them is
+        # round-off.  Terms so small that the tolerance is below that cannot be balanced better.
+        self.smallest_magnitude = 0.0
+        field = runtime.membrane
+        if field is not None:
+            initial = np.asarray(runtime.imperfection, dtype=float)
+            gradients = _coupling_gradients(field, initial)
+            force = 2.0 * self.size * (_energy_product(field, gradients @ initial) @ gradients)
+            round_off = MEMBRANE_ROUND_OFF * float(np.abs(force).max())
+            self.smallest_magnitude = round_off / (config.newton_tolerance * ARC_TOLERANCE_FACTOR)
 
     def amplitudes(self, state: _PathState) -> np.ndarray:
         return state.y * self.size
@@ -7410,6 +7422,7 @@ class _LoadPath:
             float(np.abs(force).max()),
             abs(load) * float(np.abs(drive).max()),
             float(np.abs(self.pressure).max()),
+            self.smallest_magnitude,
         )
         if tangent is not None:
             tangent = tangent - load * self.geometric
@@ -13037,10 +13050,10 @@ def benchmark_csv(
     )
 
 
-def _puls_comparison_config() -> S3SolverConfig:
+def _puls_comparison_config(**settings: Any) -> S3SolverConfig:
     """Return the config of comparisons with PULS results: the default, with the PULS stresses of sniped stiffeners."""
 
-    return S3SolverConfig(sniped_stress_convention="puls")
+    return S3SolverConfig(sniped_stress_convention="puls", **settings)
 
 
 def benchmark_ship_section(
@@ -14056,7 +14069,7 @@ def run_verification_suite(
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     baseline = _load_baseline(baseline_path)
-    config = S3SolverConfig(check_mode_convergence=check_mode_convergence)
+    config = _puls_comparison_config(check_mode_convergence=check_mode_convergence)
     reports: dict[str, BenchmarkReport] = {}
 
     reports["s3_ship_sections"] = benchmark_ship_sections(ship_section_paths, config=config)
@@ -14252,7 +14265,7 @@ def run_full_csv_verification(
 
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    config = S3SolverConfig(check_mode_convergence=False)
+    config = _puls_comparison_config(check_mode_convergence=False)
     selection = select_csv_sample_indices(csv_path, sample_method=CSV_SAMPLE_METHOD_FULL)
     report = _benchmark_rows(
         iter_csv_rows(csv_path),
@@ -14425,7 +14438,7 @@ def run_speed_benchmark(
 
 
 def _benchmark_command(args: argparse.Namespace) -> int:
-    config = S3SolverConfig(
+    config = _puls_comparison_config(
         max_load_factor=args.max_load_factor,
         use_effective_stiffener_width=args.effective_stiffener_width,
     )
@@ -14449,7 +14462,7 @@ def _benchmark_command(args: argparse.Namespace) -> int:
 
 
 def _ship_section_command(args: argparse.Namespace) -> int:
-    config = S3SolverConfig(
+    config = _puls_comparison_config(
         max_load_factor=args.max_load_factor,
         use_effective_stiffener_width=args.effective_stiffener_width,
     )
@@ -14469,7 +14482,7 @@ def _ship_section_command(args: argparse.Namespace) -> int:
 
 
 def _u3_ship_section_command(args: argparse.Namespace) -> int:
-    config = S3SolverConfig(
+    config = _puls_comparison_config(
         max_load_factor=args.max_load_factor,
     )
     report = benchmark_u3_ship_sections(args.input, config=config, limit=args.limit)

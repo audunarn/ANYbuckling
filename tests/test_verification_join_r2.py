@@ -415,7 +415,7 @@ def test_no_refusal_for_any_small_pressure(panel):
     """The pressure was refused in a range that starts near 1e-12 MPa and ends near 1e-11, not at one value."""
     for convention in ('mechanical', 'puls') if getattr(panel, 'stiffener_boundary', '') == 'Sniped' else ('mechanical',):
         expected = solve(panel, sniped_stress_convention=convention).ultimate_usage_factor
-        for value in np.geomspace(1.001e-12, 3e-9, 30):
+        for value in np.geomspace(1.001e-12, 3e-9, 60):
             found = solve(replace(panel, pressure=float(value)), sniped_stress_convention=convention)
             assert found.valid, (convention, value, found.invalid_reason)
             assert found.ultimate_usage_factor == pytest.approx(expected, rel=1e-5)

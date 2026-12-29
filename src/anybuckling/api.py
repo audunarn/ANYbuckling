@@ -564,7 +564,7 @@ class FlatStru():
         sniped_stress_convention, for sniped stiffeners: 'mechanical' (default, also restored by an explicit None)
         uses the applied stresses; its usage factor was at most 5 % below that of 48 nonlinear shell models ('puls':
         7 %). 'puls' multiplies transverse stress and shear by total area / plate area in the ultimate capacity.
-        PULS does this; it has no mechanical derivation. Versions up to 0.1.3 always used 'puls'.
+        PULS does this; it has no mechanical derivation.
         """
         fields = {}
         if sp_or_up is not KEEP:

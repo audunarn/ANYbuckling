@@ -691,6 +691,30 @@ def test_r11_axial_stress_pressure_and_continuous_panels_are_not_scaled():
                 == solve(panel, sniped_stress_convention='puls').ultimate_usage_factor)
 
 
+@pytest.mark.parametrize('call', [
+    lambda path: S.benchmark_csv('x.csv'), lambda path: S.benchmark_ship_section('x'), lambda path: S.benchmark_ship_sections(['x']),
+    lambda path: S.run_full_csv_verification('x.csv', path, None),
+    lambda path: S.run_verification_suite(path, None),
+    lambda path: S.main(['benchmark']), lambda path: S.main(['ship-section', '--input', 'x']),
+    lambda path: S.write_ship_section_comparison_csv(['x'], path / 'x.csv'),
+])
+def test_r11_comparisons_with_puls_keep_its_stresses(monkeypatch, tmp_path, call):
+    class Seen(Exception):
+        pass
+
+    def seen(rows, config, *args, **settings):
+        raise Seen(config.sniped_stress_convention)
+
+    monkeypatch.setattr(S, '_benchmark_rows', seen)
+    monkeypatch.setattr(S, 'select_csv_sample_indices', lambda *args, **settings: SimpleNamespace(row_indices=None, manifest={}))
+    monkeypatch.setattr(S, 'solve_s3_panel', lambda panel, config: seen(None, config))
+    monkeypatch.setattr(S, 'iter_ship_section_file_rows', lambda *args, **settings: iter([(0, {})]))
+    monkeypatch.setattr(S, 'row_to_s3_input', lambda row: None)
+    monkeypatch.setattr(S, 'iter_csv_rows', lambda *args, **settings: iter([(0, {})]))
+    with pytest.raises(Seen, match='^puls$'):
+        call(tmp_path)
+
+
 def test_r11_unknown_convention_is_refused():
     result = solve(s3(*STOCKY['geometry'], STOCKY['stf'], sx=100, end='Sniped'), sniped_stress_convention='x')
     assert not result.valid and result.invalid_reason == 'unsupported-sniped-stress-convention'
