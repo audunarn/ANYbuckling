@@ -75,7 +75,7 @@ this governs, `collapse_state` is `'plate-under-pressure'`. Strips of the plate
 that hang between the stiffeners count as carrying the pressure, whatever their
 deflection. Above about the plastic load of the plate strip,
 `4 fy (t / s)^2`, the UF can therefore be too low: by up to 26 % against shell
-models. It was also up to 28 % too high.
+models. It was also up to 36 % too high.
 
 Sniped stiffeners (`set_puls_parameters(stiffener_end='Sniped')`): the axial
 force enters through the plate alone, and its eccentricity bends the stiffener.
