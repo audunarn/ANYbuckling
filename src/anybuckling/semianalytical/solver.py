@@ -8740,7 +8740,9 @@ class _SnipedPlate:
     ) -> None:
         self.panel, self.section, self.column_force, self.config = panel, section, column_force, config
         self.limit = _s3_major_yield_utilization_limit(config)
-        self.yield_ratio = _plate_yield_ratio if config.sniped_stress_convention == "puls" else _plate_section_ratio
+        # Whether the yield of a section counts, which the load path of the panel does not check.
+        self.sections = config.sniped_stress_convention != "puls"
+        self.yield_ratio = _plate_section_ratio if self.sections else _plate_yield_ratio
         self.plate_area = panel.width * panel.plate_thickness
         self.bar_area, length = _sniped_plate_bar(panel, section)
         self.transfer = 1.0
@@ -8766,7 +8768,8 @@ class _SnipedPlate:
 
         stress = self.stress(load) / load
         panel = replace(self.panel, axial_stress=stress)
-        added = 0.25 * panel.length * self.plate_area * (stress - max(self.panel.axial_stress, 0.0))
+        # Axial tension is no relief, as in the modes themselves.
+        added = 0.25 * panel.length * self.plate_area * (max(stress, 0.0) - max(self.panel.axial_stress, 0.0))
         modes = [
             replace(mode, geometric_stiffness=mode.geometric_stiffness + added * mode.kx**2) for mode in self.modes
         ]
@@ -8887,21 +8890,25 @@ def _sniped_plate_failure(plate: _SnipedPlate, capacity: float, runtime: RitzRun
     below the failure load and below it above.  Between two loads it varies
     with a power of the axial stress per unit load, from 0 (the other stresses
     decide) to -1 (the axial stress alone).
+
+    The load path of the panel has the same check of the membrane stress under
+    the mean axial stress.  So nothing is left to find where the plate carries
+    no more than that, unless the yield of its sections counts.
     """
 
     stress = plate.stress(capacity)
     if not math.isfinite(stress):
         return None
-    if stress <= capacity * max(plate.panel.axial_stress, 0.0) * (1.0 + 1.0e-12) or plate.surely_holds(
-        capacity, runtime
-    ):
+    mean = capacity * max(plate.panel.axial_stress, 0.0)
+    if (not plate.sections and stress <= mean * (1.0 + 1.0e-12)) or plate.surely_holds(capacity, runtime):
         return capacity
 
     def axial(load: float) -> float:
-        value = math.log(plate.stress(load) / load)
+        value = plate.stress(load) / load
         if math.isnan(value):
             raise _NotANumber
-        return value
+        # No axial compression: hardly any.
+        return math.log(value) if value > 0.0 else math.log(EPS)
 
     def predicted(load: float, value: float, power: float, highest: float) -> float | None:
         """Return the failure load for that power law through one known point."""
@@ -8947,7 +8954,7 @@ def _sniped_plate_failure(plate: _SnipedPlate, capacity: float, runtime: RitzRun
             # No failure load with this power, which is a guess at first: with
             # pressure and hardly any axial force it is not -1.
             following = value
-        elif abs(gap) <= SNIPED_PLATE_TOLERANCE:
+        if abs(gap) <= SNIPED_PLATE_TOLERANCE:
             return following
         if not lowest < following < highest or count > 8:
             following = math.sqrt(lowest * highest) if lowest > 0.0 else 0.5 * highest
