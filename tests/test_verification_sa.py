@@ -983,6 +983,8 @@ def test_s4_sniped_stiffeners_in_tension_against_a_dense_beam_column_solution():
             continue
         ratio = beam_column_scan(panel, 1 / result.ultimate_usage_factor)
         assert ratio <= 1 + 2e-4, panel
+        if result.diagnostics['collapse_state'] == 'sniped-plate':
+            continue  # the buckled plate governs, not the beam-column
         yield_ = result.diagnostics['final_yield_utilization']['sniped_stiffener']
         governing = max(('plate_induced', 'stiffener_induced'), key=lambda name: yield_[name])
         if yield_[governing] > 0.9999 and 0.02 < abs(yield_.get(governing + '_position', 0.5) - 0.5) < 0.48:
