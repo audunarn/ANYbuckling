@@ -60,7 +60,8 @@ def test_missing_ratio_is_not_dropped(missing):
     assert math.isnan(S._largest_ratio(0.5, missing)) and math.isnan(S._largest_ratio(missing, 0.5))
     assert S._largest_ratio(0.5, 0.7) == 0.7
     kept = S._usable_factor_rows([{'factor': 2.0}, {'factor': missing}, {'factor': math.inf}, {'factor': -1.0}])
-    assert [row['factor'] for row in kept] == [2.0, S.UNDETERMINED_FACTOR]
+    # an infinite or negative one tells as little as a missing one: a panel without that mode has no such row
+    assert [row['factor'] for row in kept] == [2.0] + 3 * [S.UNDETERMINED_FACTOR]
 
 
 @pytest.mark.parametrize('part', ['stiffener', 'plate'])
