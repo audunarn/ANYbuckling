@@ -94,3 +94,40 @@ def test_every_share_of_twist_and_bending_carries_the_same_load(share):
     assert -(second_x + 2 * mixed + second_y) == pytest.approx(load, rel=1e-4)
     # hinged edges carry no moment
     assert moments(0.0, y)[0] == moments(x, 0.0)[1] == 0.0
+
+
+# --- 4: moments that move and the transverse stress of the plate at that place ----------------------------------------
+
+def strip_moment(along, across, shear, fy, t):
+    """Plastic moment per length with the mean stress ``across``: uniform stress along the strip's edge, two blocks across."""
+    root = math.sqrt(fy ** 2 - 3 * shear ** 2 - 0.75 * along ** 2)
+    higher, lower = 0.5 * along + root, 0.5 * along - root
+    part = (across - lower) / (higher - lower)
+    assert 0 <= part <= 1
+    # two blocks of the lengths part * t and (1 - part) * t with the lever t / 2
+    return part * (1 - part) * t ** 2 / 2 * (higher - lower)
+
+
+@pytest.mark.parametrize('sy, sy2', [(100, 0), (0, 100), (120, -20), (80, 40)])
+def test_every_strip_carries_the_pressure_where_moments_move(sy, sy2):
+    """Row 1240 with an uneven transverse stress: the mean of the half span is lower than the stress near the frame."""
+    panel = s3(3900, 650, 16, ('L-bulb', 340, 15, 64, 36.82), fy=265, sx=-30, sy=sy, sy2=sy2, tau=-100, p=0.38)
+    result = one_side(panel, 'plate')
+    assert result.valid and result.diagnostics['final_yield_utilization']['plastic_moments']
+    whole = S.build_section_properties(panel)
+    share = S._transverse_strain_shares(panel, whole)[1]
+    k = S._plate_factor_under_pressure(panel, shared=False)
+    used = []
+    for x in np.linspace(0, 3900, 241):
+        across = k * (sy + (sy2 - sy) * x / 3900)
+        loaded = min(x, 3900 - x, 325)
+        used.append(0.38 * loaded ** 2 / 2 / (2 * strip_moment(-30 * k + share * across, across, -100 * k, 265, 16)))
+    assert max(used) == pytest.approx(1.0, abs=0.01)
+    assert result.ultimate_usage_factor >= (1 - 1e-6) / k
+
+
+def test_even_transverse_stress_has_one_strip():
+    panel = s3(3900, 650, 16, ('L-bulb', 340, 15, 64, 36.82), fy=265, sx=-30, sy=49.7, tau=-100, p=0.38)
+    even = S._plate_factor_under_pressure(panel, shared=False)
+    almost = S._plate_factor_under_pressure(replace(panel, transverse_stress_2=49.7 + 1e-9), shared=False)
+    assert even == pytest.approx(almost, rel=1e-9)

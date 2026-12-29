@@ -9192,7 +9192,7 @@ def _continuous_stiffener_yield_ratios(
     if not plastic:
         return result
     twists = {sign: tuple(map(float, warping[sides.index(sign)])) for sign in (1.0, -1.0) if _SIDE_NAMES[sign] in plastic}
-    return {**ratios(), "plastic_moments": plastic, "plastic_varying_stress": twists}
+    return {**ratios(), "plastic_moments": plastic, "plastic_varying_stress": twists, "plate_ratio": plate_ratio}
 
 
 _SIDE_NAMES = {1.0: "plate", -1.0: "stiffener"}
@@ -9338,8 +9338,12 @@ def _plate_factor_under_pressure(panel: S3PanelInput, shared: bool = True) -> fl
     deflection is no part of this: the pressure alone is not judged here, see
     ``plate_bending`` of :func:`s3_pressure_capacity_limits`.
 
-    Not ``shared``: every strip has the applied stress and carries ``p s^2 / 8``
-    in bending; 0 where it cannot at any load factor.
+    Not ``shared``: every strip has the applied stress at its place and carries
+    its load in bending; 0 where it cannot at any load factor.  The moment
+    ``M`` above is a concave function of the transverse stress, which varies
+    linearly along the span, and the load falls with ``x^2`` towards a frame.
+    So the strips that decide are the ones at ``s / 2`` from the frames, with
+    the whole load, and the ones at the frames, without any.
     """
 
     strength = max(panel.yield_stress_plate, EPS)
@@ -9348,8 +9352,15 @@ def _plate_factor_under_pressure(panel: S3PanelInput, shared: bool = True) -> fl
     ends = short / max(panel.length, EPS)
     plate_share = _transverse_strain_shares(panel, build_section_properties(panel))[1]
     first, second = panel.transverse_stress_1, panel.transverse_stress_2
+    if shared:
+        strips = {(0.75 * first + 0.25 * second, demand), (0.25 * first + 0.75 * second, demand)}
+    else:
+        place = 0.5 * ends
+        strips = {(first + place * (second - first), demand), (second + place * (first - second), demand)}
+        if first != second:
+            strips |= {(first, 0.0), (second, 0.0)}
     lowest = math.inf
-    for transverse in {0.75 * first + 0.25 * second, 0.25 * first + 0.75 * second}:
+    for transverse, load in strips:
         axial = panel.axial_stress + plate_share * transverse
         stresses = axial / strength, transverse / strength, panel.shear_stress / strength
         mises = _stress_von_mises(*stresses)
@@ -9360,14 +9371,14 @@ def _plate_factor_under_pressure(panel: S3PanelInput, shared: bool = True) -> fl
         # From the von Mises limit down: tension can make the lower loads the harder ones.
         parts = 64
         step = next(
-            (n for n in range(parts) if _strips_carry(1.0 / mises * (1.0 - n / parts), stresses, demand, ends, shared)), parts
+            (n for n in range(parts) if _strips_carry(1.0 / mises * (1.0 - n / parts), stresses, load, ends, shared)), parts
         )
         low, high = (1.0 / mises * (1.0 - n / parts) for n in (step, max(step - 1, 0)))
         while high - low > 1.0e-13 * high:
             middle = 0.5 * (low + high)
             if not low < middle < high:
                 break
-            if _strips_carry(middle, stresses, demand, ends, shared):
+            if _strips_carry(middle, stresses, load, ends, shared):
                 low = middle
             else:
                 high = middle
@@ -10201,7 +10212,7 @@ def _stiffener_yield_ratios(
     # Perry lateral-deformation moment (with its slenderness reduction)
     # carries the global bending in the SI/PI branches, while the cylindrical
     # response enters the limit states through the membrane field.
-    sniped, plastic_moments = None, {}
+    sniped, plastic_moments, lowest_ratio = None, {}, 0.0
     if panel.stiffener_boundary == "Sniped":
         sniped = _sniped_stiffener_yield_ratios(
             panel,
@@ -10231,6 +10242,9 @@ def _stiffener_yield_ratios(
         )
         plastic_moments = branches["plastic_moments"]
         if plastic_moments:
+            # The elastic moments decide up to the first: no step in the ratio along the load path.  The second is the
+            # floor of the move, which the twist of the moments that are left can miss a little.
+            lowest_ratio = max(elastic_up_to, branches["plate_ratio"])
             varying = {**(torsional_deformation["varying_stress"] or {}), **branches["plastic_varying_stress"]}
             torsional_deformation["varying_stress"] = varying
             # The twist of the moments that are left, not of the elastic ones.
@@ -10250,9 +10264,8 @@ def _stiffener_yield_ratios(
     si_ratio = si_stress["ratio"]
     pi_ratio = pi_stress["ratio"]
     largest_ratio = _largest_ratio(si_ratio, pi_ratio)
-    if plastic_moments and largest_ratio < elastic_up_to:
-        # The elastic moments decide up to here: no step in the ratio along the load path.
-        largest_ratio = elastic_up_to
+    if largest_ratio < lowest_ratio:
+        largest_ratio = lowest_ratio
     return {
         "max": largest_ratio,
         "stiffener_induced": si_ratio,
