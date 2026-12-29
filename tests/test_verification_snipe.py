@@ -360,6 +360,78 @@ def test_without_a_value_the_panel_is_refused(monkeypatch):
         assert not solve(panel).valid
 
 
+TEE_NAN = (2000, 800, 12, ('T-bar', 300, 12, 100, 16), 355)
+
+
+def spoiled(original, which, seen):
+    '''The function with NaN as its result where which(count, arguments) says so.'''
+    def call(*args, **kwargs):
+        value = original(*args, **kwargs)
+        seen.append(1)
+        if not which(len(seen), args):
+            return value
+        seen.append('used')
+        if isinstance(value, dict):
+            return {**value, 'stress': math.nan}
+        return np.full_like(value, math.nan) if isinstance(value, np.ndarray) else math.nan
+    return call
+
+
+def only_plate(_, args):
+    '''_plate_yield_ratio(panel, modes, amplitudes, load, ...) of the plate alone, under load.'''
+    return args[3] > 0 and all(mode.family == 'local' for mode in args[1])
+
+
+@pytest.mark.parametrize('name,which', [
+    ('_plate_yield_ratio', only_plate),
+    ('_plate_yield_ratio', lambda count, args: args[3] > 0),
+    ('_plate_yield_ratio', lambda count, args: count == 4),
+    ('_max_von_mises_ratio', lambda count, args: count == 6),
+    ('_stiffener_torsional_deformation_stress', lambda count, args: count == 3),
+    ('_sniped_tripping_relief', lambda count, args: count == 5),
+])
+def test_value_that_is_not_a_number_refuses_the_panel(monkeypatch, name, which):
+    panel = sniped(TEE_NAN, sx=160)
+    assert solve(panel).valid
+    seen = []
+    monkeypatch.setattr(S, name, spoiled(getattr(S, name), which, seen))
+    result = solve(panel)
+    assert 'used' in seen
+    assert not result.valid and result.ultimate_usage_factor is None and result.invalid_reason == 'non-convergence'
+
+
+@pytest.mark.parametrize('panel', [
+    s3(2000, 800, 12, ('T-bar', 300, 12, 100, 16), sx=120, sy=10), u3(1600, 800, 12, sx=100, tau=20)])
+def test_value_that_is_not_a_number_refuses_other_panels_too(monkeypatch, panel):
+    assert solve(panel).valid
+    for name in ('_plate_yield_ratio', '_stiffener_torsional_deformation_stress')[:1 if isinstance(panel, S.U3PanelInput) else 2]:
+        with monkeypatch.context() as patch:
+            seen = []
+            patch.setattr(S, name, spoiled(getattr(S, name), lambda count, args: count == 4, seen))
+            assert not solve(panel).valid
+            assert 'used' in seen
+
+
+@pytest.mark.parametrize('place', [0, 7, 40, -1])
+def test_one_stress_that_is_not_a_number_is_not_dropped(place):
+    stresses = np.linspace(10.0, 300.0, 81)
+    for position in range(3):
+        parts = [stresses.copy(), 0.1 * stresses, 0.2 * stresses]
+        parts[position][place] = math.nan
+        assert math.isnan(S._max_von_mises_ratio(*parts, 355.0))
+    assert S._largest_ratio(1.0, 2.0, math.inf) == math.inf
+    assert math.isnan(S._largest_ratio(1.0, math.nan, 2.0)) and math.isnan(S._largest_ratio(math.nan, 2.0))
+
+
+def test_inputs_too_large_to_calculate_with_are_refused():
+    for name, value in (('axial_stress', 1e155), ('transverse_stress_1', -1e200), ('shear_stress', 1e300)):
+        for panel in (sniped(TEE_NAN, sx=100), s3(2000, 800, 12, ('T-bar', 300, 12, 100, 16), sx=100)):
+            result = solve(replace(panel, **{name: value}))
+            assert not result.valid and result.invalid_reason == 'non-finite-input'
+    result = solve(replace(u3(1600, 800, 12, sx=100), axial_stress_1=1e155))
+    assert not result.valid and result.invalid_reason == 'non-finite-input'
+
+
 def test_diagnostics_and_convergence_check_use_the_limit():
     panel = sniped(TEE_3503, sx=90, sy=10, tau=10)
     result = solve(panel)

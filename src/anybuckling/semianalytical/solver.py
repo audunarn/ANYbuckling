@@ -2749,6 +2749,10 @@ def _validation_domain(
     return domain
 
 
+# Squares and products of larger inputs overflow.
+LARGEST_INPUT = 1.0e100
+
+
 def collect_s3_validation_reasons(panel: S3PanelInput, config: S3SolverConfig) -> list[str]:
     """Return all explicit S3 domain/validity reasons in stable first-reason order."""
 
@@ -2771,7 +2775,7 @@ def collect_s3_validation_reasons(panel: S3PanelInput, config: S3SolverConfig) -
         "pressure": panel.pressure,
     }
     reasons: list[str] = []
-    if any(not math.isfinite(value) for value in numeric_fields.values()):
+    if any(not abs(value) <= LARGEST_INPUT for value in numeric_fields.values()):
         return ["non-finite-input"]
     if panel.poisson_ratio < 0.0 or panel.poisson_ratio >= 0.5:
         reasons.append("unsupported-material")
@@ -2846,7 +2850,7 @@ def collect_u3_validation_reasons(panel: U3PanelInput, config: S3SolverConfig) -
         "pressure": panel.pressure,
     }
     reasons: list[str] = []
-    if any(not math.isfinite(value) for value in numeric_fields.values()):
+    if any(not abs(value) <= LARGEST_INPUT for value in numeric_fields.values()):
         return ["non-finite-input"]
     if panel.poisson_ratio < 0.0 or panel.poisson_ratio >= 0.5:
         reasons.append("unsupported-material")
@@ -3296,6 +3300,8 @@ def _max_von_mises_ratio_kernel(
         vm = math.sqrt(vm_sq)
         if vm > max_vm:
             max_vm = vm
+        elif vm != vm:
+            return math.nan  # a comparison would drop it
     return max_vm / max(yield_stress, EPS)
 
 
@@ -6213,10 +6219,11 @@ def _scaled_tangent(tangent: np.ndarray, runtime: RitzRuntime) -> np.ndarray:
 
 def _is_positive_definite(matrix: np.ndarray) -> bool:
     try:
-        np.linalg.cholesky(0.5 * (matrix + matrix.T))
+        factor = np.linalg.cholesky(0.5 * (matrix + matrix.T))
     except np.linalg.LinAlgError:
         return False
-    return True
+    # A value that is not a number gets into every pivot after it, not always with an error.
+    return not len(factor) or math.isfinite(factor[-1, -1])
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -6592,7 +6599,7 @@ def _lowest_eigenpair(matrix: np.ndarray, near: np.ndarray | None = None) -> tup
                     break
                 value = new
     values, vectors = np.linalg.eigh(matrix)
-    return float(values[0]), vectors[:, 0], int(np.count_nonzero(values <= 0.0))
+    return float(values[0]), vectors[:, 0], int(np.count_nonzero(~(values > 0.0)))
 
 
 def _stays_stable(state: _PathState, rate: np.ndarray, distance: float) -> bool:
@@ -6608,7 +6615,7 @@ def _stays_stable(state: _PathState, rate: np.ndarray, distance: float) -> bool:
     if _is_positive_definite(state.tangent + distance * rate):
         return True
     values, vectors = np.linalg.eigh(state.tangent)
-    soft = values < PATH_SOFT_EIGENVALUE
+    soft = ~(values >= PATH_SOFT_EIGENVALUE)
     vectors = vectors[:, soft]
     return _is_positive_definite(np.diag(values[soft]) + distance * vectors.T @ rate @ vectors)
 
@@ -6684,7 +6691,7 @@ def _checked_segment(
     chord = np.append(end.y - start.y, weight * (end.load - start.load))
     distance = math.sqrt(float(chord @ chord))
     first_size = math.sqrt(float(first[:-1] @ first[:-1]) + (weight * float(first[-1])) ** 2)
-    if first_size > PATH_MIDPOINT_TOLERANCE * distance:
+    if not first_size <= PATH_MIDPOINT_TOLERANCE * distance:
         return None
     between = path.state(middle[:-1], float(middle[-1]), tangent, load_gradient)
     if direction is None and between.negative:
@@ -6728,7 +6735,42 @@ class _PathResult:
     stability: dict[str, Any] | None = None
 
 
+class _NotANumber(ArithmeticError):
+    """A check on the load path has no value."""
+
+
 def _follow_load_path(
+    path: _LoadPath,
+    amplitudes: Sequence[float],
+    start_ratio: float,
+    yield_ratio: Any,
+    limit: float,
+    reference: Mapping[str, Any],
+    stop: float | None = None,
+) -> _PathResult:
+    """Follow the path from zero load to the first failure, see :func:`_followed_load_path`.
+
+    A yield ratio that is not a number passes every comparison, or fails it,
+    by chance.  Nothing is known about the panel then: the kind is
+    ``non-convergence``, and the panel is refused.  The same goes for an
+    eigenvalue problem without a solution.  An infinite ratio is a failure.
+    """
+
+    def checked(state: Sequence[float], load: float) -> float:
+        value = yield_ratio(state, load)
+        if math.isnan(value):
+            raise _NotANumber
+        return value
+
+    if not math.isnan(start_ratio):
+        try:
+            return _followed_load_path(path, amplitudes, start_ratio, checked, limit, reference, stop)
+        except (_NotANumber, np.linalg.LinAlgError):
+            pass
+    return _PathResult("non-convergence", 0.0, np.asarray(amplitudes, dtype=float))
+
+
+def _followed_load_path(
     path: _LoadPath,
     amplitudes: Sequence[float],
     start_ratio: float,
@@ -7047,13 +7089,13 @@ def _stable_branch(
     # of the symmetric deflection has no part in it: the other directions give
     # its rate, whatever the last digits of the eigenvalue are.
     values, vectors = critical.spectrum
-    if np.any(values[1:] <= 0.0):
+    if not np.all(values[1:] > 0.0):
         return None
     v = vectors[:, 0]
     primary = -vectors[:, 1:] @ ((vectors[:, 1:].T @ critical.load_gradient) / values[1:])
     along = float(v @ critical.load_gradient)
     fall = float(v @ path.tangent_rate(critical, np.append(primary, 1.0)) @ v)
-    if fall >= 0.0:
+    if not fall < 0.0:
         return None
     shape = v * path.size
     if field is None:
@@ -7073,7 +7115,7 @@ def _stable_branch(
     parts = (vectors.T @ load_vector)[1:]
     second = -vectors[:, 1:] @ (parts / values[1:])
     quartic = own_energy - 0.5 * float(np.sum(parts * parts / values[1:]))
-    if quartic <= 0.0:
+    if not quartic > 0.0:
         return None
     direction = np.append(v, 0.0)
     for share in (1.0e-3, 1.0e-4, 1.0e-5):
@@ -7157,6 +7199,12 @@ def _mode_amplitude_summary(
         "max_amplitude": max_amplitude,
         "families": family_maxima,
     }
+
+
+def _largest_ratio(*values: float) -> float:
+    """Return the largest ratio, NaN when one of them is not a number: ``max`` would drop it."""
+
+    return math.nan if any(math.isnan(value) for value in values) else max(values)
 
 
 def _stress_von_mises(sigma_x: float, sigma_y: float, tau_xy: float) -> float:
@@ -7421,8 +7469,8 @@ def _sniped_stiffener_yield_ratios(
         * gross_section.area
         / max(panel.width * panel.plate_thickness, EPS)
     )
-    snipe_ratio = max(
-        _stress_von_mises(plate_only_stress, transverse, shear) for transverse in transverse_ends
+    snipe_ratio = _largest_ratio(
+        *(_stress_von_mises(plate_only_stress, transverse, shear) for transverse in transverse_ends)
     ) / max(panel.yield_stress_plate, EPS)
 
     result = {
@@ -7511,6 +7559,8 @@ def _sniped_stiffener_yield_ratios(
     vertex = np.clip(np.nan_to_num(vertex, nan=0.5), x0, x2)
     # One column per check: each has its own vertices.
     fine_moment, fine_usage = ratios(vertex.T)
+    if math.isnan(snipe_ratio) or np.isnan(usage).any() or np.isnan(fine_usage).any():
+        return {**result, "stiffener_induced": math.nan, "plate_induced": math.nan}
     for check in range(len(usage)):
         name, key = (
             ("plate_induced", "plate_moment")
@@ -7715,7 +7765,7 @@ class _SnipedPlate:
         geometric, _ = _ritz_geometric_matrix(panel, modes)
         size = 1.0 / np.sqrt(np.asarray([mode.linear_stiffness for mode in modes]))
         largest = float(np.linalg.eigvalsh(geometric * size[:, None] * size[None, :])[-1])
-        return panel, modes, geometric, 1.0 / largest if largest > 0.0 else math.inf
+        return panel, modes, geometric, math.inf if largest <= 0.0 else 1.0 / largest
 
     def shapes(self, panel: S3PanelInput, modes: Sequence[RitzMode]) -> list[np.ndarray]:
         return _plate_imperfection_shapes(
@@ -7807,6 +7857,19 @@ SNIPED_PLATE_LOWEST_LOAD = 1.0e-4
 def _sniped_plate_capacity(plate: _SnipedPlate, capacity: float, runtime: RitzRuntime) -> float | None:
     """Return the load factor at which the plate fails if that is below ``capacity``, else ``capacity``.
 
+    None when no value is found, also when a value on the way is not a number.
+    """
+
+    try:
+        found = _sniped_plate_failure(plate, capacity, runtime)
+    except (ArithmeticError, ValueError, np.linalg.LinAlgError):
+        return None
+    return found if found is not None and math.isfinite(found) else None
+
+
+def _sniped_plate_failure(plate: _SnipedPlate, capacity: float, runtime: RitzRuntime) -> float | None:
+    """Return the value of :func:`_sniped_plate_capacity`.
+
     None when no value is found.  ``plate.capacity(load)`` is above ``load``
     below the failure load and below it above.  Between two loads it varies
     with a power of the axial stress per unit load, from 0 (the other stresses
@@ -7822,7 +7885,10 @@ def _sniped_plate_capacity(plate: _SnipedPlate, capacity: float, runtime: RitzRu
         return capacity
 
     def axial(load: float) -> float:
-        return math.log(plate.stress(load) / load)
+        value = math.log(plate.stress(load) / load)
+        if math.isnan(value):
+            raise _NotANumber
+        return value
 
     def predicted(load: float, value: float, power: float, highest: float) -> float | None:
         """Return the failure load for that power law through one known point."""
@@ -8041,7 +8107,7 @@ def _continuous_stiffener_yield_ratios(
             total = sign * stress + bending
             index = int(np.argmax(total))
             usage = float(total[index]) / limit
-            if largest is None or usage > largest["ratio"]:
+            if largest is None or usage > largest["ratio"] or math.isnan(usage):
                 largest = {
                     "stress": sign * float(total[index]),
                     "signed_bending_stress": sign * float(bending[index]),
@@ -8049,6 +8115,8 @@ def _continuous_stiffener_yield_ratios(
                     "position": float(x[index]),
                     "moment": float(moment[index]),
                 }
+                if math.isnan(usage):
+                    break
         return largest
 
     stiffener_checks, plate_checks = [], []
@@ -8688,7 +8756,7 @@ def _stiffener_yield_ratios(
     si_ratio = si_stress["ratio"]
     pi_ratio = pi_stress["ratio"]
     return {
-        "max": max(si_ratio, pi_ratio),
+        "max": _largest_ratio(si_ratio, pi_ratio),
         "stiffener_induced": si_ratio,
         "plate_induced": pi_ratio,
         "effective_axial_stress": effective_axial,
@@ -8734,7 +8802,7 @@ def yield_utilization(
         column_force,
     )
     return {
-        "max": max(plate_ratio, stiffener_ratios["max"]),
+        "max": _largest_ratio(plate_ratio, stiffener_ratios["max"]),
         "plate": plate_ratio,
         "stiffener": stiffener_ratios["max"],
         "stiffener_induced": stiffener_ratios["stiffener_induced"],
@@ -9405,8 +9473,8 @@ def _solve_s3_path(
     pressure_limits = s3_pressure_capacity_limits(panel, section)
     pressure_preload_response["pressure_capacity_limits"] = pressure_limits
     if (
-        panel.pressure > pressure_limits["minimum"]
-        or pressure_yield["max"] >= config.pressure_yield_limit
+        not panel.pressure <= pressure_limits["minimum"]
+        or not pressure_yield["max"] < config.pressure_yield_limit
     ):
         return _attach_reliability(
             _invalid_result(
@@ -9550,7 +9618,7 @@ def _solve_s3_path(
     ultimate_capacity_factor = yield_capacity_factor = (
         None if followed.kind == "range" else followed.load
     )
-    if ultimate_capacity_factor is None or ultimate_capacity_factor <= EPS:
+    if ultimate_capacity_factor is None or not ultimate_capacity_factor > EPS:
         return _attach_reliability(
             _invalid_result(
                 "no-collapse-within-load-range",
@@ -9869,8 +9937,8 @@ def _solve_u3_path(
     pressure_limits = u3_pressure_capacity_limit(panel)
     pressure_preload_response["pressure_capacity_limits"] = pressure_limits
     if (
-        panel.pressure > pressure_limits["minimum"]
-        or pressure_yield["max"] >= config.pressure_yield_limit
+        not panel.pressure <= pressure_limits["minimum"]
+        or not pressure_yield["max"] < config.pressure_yield_limit
     ):
         return _attach_reliability(
             _invalid_u3_result(
@@ -9935,7 +10003,7 @@ def _solve_u3_path(
     stability_loss = followed.stability
     collapse_state = "first-yield" if stability_loss is None else "local-stability-loss"
     yield_capacity_factor = None if followed.kind == "range" else followed.load
-    if yield_capacity_factor is None or yield_capacity_factor <= EPS:
+    if yield_capacity_factor is None or not yield_capacity_factor > EPS:
         return _attach_reliability(
             _invalid_u3_result(
                 "no-collapse-within-load-range",
