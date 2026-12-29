@@ -439,12 +439,12 @@ class S3SolverConfig:
     # Set it to False to use exactly the configured mode tuples (faster, but
     # the ultimate is then not converged for a/b > 1).
     auto_mode_count: bool = True
-    # Sniped stiffeners: "puls" multiplies the transverse and shear stress by
-    # A / A_plate in the ultimate capacity, as PULS does; "mechanical" uses the
-    # applied stresses.  See ``_ultimate_load_panel``.  The check of the plate
+    # Sniped stiffeners: "mechanical" uses the applied stresses; "puls" multiplies
+    # the transverse and shear stress by A / A_plate in the ultimate capacity, as
+    # PULS does.  See ``_ultimate_load_panel``.  The check of the plate
     # between the stiffeners always uses the applied stresses; with
     # "mechanical" it counts the bending of the buckles as well.
-    sniped_stress_convention: str = "puls"
+    sniped_stress_convention: str = "mechanical"
     # Continuous stiffeners, lateral pressure: "both" checks either side in
     # every span; "panel" uses ``pressure_side`` of the panel, as for sniped
     # stiffeners (the pressure may still be absent from the span).
@@ -3032,7 +3032,8 @@ def validate_u3_input(panel: U3PanelInput, config: S3SolverConfig) -> str | None
 
 # MPa.  The deflection from less is lost in the round-off of the membrane forces of
 # the imperfection, and the equilibrium at the pressure alone did not converge: found
-# up to 1.1e-11 in 120 random panels.  It is left out of the Ritz equations only.
+# up to 1.1e-11 in 120 random panels.  It is left out of the Ritz equations and of the
+# imperfections, which with it could leave the load path without a next step.
 NEGLIGIBLE_PRESSURE = 1.0e-9
 
 
@@ -3826,7 +3827,7 @@ def _equivalent_deflections(panel: S3PanelInput | U3PanelInput, modes: Sequence[
             continue
         mirrored = np.where(((m + 1) * mirror_x + (n + 1) * mirror_y * (n > 0)) % 2 == 0, 1.0, -1.0)
         for reversal in (1.0, -1.0):
-            if panel.pressure > 0.0 and reversal < 0.0:
+            if panel.pressure > NEGLIGIBLE_PRESSURE and reversal < 0.0:
                 continue
             if np.all(reversal * mirrored[bows] == 1.0):
                 signs.append(reversal * mirrored)
@@ -3844,7 +3845,7 @@ def _local_pressure_imperfection(panel: S3PanelInput) -> float:
     stiffener lines.
     """
 
-    if panel.pressure <= 0.0:
+    if panel.pressure <= NEGLIGIBLE_PRESSURE:
         return 0.0
     return panel.pressure * panel.width**4 / (
         384.0 * _plate_bending_rigidity(panel)
@@ -12992,7 +12993,7 @@ def benchmark_csv(
     target_uf_min: float | None = None,
     target_uf_max: float | None = None,
 ) -> BenchmarkReport:
-    config = config or S3SolverConfig()
+    config = config or _puls_comparison_config()
     if fixture:
         sample_method = CSV_SAMPLE_METHOD_STRATIFIED
         sample_size = DEFAULT_CSV_FIXTURE_SAMPLE_SIZE if sample_size is None else sample_size
@@ -13036,12 +13037,18 @@ def benchmark_csv(
     )
 
 
+def _puls_comparison_config() -> S3SolverConfig:
+    """Return the config of comparisons with PULS results: the default, with the PULS stresses of sniped stiffeners."""
+
+    return S3SolverConfig(sniped_stress_convention="puls")
+
+
 def benchmark_ship_section(
     path: str | Path,
     config: S3SolverConfig | None = None,
     limit: int | None = None,
 ) -> BenchmarkReport:
-    return _benchmark_rows(iter_ship_section_rows(path, limit=limit), config or S3SolverConfig())
+    return _benchmark_rows(iter_ship_section_rows(path, limit=limit), config or _puls_comparison_config())
 
 
 def benchmark_ship_sections(
@@ -13049,7 +13056,7 @@ def benchmark_ship_sections(
     config: S3SolverConfig | None = None,
     limit: int | None = None,
 ) -> BenchmarkReport:
-    return _benchmark_rows(iter_ship_section_file_rows(paths, limit=limit), config or S3SolverConfig())
+    return _benchmark_rows(iter_ship_section_file_rows(paths, limit=limit), config or _puls_comparison_config())
 
 
 def benchmark_u3_ship_section(
@@ -13366,7 +13373,7 @@ def write_ship_section_comparison_csv(
 ) -> Path:
     """Write row-level S3/PULS comparison for ANYstructure section exports."""
 
-    config = config or S3SolverConfig()
+    config = config or _puls_comparison_config()
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     intermediate_fieldnames = [

@@ -92,7 +92,7 @@ def test_effects_left_out_do_not_make_the_result_unsafe(shape, stiffener_yield, 
 ])
 def test_compact_plates_keep_their_usage_factor(shape, loads, before, finite_elements):
     panel = sniped(shape, **loads)
-    assert usage(panel) == pytest.approx(before, rel=0.02)
+    assert usage(panel, sniped_stress_convention='puls') == pytest.approx(before, rel=0.02)
     assert 0.95 * finite_elements <= usage(panel, sniped_stress_convention='mechanical') <= 1.02 * before
 
 

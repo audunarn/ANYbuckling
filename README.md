@@ -81,12 +81,12 @@ pressure get low confidence, with the reason
 
 Sniped stiffeners (`set_puls_parameters(stiffener_end='Sniped')`): the axial
 force enters through the plate alone, and its eccentricity bends the stiffener.
-By default transverse stress and shear are also multiplied by total area / plate
-area in the ultimate UF, as PULS does. This is a PULS convention without a
-mechanical derivation; `set_puls_parameters(sniped_stress_convention='mechanical')`
-uses the applied stresses. `'sniped stress convention'` in the result tells which
-one was used. The elastic buckling UF always uses the applied stresses.
-With `'mechanical'` the check of the plate also counts the bending of its
+By default (`'mechanical'`) transverse stress and shear are the applied ones.
+`set_puls_parameters(sniped_stress_convention='puls')` multiplies them by total
+area / plate area in the ultimate UF, as PULS does; this has no mechanical
+derivation, but use it to compare with PULS. `'sniped stress convention'` in the
+result tells which one was used. The elastic buckling UF always uses the applied
+stresses. With `'mechanical'` the check of the plate also counts the bending of its
 buckles, with the split between twist and bending that is best for the plate.
 Against 48 nonlinear shell models the UF was 0.95 to 1.42 times that at the
 maximum load (`'puls'`: 0.93 to 1.75).

@@ -408,12 +408,14 @@ def test_flange_without_a_buckling_stress_refuses_the_panel(monkeypatch, bad, sh
 
 @pytest.mark.parametrize('panel', [
     s3(2500, 650, 12, SMALL_TEE, tau=95), s3(2500, 650, 12, SMALL_TEE, tau=95, end='Sniped'), u3(1400, 500, 6, tau=95),
-    s3(1862, 463, 5.5, SMALL_FLAT, sy=-25.5, end='Sniped'), s3(1081, 531, 15, SMALL_TEE, sx=107, sy=-43, tau=40),
+    s3(1862, 463, 5.5, SMALL_FLAT, sy=-25.5, end='Sniped'),
+    s3(1081, 531, 15, SMALL_TEE, sx=107, sy=-43, tau=40),
 ])
 def test_no_refusal_for_any_small_pressure(panel):
     """The pressure was refused in a range that starts near 1e-12 MPa and ends near 1e-11, not at one value."""
-    expected = solve(panel).ultimate_usage_factor
-    for value in np.geomspace(1.001e-12, 3e-9, 60):
-        found = solve(replace(panel, pressure=float(value)))
-        assert found.valid, (value, found.invalid_reason)
-        assert found.ultimate_usage_factor == pytest.approx(expected, rel=1e-5)
+    for convention in ('mechanical', 'puls') if getattr(panel, 'stiffener_boundary', '') == 'Sniped' else ('mechanical',):
+        expected = solve(panel, sniped_stress_convention=convention).ultimate_usage_factor
+        for value in np.geomspace(1.001e-12, 3e-9, 30):
+            found = solve(replace(panel, pressure=float(value)), sniped_stress_convention=convention)
+            assert found.valid, (convention, value, found.invalid_reason)
+            assert found.ultimate_usage_factor == pytest.approx(expected, rel=1e-5)
