@@ -6379,7 +6379,7 @@ def _elastic_flange_stress(
     share = _transverse_strain_shares(panel, stiffener_section)[0]
     transverse_ends = (panel.transverse_stress_1, panel.transverse_stress_2)
     if panel.stiffener_boundary != "Sniped":
-        return max(panel.axial_stress + share * transverse for transverse in transverse_ends)
+        return _largest_stress(*(panel.axial_stress + share * transverse for transverse in transverse_ends))
     force = panel.axial_stress * section.area
     moment = force * stiffener_section.centroid_from_plate_midplane
     flange_distance = stiffener_section.top_distance - 0.5 * panel.flange_thickness
@@ -6387,11 +6387,13 @@ def _elastic_flange_stress(
     release = (
         panel.poisson_ratio * stiffener_section.plate_area * stiffener_section.centroid_from_plate_midplane
     )
-    return max(
-        force / max(stiffener_section.area, EPS)
-        - moment * flange_distance / inertia
-        + (share + release * flange_distance / inertia) * transverse
-        for transverse in transverse_ends
+    return _largest_stress(
+        *(
+            force / max(stiffener_section.area, EPS)
+            - moment * flange_distance / inertia
+            + (share + release * flange_distance / inertia) * transverse
+            for transverse in transverse_ends
+        )
     )
 
 
@@ -7653,18 +7655,18 @@ def _follow_load_path(
     """Follow the path from zero load to the first failure, see :func:`_followed_load_path`.
 
     A yield ratio that is not a number passes every comparison, or fails it,
-    by chance.  Nothing is known about the panel then: the kind is
+    by chance, and a negative one is none.  Nothing is known about the panel then: the kind is
     ``non-convergence``, and the panel is refused.  The same goes for an
     eigenvalue problem without a solution.  An infinite ratio is a failure.
     """
 
     def checked(state: Sequence[float], load: float) -> float:
         value = yield_ratio(state, load)
-        if math.isnan(value):
+        if not value >= 0.0:
             raise _NotANumber
         return value
 
-    if not math.isnan(start_ratio):
+    if start_ratio >= 0.0:
         try:
             return _followed_load_path(path, amplitudes, start_ratio, checked, limit, reference, stop)
         except (_NotANumber, np.linalg.LinAlgError):
@@ -8742,6 +8744,8 @@ class _SnipedPlate:
 
         config = self.config
         panel, modes, geometric, elastic = self.loaded(load)
+        if math.isnan(elastic):
+            return None
         if self.runtime is None:
             self.runtime = _build_ritz_runtime(panel, modes, config)
             if self.runtime.membrane is not None and self.bar_area > 0.0:
@@ -8763,6 +8767,8 @@ class _SnipedPlate:
                 return _plate_yield_ratio(panel, current.modes, state, at, config, current)
 
             first = ratio(start, 0.0)
+            if not first >= 0.0:
+                return None
             if not first < self.limit:
                 return 0.0
             end = min(lowest, stop)
@@ -8806,7 +8812,7 @@ class _SnipedPlate:
             current = _runtime_with_plate_imperfection(runtime, full)
             state = np.zeros(len(full))
             state[:count] = np.linalg.solve(stiffness, pressure + load * (geometric @ (initial + imperfection)))
-            if not _plate_yield_ratio(panel, current.modes, state, load, self.config, current) < self.limit:
+            if not 0.0 <= _plate_yield_ratio(panel, current.modes, state, load, self.config, current) < self.limit:
                 return False
         return True
 

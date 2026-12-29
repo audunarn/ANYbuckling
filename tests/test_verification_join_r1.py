@@ -156,3 +156,36 @@ def test_yield_and_tripping_use_the_same_moments(monkeypatch):
             assert 0.5 * (moment[-1] + moment[-2])[at] == pytest.approx(tripping[plastics['plate']], rel=1e-6)
             compared += 1
     assert compared
+
+
+# --- 4: a ratio that is not a number never removes a check ----------------------------------------------------------
+
+@pytest.mark.parametrize('bad', [math.nan, -math.inf, -1.0])
+@pytest.mark.parametrize('convention', ['puls', 'mechanical'])
+def test_sniped_plate_with_a_ratio_that_is_none(monkeypatch, bad, convention):
+    panel = s3(2000, 800, 12, ('T-bar', 300, 12, 100, 16), end='Sniped', sx=160)
+    normal = solve(panel, sniped_stress_convention=convention)
+    name = '_plate_yield_ratio' if convention == 'puls' else '_plate_section_ratio'
+    ratio, hits = getattr(S, name), []
+
+    def broken(panel, modes, amplitudes, load, config, runtime):
+        if load > 0 and all(mode.family == 'local' for mode in modes if mode.imperfection):
+            hits.append(load)
+            return bad
+        return ratio(panel, modes, amplitudes, load, config, runtime)
+
+    monkeypatch.setattr(S, name, broken)
+    result = solve(panel, sniped_stress_convention=convention)
+    assert hits
+    assert not result.valid or result.ultimate_usage_factor == pytest.approx(normal.ultimate_usage_factor, rel=1e-6)
+
+
+@pytest.mark.parametrize('bad', [math.nan, -math.inf, -1.0])
+def test_plate_under_pressure_that_is_not_a_number(monkeypatch, bad):
+    panel = s3(3900, 650, 16, ('L-bulb', 340, 15, 64, 36.82), fy=265, sx=-39, sy=65, tau=-130, p=0.38)
+    monkeypatch.setattr(S, '_plate_ratio_under_pressure', lambda *args: bad)
+    assert not solve(panel).valid
+    monkeypatch.undo()
+    monkeypatch.setattr(S, '_plate_factor_under_pressure', lambda *args, **kwargs: bad)
+    assert not solve(panel).valid
+    assert not one_side(panel, 'plate').valid
