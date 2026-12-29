@@ -265,3 +265,23 @@ def test_reported_twist_is_that_of_the_moments_that_are_left():
     twist = final['torsional_deformation']
     assert final['plastic_moments']
     assert twist['stress'] == pytest.approx(max(max(values) for values in twist['varying_stress'].values()))
+
+
+# --- 8: pressure above the plastic capacity of the plate ----------------------------------------------------------
+
+@pytest.mark.parametrize('end, ratio, marked', [
+    ('Cont', 0.99, False), ('Cont', 1.0, False), ('Cont', 1.01, True), ('Cont', 1.6, True), ('Sniped', 1.01, False),
+])
+def test_pressure_above_the_plastic_capacity_of_the_plate_is_marked(end, ratio, marked):
+    """Above 4 fy (t / s)^2 the plate only hangs between the stiffeners: low confidence, and the usage factor stays."""
+    panel = s3(3000, 700, 14, ('T-bar', 400, 12, 120, 20), fy=300, sx=60, sy=0, p=ratio * 4 * 300 * (14 / 700) ** 2)
+    panel = replace(panel, stiffener_boundary=end)
+    reasons = S._slender_plate_downgrades(panel)
+    assert ('pressure-above-plastic-capacity-of-plate:collapse-may-be-far-unconservative' in reasons) == marked
+
+
+def test_marked_pressure_reaches_the_result():
+    panel = s3(3000, 700, 14, ('T-bar', 400, 12, 120, 20), fy=300, sx=60, sy=0, p=1.05 * 4 * 300 * (14 / 700) ** 2)
+    result = solve(panel)
+    assert result.valid and result.confidence == 'low'
+    assert any('pressure-above-plastic-capacity-of-plate' in reason for reason in result.confidence_reasons)

@@ -3906,6 +3906,13 @@ SHORTEST_MEASURED_PANEL_RATIO = 1.0
 # the stiffener spacing (S3, as in :func:`_local_pressure_imperfection`) or the
 # short side (U3).  Panels above are marked.
 MEASURED_PRESSURE_RATIO = 1.5
+# Continuous panels are marked from the plastic capacity itself.  Above it the
+# plate carries the pressure only by hanging between the stiffeners, and how much
+# transverse compression it then still takes depends on its deflection, which
+# :func:`_plate_factor_under_pressure` does not know.  Largest error found
+# against nonlinear finite elements: usage factor 0.93 for 1.25 (PULS row 1655,
+# 1.45 times the capacity).
+HANGING_PLATE_PRESSURE_RATIO = 1.0
 # Plates above 200 t are outside the range of validity in the PULS manual.
 MAX_SHORT_SIDE_SLENDERNESS = 200.0
 
@@ -10687,6 +10694,12 @@ def _slender_plate_downgrades(panel: S3PanelInput | U3PanelInput) -> list[str]:
     capacity = 4.0 * panel.yield_stress_plate * (panel.plate_thickness / max(strip, EPS)) ** 2
     if _exceeds(panel.pressure, MEASURED_PRESSURE_RATIO * capacity):
         downgrades.append("pressure-above-measured-range:first-yield-accuracy-not-verified")
+    if (
+        isinstance(panel, S3PanelInput)
+        and panel.stiffener_boundary != "Sniped"
+        and _exceeds(panel.pressure, HANGING_PLATE_PRESSURE_RATIO * capacity)
+    ):
+        downgrades.append("pressure-above-plastic-capacity-of-plate:collapse-may-be-far-unconservative")
     return downgrades
 
 
