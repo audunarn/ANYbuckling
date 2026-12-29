@@ -1793,7 +1793,7 @@ def _design_yield_usage(
     tripping = _largest_ratio(
         0.0, *(_design_tripping_usage(panel, config, acceptance_limit) for _, panel in panels if isinstance(panel, S3PanelInput))
     )
-    if math.isnan(tripping):
+    if not all(0.0 <= value < math.inf for value in (*design, tripping)):
         return None
     return (
         max(usage[0], design[0] * acceptance_limit, tripping),

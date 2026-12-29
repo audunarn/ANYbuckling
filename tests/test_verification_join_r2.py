@@ -262,6 +262,17 @@ def test_web_and_column_with_a_stress_that_is_not_a_number(monkeypatch):
             assert math.isnan(S._stiffener_column_factor(panel, whole, config))
 
 
+@pytest.mark.parametrize('bad', [math.nan, math.inf, -1.0])
+@pytest.mark.parametrize('which', [0, 1])
+def test_design_usage_that_is_not_a_usable_number(monkeypatch, bad, which):
+    panel = s3(3000, 600, 18, ('Flatbar', 300, 8, 0, 0), sx=60, p=0.05)
+    config = S.S3SolverConfig()
+    assert S._design_yield_usage([('end', panel)], config, 0.87, (0.5, 0.5)) is not None
+    factors = S._usage_factors
+    monkeypatch.setattr(S, '_usage_factors', lambda solved: tuple(bad if k == which else v for k, v in enumerate(factors(solved))))
+    assert S._design_yield_usage([('end', panel)], config, 0.87, (0.5, 0.5)) is None
+
+
 # --- 9: the check of yield and the check of tripping have the same moments ---------------------------------------------
 
 def moment_of_beam_column(ends, load, parameter, length, count=4000):
