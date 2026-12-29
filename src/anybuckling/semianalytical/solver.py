@@ -1927,14 +1927,8 @@ def _anystructure_optimization_cache_key(
         ),
         selected_method,
         _hashable_float(acceptance_limit),
-        tuple(config.longitudinal_modes),
-        tuple(config.transverse_modes),
-        tuple(config.web_longitudinal_modes),
-        tuple(config.web_depth_modes),
-        bool(config.auto_mode_count),
-        _hashable_float(config.global_stiffened_strip_capacity_factor),
-        _hashable_float(config.s3_shear_buckling_capacity_factor),
-        config.sniped_stress_convention,
+        # The whole configuration: a caller may use one cache for different settings.
+        config,
     )
 
 
