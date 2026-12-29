@@ -10114,9 +10114,12 @@ def _stiffener_yield_ratios(
         )
         plastic_moments = branches["plastic_moments"]
         if plastic_moments:
-            torsional_deformation["varying_stress"] = {
-                **(torsional_deformation["varying_stress"] or {}), **branches["plastic_varying_stress"]
-            }
+            varying = {**(torsional_deformation["varying_stress"] or {}), **branches["plastic_varying_stress"]}
+            torsional_deformation["varying_stress"] = varying
+            # The twist of the moments that are left, not of the elastic ones.
+            torsional_deformation["stress"] = _largest_ratio(
+                0.0, *torsional_deformation["wave_stresses"], *(max(values) for values in varying.values())
+            )
         si_stress, pi_stress = branches["stiffener_induced"], branches["plate_induced"]
         si_moment, pi_moment = si_stress["moment"], pi_stress["moment"]
     # A function: not for the diagnostics.

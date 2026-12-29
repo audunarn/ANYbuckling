@@ -197,3 +197,12 @@ def test_narrow_range_in_which_the_stiffener_trips():
     """Stable at 0.9644 and at 0.9654, unstable between 0.96447615 and 0.96534207 (roots bracketed one by one)."""
     panel = s3(1800, 700, 12, ('Flatbar', 400, 8, 0, 0), sx=-18, sy=81, sy2=76, tau=63, p=0.4313)
     assert factor(panel) == pytest.approx(0.96447615, rel=1e-6)
+
+
+def test_reported_twist_is_that_of_the_moments_that_are_left():
+    """Row 3080."""
+    panel = s3(4000, 600, 17, ('L-bulb', 320, 13, 59, 34.45), fy=460, sx=-100, p=0.49)
+    final = solve(panel).diagnostics['final_yield_utilization']
+    twist = final['torsional_deformation']
+    assert final['plastic_moments']
+    assert twist['stress'] == pytest.approx(max(max(values) for values in twist['varying_stress'].values()))
