@@ -84,6 +84,9 @@ area in the ultimate UF, as PULS does. This is a PULS convention without a
 mechanical derivation; `set_puls_parameters(sniped_stress_convention='mechanical')`
 uses the applied stresses. `'sniped stress convention'` in the result tells which
 one was used. The elastic buckling UF always uses the applied stresses.
+With `'mechanical'` the check of the plate also counts the bending of its
+buckles. Against 48 nonlinear shell models the UF was 0.96 to 1.54 times that at
+the maximum load (`'puls'`: 0.93 to 1.75).
 The eccentricity acts over the whole span, so the plate carries 1.3 to 2 times the
 mean axial stress. The ultimate UF includes buckling of the plate under that
 stress, always with the applied transverse and shear stress; the elastic buckling

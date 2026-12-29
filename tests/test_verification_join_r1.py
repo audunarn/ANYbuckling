@@ -125,6 +125,56 @@ def test_plate_check_is_absent_without_pressure_and_for_sniped_stiffeners():
     assert solve(replace(panel, pressure=0.05, stiffener_boundary='Sniped')).diagnostics['plate_under_pressure'] is None
 
 
+# --- 2: sniped stiffeners with the applied stresses ----------------------------------------------------------------
+
+ANGLE_3115 = (4800, 730, 19, ('Angle', 635, 12, 200, 35), 390)
+
+
+@pytest.mark.parametrize('shape,loads,scale,expected', [
+    (ANGLE_3115, dict(sx=190, sy=80, tau=70), 0.96, 1.134),
+    (TEE_673, dict(sx=60, sy=50, tau=-50), 2.35, 0.439),
+])
+def test_applied_stresses_do_not_pass_a_panel_that_collapses(shape, loads, scale, expected):
+    """Load maxima of shell models; the bending of the buckles takes a part of the plate section."""
+    panel = scale_loads(sniped(shape, **loads), scale)
+    value = usage(panel, sniped_stress_convention='mechanical')
+    assert value > 1.0 or value >= 0.95 * scale * expected
+
+
+def test_section_of_the_buckled_plate():
+    """One buckle: moments of the deflection by finite differences, Ilyushin's condition at the points of the grid."""
+    panel = sniped(ANGLE_3115, sx=190, sy=80, tau=70)
+    model, runtime = plate_model(panel, sniped_stress_convention='mechanical')
+    modes = model.modes if hasattr(model, 'modes') else S.build_ritz_modes(panel, S.build_section_properties(panel), S.S3SolverConfig())
+    config = S.S3SolverConfig(sniped_stress_convention='mechanical')
+    runtime = S._build_ritz_runtime(panel, modes, config)
+    amplitudes = np.zeros(len(modes))
+    amplitudes[len(modes) // 2] = 6.0
+    mode = modes[len(modes) // 2]
+    field = S._plate_membrane_field(panel, modes, config, runtime)
+    x, y, h = field.grid_x_fractions * panel.length, field.grid_y_fractions * panel.width, 0.05
+
+    def w(a, b):
+        return 6.0 * np.sin(mode.kx * a) * np.sin(mode.ky * b)
+
+    wxx = (w(x + h, y) - 2 * w(x, y) + w(x - h, y)) / h ** 2
+    wyy = (w(x, y + h) - 2 * w(x, y) + w(x, y - h)) / h ** 2
+    wxy = (w(x + h, y + h) - w(x + h, y - h) - w(x - h, y + h) + w(x - h, y - h)) / 4 / h ** 2
+    t, fy = 19.0, 390.0
+    stiffness = 210000 * t ** 3 / 12 / (1 - 0.3 ** 2)
+    m = np.array([-(wxx + 0.3 * wyy), -(wyy + 0.3 * wxx), -0.7 * wxy]) * stiffness / (fy * t ** 2 / 4)
+    n = np.array([np.zeros_like(wxx)] * 3)
+    square = m[0] ** 2 - m[0] * m[1] + m[1] ** 2 + 3 * m[2] ** 2
+    # No load and little membrane stress: bending alone.
+    found = S._plate_section_ratio(replace(panel, axial_stress=0.0, transverse_stress_1=0.0, transverse_stress_2=0.0, shear_stress=0.0),
+                                   modes, amplitudes, 1.0, config, runtime)
+    second = S._membrane_stress_components(field, S._membrane_amplitudes(field, amplitudes + [q.imperfection for q in modes]))
+    n = np.array(second) / fy
+    full = n[0] ** 2 - n[0] * n[1] + n[1] ** 2 + 3 * n[2] ** 2 + square + abs(
+        n[0] * m[0] + n[1] * m[1] - 0.5 * (n[0] * m[1] + n[1] * m[0]) + 3 * n[2] * m[2]) / math.sqrt(3)
+    assert found == pytest.approx(math.sqrt(full.max()), rel=1e-4)
+
+
 # --- 3: one state for yield and tripping ---------------------------------------------------------------------------
 
 def test_yield_and_tripping_use_the_same_moments(monkeypatch):

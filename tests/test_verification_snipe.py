@@ -81,17 +81,17 @@ def test_effects_left_out_do_not_make_the_result_unsafe(shape, stiffener_yield, 
         assert lowest * expected <= usage(panel, sniped_stress_convention=convention) <= 1.25 * expected
 
 
-@pytest.mark.parametrize('shape,loads,before', [
-    # values of 9fd9f04, confirmed by the same finite element models (0.921, 0.439, 0.445, 0.450)
-    (TEE_559, dict(sx=250, sy=80, tau=50), 0.967),
-    (TEE_673, dict(sx=60, sy=50, tau=-50), 0.653),
-    (ANGLE_3039, dict(sx=90, tau=10), 0.458),
-    (TEE_5555, dict(sx=80, sy=60, sy2=10, tau=-40), 0.577),
+@pytest.mark.parametrize('shape,loads,before,finite_elements', [
+    # values of 9fd9f04, and those of the finite element models at the maximum load
+    (TEE_559, dict(sx=250, sy=80, tau=50), 0.967, 0.921),
+    (TEE_673, dict(sx=60, sy=50, tau=-50), 0.653, 0.439),
+    (ANGLE_3039, dict(sx=90, tau=10), 0.458, 0.445),
+    (TEE_5555, dict(sx=80, sy=60, sy2=10, tau=-40), 0.577, 0.450),
 ])
-def test_compact_plates_keep_their_usage_factor(shape, loads, before):
+def test_compact_plates_keep_their_usage_factor(shape, loads, before, finite_elements):
     panel = sniped(shape, **loads)
     assert usage(panel) == pytest.approx(before, rel=0.02)
-    assert usage(panel, sniped_stress_convention='mechanical') <= 1.02 * before
+    assert 0.95 * finite_elements <= usage(panel, sniped_stress_convention='mechanical') <= 1.02 * before
 
 
 @pytest.mark.parametrize('shape,first,middle', [(BULB_3037, 1.843, 1.782), (TEE_3503, 2.035, 1.92), (TEE_673, 1.965, 1.802)])
@@ -115,8 +115,9 @@ TEE_13 = (2800, 650, 5.5, ('T-bar', 251, 7, 71, 9), 355)
 
 
 @pytest.mark.parametrize('shape,loads,expected,highest', [
-    (TEE_8, dict(sx=100, sy=10, tau=20), 0.590, 1.20),
-    (TEE_13, dict(sx=100, tau=30, p=0.0305), 0.856, 1.45),
+    # 1.20 and 1.45 before the bending of the buckles was counted in the plate, whose check governs here
+    (TEE_8, dict(sx=100, sy=10, tau=20), 0.590, 1.25),
+    (TEE_13, dict(sx=100, tau=30, p=0.0305), 0.856, 1.55),
 ])
 def test_flange_in_tension_does_not_trip(shape, loads, expected, highest):
     '''The axial force enters at the plate and bends the flange into tension.

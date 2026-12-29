@@ -425,7 +425,8 @@ class S3SolverConfig:
     # Sniped stiffeners: "puls" multiplies the transverse and shear stress by
     # A / A_plate in the ultimate capacity, as PULS does; "mechanical" uses the
     # applied stresses.  See ``_ultimate_load_panel``.  The check of the plate
-    # between the stiffeners always uses the applied stresses.
+    # between the stiffeners always uses the applied stresses; with
+    # "mechanical" it counts the bending of the buckles as well.
     sniped_stress_convention: str = "puls"
     # Continuous stiffeners, lateral pressure: "both" checks either side in
     # every span; "panel" uses ``pressure_side`` of the panel, as for sniped
@@ -8708,7 +8709,8 @@ class _SnipedPlate:
     local modes of the panel, simply supported) for the stresses
     ``(sigma_p(load), load sigma_y, load tau)`` in proportion and returns the
     load factor at which the redistributed membrane stress yields or stability
-    is lost.  The stresses do not grow in proportion, but up to
+    is lost; with the convention "mechanical" also the yield of a section with
+    the bending of the plate (:func:`_plate_section_ratio`).  The stresses do not grow in proportion, but up to
     that limit the plate is elastic, so only the end state counts: the panel
     fails at ``capacity(load) = load``.
 
@@ -8731,6 +8733,7 @@ class _SnipedPlate:
     ) -> None:
         self.panel, self.section, self.column_force, self.config = panel, section, column_force, config
         self.limit = _s3_major_yield_utilization_limit(config)
+        self.yield_ratio = _plate_yield_ratio if config.sniped_stress_convention == "puls" else _plate_section_ratio
         self.plate_area = panel.width * panel.plate_thickness
         self.bar_area, length = _sniped_plate_bar(panel, section)
         self.transfer = 1.0
@@ -8795,7 +8798,7 @@ class _SnipedPlate:
                 return None
 
             def ratio(state: Sequence[float], at: float) -> float:
-                return _plate_yield_ratio(panel, current.modes, state, at, config, current)
+                return self.yield_ratio(panel, current.modes, state, at, config, current)
 
             first = ratio(start, 0.0)
             if not first >= 0.0:
@@ -8843,7 +8846,7 @@ class _SnipedPlate:
             current = _runtime_with_plate_imperfection(runtime, full)
             state = np.zeros(len(full))
             state[:count] = np.linalg.solve(stiffness, pressure + load * (geometric @ (initial + imperfection)))
-            if not 0.0 <= _plate_yield_ratio(panel, current.modes, state, load, self.config, current) < self.limit:
+            if not 0.0 <= self.yield_ratio(panel, current.modes, state, load, self.config, current) < self.limit:
                 return False
         return True
 
@@ -9669,6 +9672,64 @@ def _plate_yield_ratio(
     sigma_y = load_factor * sigma_y1 + sigma_y2
     tau = load_factor * panel.shear_stress + tau2
     return _max_von_mises_ratio(sigma_x, sigma_y, tau, panel.yield_stress_plate)
+
+
+def _plate_section_ratio(
+    panel: S3PanelInput,
+    modes: Sequence[RitzMode],
+    amplitudes: Sequence[float],
+    load_factor: float,
+    config: S3SolverConfig,
+    runtime: RitzRuntime,
+) -> float:
+    """Return the load ratio at which a section of the plate yields through its thickness, at least the membrane ratio.
+
+    :func:`_plate_yield_ratio` leaves the bending of the plate out.  In a plate
+    that buckles near yield (``s / t`` 30 to 50) the bending of the buckles
+    takes a part of the section.  Ilyushin's condition for membrane forces and
+    moments together, with the moments of the elastic deflection:
+
+        |N|^2 / (fy t)^2 + |M|^2 / (fy t^2 / 4)^2 + |(N, M)| / (sqrt(3) fy t fy t^2 / 4) = 1,
+
+    ``|.|`` von Mises and ``(N, M)`` its scalar product.
+    """
+
+    membrane = _plate_yield_ratio(panel, modes, amplitudes, load_factor, config, runtime)
+    field = _plate_membrane_field(panel, modes, config, runtime)
+    if field is None:
+        return membrane
+    added = np.asarray(amplitudes, dtype=float)
+    deflection = added + np.asarray([mode.imperfection for mode in modes], dtype=float)
+    second = _membrane_stress_components(field, _membrane_amplitudes(field, deflection))
+    first_x, first_y = applied_plate_stress_field(panel, field.grid_x_fractions, field.grid_y_fractions)
+    first_x = first_x + _plate_transverse_strain_share(panel) * first_y
+    sigma_x = load_factor * first_x + second[0]
+    sigma_y = load_factor * first_y + second[1]
+    tau = load_factor * panel.shear_stress + second[2]
+    kx, ky = (np.asarray([getattr(mode, name) for mode in modes]) for name in ("kx", "ky"))
+    x = np.outer(field.grid_x_fractions * panel.length, kx)
+    y = np.outer(field.grid_y_fractions * panel.width, ky)
+    waves = np.sin(x) * np.sin(y)
+    curvature_x, curvature_y = waves @ (added * kx**2), waves @ (added * ky**2)
+    twist = (np.cos(x) * np.cos(y)) @ (added * kx * ky)
+    # Stress at the surface times 2 / 3: the moment over the one of the plastic section, times the yield stress.
+    poisson = panel.poisson_ratio
+    scale = panel.elastic_modulus * panel.plate_thickness / (3.0 * (1.0 - poisson**2))
+    bending_x = scale * (curvature_x + poisson * curvature_y)
+    bending_y = scale * (curvature_y + poisson * curvature_x)
+    torsion = -scale * (1.0 - poisson) * twist
+    square = (
+        sigma_x**2 - sigma_x * sigma_y + sigma_y**2 + 3.0 * tau**2
+        + bending_x**2 - bending_x * bending_y + bending_y**2 + 3.0 * torsion**2
+        + np.abs(
+            sigma_x * bending_x
+            + sigma_y * bending_y
+            - 0.5 * (sigma_x * bending_y + sigma_y * bending_x)
+            + 3.0 * tau * torsion
+        )
+        / math.sqrt(3.0)
+    )
+    return _largest_ratio(membrane, math.sqrt(float(np.max(square))) / max(panel.yield_stress_plate, EPS))
 
 
 def applied_plate_stress_field(
