@@ -120,12 +120,12 @@ def relief(panel, load, **changes):
 
 @pytest.mark.parametrize('stiffener', [('Flatbar', 200, 12, 0, 0), ('T-bar', 300, 10, 120, 16), ('Angle', 300, 10, 120, 16)])
 def test_stress_that_drives_tripping_is_the_mean_over_the_height_with_the_square_of_the_movement(stiffener):
-    panel = sniped((3000, 800, 12, stiffener, 355), sx=80, p=0.02)
+    panel = sniped((3000, 800, 12, stiffener, 355), sx=80, p=0.005)
     whole = section(panel)
     _, hw, tw, bf, tf = stiffener
     heights = 6 + (np.arange(20000) + 0.5) * hw / 20000
     parts = [(heights, np.full(20000, hw * tw / 20000)), (np.array([6 + hw + tf / 2]), np.array([bf * tf]))]
-    for side, pressure in (('plate', 0.0), ('stiffener', 0.02), ('both', 0.02)):
+    for side, pressure in (('plate', 0.0), ('stiffener', 0.005), ('both', 0.005)):
         value, euler = relief(panel, 1.3, pressure_side=side)
         force = 1.3 * 80 * whole.area
         r = force / euler
@@ -133,12 +133,14 @@ def test_stress_that_drives_tripping_is_the_mean_over_the_height_with_the_square
         moment = force * whole.z - force * 3.0 / (1 - r)
         moment -= pressure * 800 * 3000 ** 2 / 8 * 2 * (1 / math.cos(u) - 1) / u ** 2
         top = sum(np.sum(a * z ** 2 * (-moment * (z - whole.z) / whole.inertia)) for z, a in parts)
-        assert value == pytest.approx(top / sum(np.sum(a * z ** 2) for z, a in parts), rel=1e-4)
+        mean = top / sum(np.sum(a * z ** 2) for z, a in parts)
+        assert mean < 0 and value == pytest.approx(mean, rel=1e-4)
 
 
-def test_axial_tension_of_a_sniped_panel_compresses_the_flange():
+def test_moments_that_compress_the_flange_give_no_relief():
     panel = sniped((3000, 800, 12, ('T-bar', 300, 10, 120, 16), 355), sx=-80)
-    assert relief(panel, 1.0)[0] > 0 > relief(panel, 1.0, axial_stress=80.0)[0]
+    assert relief(panel, 1.0)[0] == 0 > relief(panel, 1.0, axial_stress=80.0)[0]
+    assert relief(panel, 1.0, axial_stress=5.0, pressure=0.05, pressure_side='stiffener')[0] == 0
     # a deflection without end: the yield check refuses, no relief here
     assert relief(panel, 1e6, axial_stress=80.0)[0] == 0
 

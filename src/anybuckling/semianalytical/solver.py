@@ -8463,8 +8463,10 @@ def _sniped_tripping_relief(
     stiffener: the compression falls with the distance ``z`` from the plate and
     the flange is mostly in tension.  In tripping the stiffener rotates about
     the plate, and the work of a stress goes with ``z^2``.  Returned is the
-    mean of ``-M (z - z_c) / I`` over the stiffener with this weight, negative
-    for a relief; under axial tension it is a compression.
+    mean of ``-M (z - z_c) / I`` over the stiffener with this weight, a
+    negative value.  Zero where the moments compress the flange, as under axial
+    tension: that compression is in the stress check of the flange, and as for
+    continuous stiffeners it is not counted here.
 
     ``M`` is the lowest moment that counts: the end moment without its growth
     in the span, less the bow towards the plate and less the pressure on the
@@ -8488,7 +8490,7 @@ def _sniped_tripping_relief(
         square += flange_area * level**2
         cube += flange_area * level**3
     lever = cube / max(square, EPS) - moments["eccentricity"]
-    return -moment * lever / max(stiffener_section.inertia_x, EPS)
+    return min(0.0, -moment * lever / max(stiffener_section.inertia_x, EPS))
 
 
 def _stiffener_effective_axial_stress(
