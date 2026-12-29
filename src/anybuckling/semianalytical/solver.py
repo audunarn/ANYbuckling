@@ -6084,10 +6084,15 @@ class _CoupledTripping:
             open_intervals = [(0.0, low, upper)]
             while open_intervals:
                 left, low, right = open_intervals.pop()
-                if right - left <= self.SHORTEST_INTERVAL * upper or self._stays_positive(left, right, sign, scale):
+                if self._stays_positive(left, right, sign, scale):
                     continue
-                middle = 0.5 * (left + right)
-                between = self.lowest(middle, sign, scale)
+                if right - left > self.SHORTEST_INTERVAL * upper:
+                    middle = 0.5 * (left + right)
+                    between = self.lowest(middle, sign, scale)
+                else:
+                    middle, between = self._least(left, right, sign, scale)
+                    if between[0] > 0.0:
+                        continue
                 if between[0] > 0.0:
                     open_intervals += [(middle, between[0], right), (left, low, middle)]
                 else:
@@ -6097,8 +6102,34 @@ class _CoupledTripping:
                     open_intervals = [(left, low, upper)]
         return found
 
-    # Relative to the range of the load factor.
+    def _least(self, left: float, right: float, pressure_sign: float, scale: float) -> tuple[float, tuple[float, int]]:
+        """Return a load factor between two stable ones with the least eigenvalue of ``A``, or the first one found below zero.
+
+        Golden section: in so short an interval there is one minimum.
+        """
+
+        ratio = 0.5 * (math.sqrt(5.0) - 1.0)
+        points = [right - ratio * (right - left), left + ratio * (right - left)]
+        found = [self.lowest(point, pressure_sign, scale) for point in points]
+        for _ in range(self.LEAST_STEPS):
+            if min(found)[0] <= 0.0:
+                break
+            keep = int(found[1] < found[0])
+            if keep:
+                left = points[0]
+                points = [points[1], left + ratio * (right - left)]
+            else:
+                right = points[1]
+                points = [right - ratio * (right - left), points[0]]
+            new = self.lowest(points[keep], pressure_sign, scale)
+            found = [found[1], new] if keep else [new, found[0]]
+        best = min(range(2), key=lambda index: found[index][0])
+        return points[best], found[best]
+
+    # Relative to the range of the load factor: up to here the interval is halved, then its lowest eigenvalue is
+    # looked for in so many steps, which leave 1/100 of it.
     SHORTEST_INTERVAL = 1.0e-3
+    LEAST_STEPS = 9
 
     def warping_stress(
         self,

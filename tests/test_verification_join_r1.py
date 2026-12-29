@@ -189,3 +189,11 @@ def test_plate_under_pressure_that_is_not_a_number(monkeypatch, bad):
     monkeypatch.setattr(S, '_plate_factor_under_pressure', lambda *args, **kwargs: bad)
     assert not solve(panel).valid
     assert not one_side(panel, 'plate').valid
+
+
+# --- 5, 6: narrow range of tripping, twist of the moved state -------------------------------------------------------
+
+def test_narrow_range_in_which_the_stiffener_trips():
+    """Stable at 0.9644 and at 0.9654, unstable between 0.96447615 and 0.96534207 (roots bracketed one by one)."""
+    panel = s3(1800, 700, 12, ('Flatbar', 400, 8, 0, 0), sx=-18, sy=81, sy2=76, tau=63, p=0.4313)
+    assert factor(panel) == pytest.approx(0.96447615, rel=1e-6)
