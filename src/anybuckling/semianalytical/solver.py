@@ -5726,9 +5726,10 @@ def _stiffener_moment_field(
     absent), amplified by the axial force as in
     :func:`_continuous_stiffener_yield_ratios` and
     :func:`_sniped_stiffener_yield_ratios`.  Sniped stiffeners also have the
-    moments of the eccentric axial force and of the released transverse strain,
-    first order as in :func:`_elastic_flange_stress`: their growth relieves the
-    flange.  An axial tension at the plate compresses the flange.  That is in the
+    moments of the eccentric axial force and of the released transverse strain.
+    With ``column_force`` they grow along the span as in the check of yield;
+    without it, for the elastic factor, they are first order as in
+    :func:`_elastic_flange_stress`.  An axial tension at the plate compresses the flange.  That is in the
     stress check and left out here, as in the mode of one half-wave number
     (:func:`_stiffener_torsional_reference`): a panel that would trip from it
     (flat bar 400 x 7, 0.96 of the load) carried 1.22 times the load in finite
@@ -5771,10 +5772,22 @@ def _stiffener_moment_field(
         u = abs(parameter)
         midspan *= 2.0 * abs(1.0 / (math.cos(u) if parameter > 0.0 else math.cosh(min(u, 700.0))) - 1.0) / u**2
         slope = slope * (math.tan(u) if parameter > 0.0 else math.tanh(u)) / u
+    if column_force is None:
+        return (
+            ends[0] + (ends[1] - ends[0]) * x + midspan * share,
+            (ends[1] - ends[0] - pressure * length**2 / 8.0 * slope) / length,
+            pressure * even,
+        )
+    mean, half = 0.5 * (ends[0] + ends[1]), 0.5 * (ends[0] - ends[1])
+    own = mean * even + half * odd
+    even_slope, odd_slope = 0.0, 2.0
+    if abs(parameter) > 1.0e-4:
+        tangent = math.tan(u) if parameter > 0.0 else -math.tanh(u)
+        even_slope, odd_slope = 2.0 * u * tangent, 2.0 * u / abs(tangent)
     return (
-        ends[0] + (ends[1] - ends[0]) * x + midspan * share,
-        (ends[1] - ends[0] - pressure * length**2 / 8.0 * slope) / length,
-        pressure * even,
+        own + midspan * share,
+        (mean * even_slope * odd - half * odd_slope * even - pressure * length**2 / 8.0 * slope) / length,
+        pressure * even - square * own / length**2,
     )
 
 
@@ -6100,6 +6113,7 @@ class _CoupledTripping:
         zero: a buckled plate gives no restraint, while tension of the
         stiffener goes on growing.  So positive values at both ends prove
         nothing, and every interval is halved until :meth:`_stays_positive`.
+        One that stays undecided at ``SHORTEST_INTERVAL`` counts as a zero.
         """
 
         found = None
@@ -6117,14 +6131,13 @@ class _CoupledTripping:
                 left, low, right = open_intervals.pop()
                 if self._stays_positive(left, right, sign, scale):
                     continue
-                if right - left > self.SHORTEST_INTERVAL * upper:
-                    middle = 0.5 * (left + right)
-                    between = self.lowest(middle, sign, scale)
-                else:
-                    middle, between = self._least(left, right, sign, scale)
-                    if between[0] > 0.0:
-                        continue
-                if between[0] > 0.0:
+                middle = 0.5 * (left + right)
+                between = self.lowest(middle, sign, scale)
+                if between[0] > 0.0 and right - left <= self.SHORTEST_INTERVAL * upper:
+                    # Not decided: it counts as a zero.
+                    found = left, between[1]
+                    upper, open_intervals = left, []
+                elif between[0] > 0.0:
                     open_intervals += [(middle, between[0], right), (left, low, middle)]
                 else:
                     # Nothing above this zero matters.
@@ -6133,34 +6146,8 @@ class _CoupledTripping:
                     open_intervals = [(left, low, upper)]
         return found
 
-    def _least(self, left: float, right: float, pressure_sign: float, scale: float) -> tuple[float, tuple[float, int]]:
-        """Return a load factor between two stable ones with the least eigenvalue of ``A``, or the first one found below zero.
-
-        Golden section: in so short an interval there is one minimum.
-        """
-
-        ratio = 0.5 * (math.sqrt(5.0) - 1.0)
-        points = [right - ratio * (right - left), left + ratio * (right - left)]
-        found = [self.lowest(point, pressure_sign, scale) for point in points]
-        for _ in range(self.LEAST_STEPS):
-            if min(found)[0] <= 0.0:
-                break
-            keep = int(found[1] < found[0])
-            if keep:
-                left = points[0]
-                points = [points[1], left + ratio * (right - left)]
-            else:
-                right = points[1]
-                points = [right - ratio * (right - left), points[0]]
-            new = self.lowest(points[keep], pressure_sign, scale)
-            found = [found[1], new] if keep else [new, found[0]]
-        best = min(range(2), key=lambda index: found[index][0])
-        return points[best], found[best]
-
-    # Relative to the range of the load factor: up to here the interval is halved, then its lowest eigenvalue is
-    # looked for in so many steps, which leave 1/100 of it.
-    SHORTEST_INTERVAL = 1.0e-3
-    LEAST_STEPS = 9
+    # Relative to the range of the load factor: intervals are halved down to this.
+    SHORTEST_INTERVAL = 1.0e-9
 
     def warping_stress(
         self,
@@ -9540,12 +9527,11 @@ def _stiffener_torsional_deformation_stress(
     direction of the pressure, with the plate at this load; ``plastic_varying_stress`` gives it for one direction
     with the moment of a plastic hinge; ``shed_stress`` is the compression that the buckled
     plate has shed into the stiffener.  ``tripped`` tells that no equilibrium
-    is left.  The moments of a continuous stiffener grow by the axial force up
-    to ``column_force``, as in :func:`_continuous_stiffener_yield_ratios`.
+    is left.  The moments grow by the axial force up to ``column_force``, as in
+    :func:`_continuous_stiffener_yield_ratios` and
+    :func:`_sniped_stiffener_yield_ratios`.
     """
 
-    if panel.stiffener_boundary == "Sniped":
-        column_force = None
     axial_compression = max(effective_axial_stress, 0.0)
     edge_distance = _stiffener_torsional_edge_distance(panel, stiffener_section)
     flange_thickness = 0.0 if panel.stiffener_type == "Flatbar" else panel.flange_thickness

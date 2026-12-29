@@ -258,3 +258,96 @@ def test_web_and_column_with_a_stress_that_is_not_a_number(monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(S, 'normalized_load_components', lambda panel, name=name: {**loads(panel), name: math.nan})
             assert math.isnan(S._stiffener_column_factor(panel, whole, config))
+
+
+# --- 9: the check of yield and the check of tripping have the same moments ---------------------------------------------
+
+def moment_of_beam_column(ends, load, parameter, length, count=4000):
+    """``M'' + (2 u / L)^2 M = -q`` between the two end moments by finite differences (tension with ``-``)."""
+    h = 1.0 / count
+    square = math.copysign(4 * parameter ** 2, parameter) * h ** 2
+    lower = np.ones(count - 1)
+    middle = np.full(count - 1, -2.0 + square)
+    right = np.full(count - 1, -load * (length * h) ** 2)
+    right[0] -= ends[0]
+    right[-1] -= ends[1]
+    for i in range(1, count - 1):
+        factor = lower[i] / middle[i - 1]
+        middle[i] -= factor
+        right[i] -= factor * right[i - 1]
+    values = np.empty(count - 1)
+    values[-1] = right[-1] / middle[-1]
+    for i in range(count - 3, -1, -1):
+        values[i] = (right[i] - values[i + 1]) / middle[i]
+    return np.concatenate([[ends[0]], values, [ends[1]]])
+
+
+@pytest.mark.parametrize('sx, sy, sy2, p, sign', [
+    (190, 80, 20, 0.0, 0.0), (190, 0, 0, 0.05, 1.0), (150, 60, 60, 0.05, -1.0), (-150, 80, 20, 0.05, 1.0), (0.0, 80, 20, 0.0, 0.0),
+])
+def test_tripping_has_the_moments_of_the_yield_check(sx, sy, sy2, p, sign):
+    panel = sniped(ANGLE_3115, sx=sx, sy=sy, sy2=sy2, tau=70, p=p)
+    whole = S.build_section_properties(panel)
+    euler = math.pi ** 2 * 210000 * whole.inertia_x / panel.length ** 2
+    limit = 0.8 * euler
+    moments = S._sniped_stiffener_moments(panel, whole, whole, 1.0, limit)
+    x = np.linspace(0, 1, 4001)
+    own, slope, curvature = S._stiffener_moment_field(panel, whole, 1.0, sign, x, column_force=limit)
+    # compression of the plate is positive in the yield check, of the flange here; an axial tension is not credited
+    force = max(sx, 0.0) * whole.area * whole.centroid_from_plate_midplane
+    ends = [-(force + moments['strain_ends'][k]) for k in (0, 1)]
+    expected = moment_of_beam_column(ends, -sign * p * panel.stiffener_spacing, moments['parameter'], panel.length)
+    size = max(abs(expected))
+    assert np.abs(own - expected).max() < 1e-5 * size
+    if sx > 0 and sy == sy2:
+        midspan = moments['eccentric_midspan'] + moments['strain_ends'][0] / math.cos(moments['parameter'])
+        assert own[2000] == pytest.approx(-midspan - sign * moments['pressure_midspan'], rel=1e-9)
+    h = panel.length / 4000
+    assert np.abs(slope - np.gradient(expected, h))[2:-2].max() < 1e-4 * size / panel.length * 10
+    assert np.abs(curvature[2:-2] - np.gradient(np.gradient(expected, h), h)[2:-2]).max() < 1e-4 * size / panel.length ** 2 * 40
+
+
+def test_tripping_of_a_sniped_stiffener_uses_the_moments_that_grow(monkeypatch):
+    """Row 3115 at its failure load: 1400.7 kNm in the yield check and 1314.2 kNm in the check of tripping."""
+    panel, seen = sniped(ANGLE_3115, sx=190, sy=80, tau=70), []
+    field = S._stiffener_moment_field
+
+    def watched(panel, section, load, sign, x, plastic=None, column_force=None):
+        result = field(panel, section, load, sign, x, plastic, column_force)
+        if column_force is not None:
+            middle = int(np.argmin(np.abs(x - 0.5)))
+            moments = S._sniped_stiffener_moments(panel, section, section, load, column_force)
+            seen.append((float(result[0][middle]), -moments['eccentric_midspan'] - moments['strain_ends'][0] / math.cos(moments['parameter'])))
+        return result
+
+    monkeypatch.setattr(S, '_stiffener_moment_field', watched)
+    assert solve(panel, sniped_stress_convention='mechanical').valid
+    assert seen
+    for used, expected in seen:
+        assert used == pytest.approx(expected, rel=1e-9)
+
+
+# --- 7: two loads with a zero that lie close together --------------------------------------------------------------------
+
+@pytest.mark.parametrize('pressure', [0.43126045, 0.4312605, 0.431262, 0.4313, 0.432])
+def test_narrow_range_without_equilibrium_is_found(pressure):
+    """The load where the lowest eigenvalue is least, found on a fine grid, is unstable: the first zero is below it."""
+    panel = s3(1800, 700, 12, ('Flatbar', 400, 8, 0, 0), sx=-18, sy=81, sy2=76, tau=63, p=pressure)
+    model = S._coupled_tripping(panel)
+    centre, half = 0.9645, 1e-3
+    for _ in range(4):
+        grid = np.linspace(centre - half, centre + half, 41)
+        lowest = [model.lowest(load, 1.0, 1.0)[0] for load in grid]
+        centre, half = float(grid[int(np.argmin(lowest))]), half / 10
+    assert min(lowest) < 0
+    first, _ = model.factor(3.0, (1.0,), 1.0)
+    assert 0.9 < first < centre
+    assert model.lowest(first * (1 - 1e-7), 1.0, 1.0)[0] > 0
+    assert abs(model.lowest(first, 1.0, 1.0)[0]) < 1e-9
+
+
+def test_interval_that_stays_undecided_counts_as_a_zero(monkeypatch):
+    model = S._coupled_tripping(s3(2500, 700, 14, ('Angle', 400, 10, 240, 10), sx=100, p=0.05))
+    assert model.factor(0.5, (1.0,), 1.0) is None
+    monkeypatch.setattr(type(model), '_stays_positive', lambda self, low, high, sign, scale: not low <= 0.3 <= high)
+    assert model.factor(0.5, (1.0,), 1.0)[0] == pytest.approx(0.3, abs=1e-8)
