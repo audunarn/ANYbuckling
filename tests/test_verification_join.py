@@ -92,3 +92,55 @@ def test_pressure_never_raises_the_factor_of_a_sniped_stiffener():
         for side in ('plate', 'stiffener'):
             values = [min(elastic(replace(panel, pressure=p, pressure_side=side)), 50) for p in (0, 0.02, 0.06, 0.15)]
             assert all(b <= a * (1 + 1e-9) for a, b in zip(values, values[1:]))
+
+
+# --- values that are not a number ----------------------------------------------------------------------------------
+
+def spoil(value):
+    if isinstance(value, dict):
+        return {name: spoil(item) if isinstance(item, (float, np.ndarray)) else item for name, item in value.items()}
+    if isinstance(value, tuple):
+        return tuple(spoil(item) for item in value)
+    if isinstance(value, np.ndarray) and value.dtype.kind == 'f':
+        value = value.copy()
+        value.flat[-1] = math.nan
+        return value
+    return math.nan if isinstance(value, float) else value
+
+
+@pytest.fixture
+def no_kept_values():
+    clear = S._tripping_stresses.cache_clear, S._coupled_tripping.cache_clear
+    [item() for item in clear]
+    yield
+    [item() for item in clear]
+
+
+@pytest.mark.parametrize('end', ['Cont', 'Sniped'])
+@pytest.mark.parametrize('name', [
+    '_tripping_matrices', '_plate_rotational_restraint', '_stiffener_moment_field', '_strip_transverse_buckling_force',
+    '_tripping_mean_compression', '_tripping_transverse_strain_stress', '_sniped_tripping_relief',
+    '_stiffener_torsional_edge_distance', '_tripping_stress_envelope', '_with_varying_stress',
+])
+def test_number_that_is_none_in_tripping_refuses_the_panel(monkeypatch, no_kept_values, name, end):
+    '''Such a value was dropped by max() and min(), ended the search for a root at zero, or passed as "tripped".'''
+    if name == '_sniped_tripping_relief' and end == 'Cont':
+        pytest.skip('sniped stiffeners only')
+    panel = s3(3000, 700, 14, ('Angle', 300, 11, 100, 14), sx=100, sy=10, tau=20, p=0.02, end=end)
+    original = getattr(S, name)
+    monkeypatch.setattr(S, name, lambda *args, **kwargs: spoil(original(*args, **kwargs)))
+    result = solve(panel)
+    assert not result.valid and result.ultimate_usage_factor is None
+    monkeypatch.undo()
+    S._tripping_stresses.cache_clear()
+    S._coupled_tripping.cache_clear()
+    assert solve(panel).valid
+
+
+def test_design_usage_of_tripping_that_is_not_a_number_is_refused(monkeypatch):
+    '''max(0.8, NaN) is 0.8: the usage factor without the check of tripping.'''
+    panel = s3(3000, 700, 14, ('Angle', 300, 11, 100, 14), sx=100, p=0.02)
+    config = S.S3SolverConfig()
+    assert S._design_yield_usage([('end', panel)], config, 0.87, (0.5, 0.5)) is not None
+    monkeypatch.setattr(S, '_design_tripping_usage', lambda *_: math.nan)
+    assert S._design_yield_usage([('end', panel)], config, 0.87, (0.5, 0.5)) is None

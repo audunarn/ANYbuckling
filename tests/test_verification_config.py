@@ -126,7 +126,9 @@ def test_bar_of_almost_no_height_is_refused():
 def test_stress_of_a_sniped_stiffener_belongs_to_the_governing_ratio(loads):
     for stiffener in (('T-bar', 300, 11, 100, 14), ('Flatbar', 180, 14, 0, 0)):
         panel = s3(3000, 700, 14, stiffener, end='Sniped', **loads)
-        state = solve(panel, sniped_stress_convention='mechanical').diagnostics['final_yield_utilization']
+        info = solve(panel, sniped_stress_convention='mechanical').diagnostics
+        # where the plate between the stiffeners governs, the stiffener is in the path of the stiffened panel
+        state = info.get('stiffened_panel_path', info)['final_yield_utilization']
         for side in ('stiffener_induced', 'plate_induced'):
             stress = state[side + '_stress']
             assert stress['ratio'] == state[side]
