@@ -13,7 +13,7 @@ import pytest
 from anybuckling.semianalytical import solver as S
 from test_verification_hinge import one_side
 from test_verification_join_r1 import ANGLE_3115
-from test_verification_sa import s3, scale_loads, solve
+from test_verification_sa import s3, scale_loads, solve, u3
 from test_verification_snipe import TEE_673, plate_model, sniped, usage
 
 TEE_400 = (3000, 700, 12, ('T-bar', 400, 12, 120, 20), 355)
@@ -131,3 +131,130 @@ def test_even_transverse_stress_has_one_strip():
     even = S._plate_factor_under_pressure(panel, shared=False)
     almost = S._plate_factor_under_pressure(replace(panel, transverse_stress_2=49.7 + 1e-9), shared=False)
     assert even == pytest.approx(almost, rel=1e-9)
+
+
+# --- 6, 8: what is missing, infinite, negative or not a number never removes a check -----------------------------------
+
+BAD = [math.nan, math.inf, -math.inf, -1.0, None]
+TEE_300 = (2000, 800, 12, ('T-bar', 300, 12, 100, 16), 355)
+
+
+@pytest.mark.parametrize('convention', ['puls', 'mechanical'])
+@pytest.mark.parametrize('kind, load', [('yield', math.nan), ('yield', math.inf), ('stability', math.nan), ('range', 100.0), ('other', 1.0)])
+def test_plate_of_a_sniped_panel_without_a_failure_load(monkeypatch, convention, kind, load):
+    """The panel passed with 0.850 for 1.029."""
+    panel = sniped(TEE_300, sx=160)
+    follow, hits = S._follow_load_path, []
+
+    def broken(path, amplitudes, *rest):
+        result = follow(path, amplitudes, *rest)
+        if all(mode.family == 'local' for mode in path.runtime.modes):
+            hits.append(result.kind)
+            return replace(result, kind=kind, load=load)
+        return result
+
+    monkeypatch.setattr(S, '_follow_load_path', broken)
+    result = solve(panel, sniped_stress_convention=convention)
+    assert hits and not result.valid
+
+
+def test_plate_path_that_ends_before_the_load_that_is_asked_for(monkeypatch):
+    """"passed" up to the end of the load range says nothing about a higher load."""
+    panel = sniped(TEE_300, sx=160)
+    reference = S._path_reference
+
+    def short(panel, elastic, config):
+        return {**reference(panel, elastic, config), 'load_range': 0.3}
+
+    model, runtime = plate_model(panel)
+    assert model.capacity(1.0, 1.0) < 1.0
+    monkeypatch.setattr(S, '_path_reference', short)
+    model, runtime = plate_model(panel)
+    assert model.capacity(1.0, 1.0) is None
+
+
+@pytest.mark.parametrize('bad', BAD)
+def test_capacity_of_the_sniped_plate_that_is_none(monkeypatch, bad):
+    monkeypatch.setattr(S, '_sniped_plate_capacity', lambda *args: bad)
+    assert not solve(sniped(TEE_300, sx=160)).valid
+
+
+@pytest.mark.parametrize('bad', [value for value in BAD if value is not None])
+def test_plate_under_pressure_without_a_limit(monkeypatch, bad):
+    """Row 1240 times 1.3: passed with 0.966 for 1.139."""
+    panel = s3(3900, 650, 16, ('L-bulb', 340, 15, 64, 36.82), fy=265, sx=-39, sy=65, tau=-130, p=0.38)
+    limit = S._plate_factor_under_pressure
+    for which in (True, False):
+        with monkeypatch.context() as patch:
+            patch.setattr(S, '_plate_factor_under_pressure',
+                          lambda panel, shared=True, which=which: bad if shared == which else limit(panel, shared))
+            result = one_side(panel, 'plate')
+        assert not result.valid
+
+
+@pytest.mark.parametrize('load', [math.nan, math.inf])
+@pytest.mark.parametrize('panel', [
+    sniped(TEE_300, sx=100), s3(2500, 700, 14, ('T-bar', 350, 10, 120, 14), sx=120, sy=20), u3(2400, 800, 12, sx=100),
+])
+def test_load_path_without_a_finite_failure_load(monkeypatch, panel, load):
+    follow = S._follow_load_path
+    monkeypatch.setattr(S, '_follow_load_path', lambda *args: replace(follow(*args), kind='yield', load=load))
+    assert not solve(panel).valid
+
+
+FLAT_BAR = s3(2500, 550, 18, ('Flatbar', 400, 8, 0, 0), sx=160)
+WIDE_FLANGE = s3(2500, 700, 14, ('Angle', 400, 10, 240, 10), sx=160, tau=20)
+
+
+@pytest.mark.parametrize('bad', [math.nan, math.inf, -math.inf, -1.0, 0.0])
+def test_elastic_candidate_without_a_value_refuses_the_panel(monkeypatch, bad):
+    """Tripping (0.594 for 1.898 without it) and the flange (0.875 for 1.795); a coupled mode; the sheared plate."""
+    assert solve(FLAT_BAR).diagnostics['buckling']['critical_failure_family'] == 'torsional-stiffener'
+    assert solve(WIDE_FLANGE).diagnostics['buckling']['critical_failure_family'] == 'flange-local'
+    for panel, name, value in (
+        (FLAT_BAR, '_stiffener_torsional_buckling', {'factor': bad}),
+        (WIDE_FLANGE, '_flange_outstand_critical_stress', bad),
+        (WIDE_FLANGE, '_stiffener_column_factor', bad),
+        (WIDE_FLANGE, 'ritz_combined_buckling_factor', {'factor': bad}),
+        (WIDE_FLANGE, '_global_panel_shear_buckling', {'factor': bad, 'uncoupled_factor': bad, 'elastic_coupling_scale': 1.0}),
+        (u3(2400, 800, 12, sx=100, tau=30), 'ritz_combined_buckling_factor', {'factor': bad}),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(S, name, lambda *args, value=value, **kwargs: value)
+            result = solve(panel)
+        assert not result.valid, name
+
+
+def test_flange_stress_that_is_not_a_number(monkeypatch):
+    monkeypatch.setattr(S, '_elastic_flange_stress', lambda *args: math.nan)
+    assert not solve(WIDE_FLANGE).valid
+
+
+@pytest.mark.parametrize('panel', [WIDE_FLANGE, u3(2400, 800, 12, sx=100, tau=30)])
+def test_geometric_stiffness_that_is_not_a_number_gives_no_candidate_away(panel):
+    config = S.S3SolverConfig()
+    stiffened = isinstance(panel, S.S3PanelInput)
+    whole = S.build_section_properties(panel) if stiffened else None
+    modes = S.build_ritz_modes(panel, whole, config) if stiffened else S.build_u3_ritz_modes(panel, config)
+    for index in (0, len(modes) - 1):
+        spoiled = list(modes)
+        spoiled[index] = replace(modes[index], geometric_stiffness=math.nan)
+        found = (S.elastic_buckling_factors(panel, whole, spoiled, config) if stiffened
+                 else S.elastic_u3_buckling_factors(panel, spoiled, config))
+        assert S._is_undetermined(found)
+
+
+def test_web_and_column_with_a_stress_that_is_not_a_number(monkeypatch):
+    """The web alone is left out for a stress of one end that is NaN: ``max`` dropped it, and so did ``> EPS``."""
+    panel = replace(WIDE_FLANGE, shear_stress=0.0)
+    whole, stiffener = S.build_section_properties(panel), S.build_section_properties(panel)
+    config = S.S3SolverConfig()
+    reference = S._stiffener_effective_axial_stress
+    monkeypatch.setattr(S, '_stiffener_effective_axial_stress', lambda *args, **kw: {**reference(*args, **kw), 'force_stress': math.nan})
+    assert math.isnan(S._stiffener_web_reference_compression(panel, whole, stiffener, config)['stress'])
+    assert math.isnan(S._stiffener_web_local_buckling(panel, whole, stiffener, config)['factor'])
+    loads = S.normalized_load_components
+    for name in ('buckling_axial_stress', 'compression_ny'):
+        with monkeypatch.context() as patch:
+            patch.setattr(S, 'normalized_load_components', lambda panel, name=name: {**loads(panel), name: math.nan})
+            assert math.isnan(S._stiffener_column_factor(panel, whole, config))

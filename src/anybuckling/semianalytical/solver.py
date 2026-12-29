@@ -312,13 +312,30 @@ def _checked_setting(value: Any, kind: str, lowest: float) -> Any:
 
 
 def _usable_factor_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return the elastic candidates that can occur.  A factor that is missing or not a number stays, as almost zero."""
+    """Return the elastic candidates; one without a positive finite factor stays, as almost zero, and refuses the panel.
 
-    known = [
-        {**row, "factor": UNDETERMINED_FACTOR} if row["factor"] is None or math.isnan(row["factor"]) else row
+    What does not buckle under the loads is no candidate at all, so a factor
+    that is missing, infinite, zero, negative or not a number tells nothing.
+    """
+
+    return [
+        row
+        if row["factor"] is not None and EPS < row["factor"] < math.inf
+        else {**row, "factor": UNDETERMINED_FACTOR, "raw_factor": UNDETERMINED_FACTOR}
         for row in rows
     ]
-    return [row for row in known if row["factor"] > EPS and math.isfinite(row["factor"])]
+
+
+def _is_undetermined(buckling: Mapping[str, Any]) -> bool:
+    """Return whether an elastic candidate of the panel has no value, see :func:`_usable_factor_rows`."""
+
+    families = [row["critical_factor"] for row in buckling["modeled_failure_families"].values()]
+    if buckling["critical_factor"] is None and not families:
+        return False  # nothing buckles under these loads
+    return not all(
+        factor is not None and UNDETERMINED_FACTOR < factor < math.inf
+        for factor in (buckling["critical_factor"], *families)
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -4301,12 +4318,10 @@ def ritz_combined_buckling_factor(
     linear_diagonal = np.diag(linear)
     inverse_sqrt_linear = np.diag(1.0 / np.sqrt(np.maximum(linear_diagonal, EPS)))
     transformed = inverse_sqrt_linear @ geometric @ inverse_sqrt_linear
+    if not np.isfinite(transformed).all():
+        return {"factor": math.nan}
     eigenvalues, eigenvectors = np.linalg.eigh(transformed)
-    positive_indices = [
-        index
-        for index, eigenvalue in enumerate(eigenvalues)
-        if eigenvalue > EPS and math.isfinite(float(eigenvalue))
-    ]
+    positive_indices = [index for index, eigenvalue in enumerate(eigenvalues) if eigenvalue > EPS]
     if not positive_indices:
         return None
 
@@ -4594,6 +4609,8 @@ def _stiffener_column_factor(
     transverse_resultant = loads["compression_ny"]
     if axial_resultant <= EPS and transverse_resultant <= EPS:
         return None
+    if not axial_resultant + transverse_resultant < math.inf:
+        return math.nan
 
     cross_rigidity = stiffness.d12 + 2.0 * stiffness.d66
     best: float | None = None
@@ -4624,9 +4641,11 @@ def _stiffener_column_factor(
                         / (load_0 + load_1 * root)
                     )
         for value in candidates:
-            if math.isfinite(value) and value > EPS and (best is None or value < best):
+            if not EPS < value < math.inf:
+                return math.nan
+            if best is None or value < best:
                 best = value
-    return best
+    return math.nan if best is None else best
 
 
 def _orthotropic_strip_buckling_factor(
@@ -4894,12 +4913,10 @@ def _ritz_factor_summary(
     linear_diagonal = np.diag(linear)
     inverse_sqrt_linear = np.diag(1.0 / np.sqrt(np.maximum(linear_diagonal, EPS)))
     transformed = inverse_sqrt_linear @ geometric @ inverse_sqrt_linear
+    if not np.isfinite(transformed).all():
+        return {"factor": math.nan}
     eigenvalues, eigenvectors = np.linalg.eigh(transformed)
-    positive_indices = [
-        index
-        for index, eigenvalue in enumerate(eigenvalues)
-        if eigenvalue > EPS and math.isfinite(float(eigenvalue))
-    ]
+    positive_indices = [index for index, eigenvalue in enumerate(eigenvalues) if eigenvalue > EPS]
     if not positive_indices:
         return None
 
@@ -5024,7 +5041,7 @@ def _stiffener_web_reference_compression(
         return (
             moment,
             edge_bending,
-            {edge: max(axial_stress + bending, 0.0) for edge, bending in edge_bending.items()},
+            {edge: _largest_stress(axial_stress + bending, 0.0) for edge, bending in edge_bending.items()},
         )
 
     # The buckles are short: the end with the higher compression counts.
@@ -5035,7 +5052,11 @@ def _stiffener_web_reference_compression(
     )
     controlling_edge = max(edge_compression, key=edge_compression.get)
     return {
-        "stress": edge_compression[controlling_edge],
+        "stress": _largest_stress(*(
+            value
+            for transverse in (panel.transverse_stress_1, panel.transverse_stress_2)
+            for value in envelope(transverse)[2].values()
+        )),
         "source": "stiffener-section-axial-plus-configured-sniped-web-edge-envelope",
         "controlling_edge": controlling_edge,
         "edge_compression": edge_compression,
@@ -5070,7 +5091,7 @@ def _stiffener_web_local_buckling(
     compression_factor = None
     compression_critical_stress = None
     compression_coefficient = 4.0
-    if compression > EPS:
+    if not compression <= EPS:
         elastic_reference = (
             math.pi**2
             * panel.elastic_modulus
@@ -5095,10 +5116,12 @@ def _stiffener_web_local_buckling(
             compression_factor,
             None if shear is None else shear["factor"],
         )
-        if factor is not None and factor > EPS and math.isfinite(factor)
+        if factor is not None
     ]
     if not factor_rows:
         return None
+    if not all(EPS < factor < math.inf for factor in factor_rows):
+        return {"factor": math.nan}
 
     exponent = max(config.web_shear_interaction_exponent, EPS)
     interaction_usage = sum((1.0 / factor) ** exponent for factor in factor_rows) ** (1.0 / exponent)
@@ -5202,7 +5225,7 @@ def _lowest_torsional_buckling(panel: S3PanelInput, config: S3SolverConfig) -> d
     if not compression <= EPS:
         reference = _stiffener_torsional_reference(panel, config)
         single = {"factor": reference["critical_stress"] / compression, **reference}
-        if math.isnan(single["factor"]):
+        if not 0.0 < single["factor"] < math.inf:
             raise _NotANumber
     model = _coupled_tripping(panel)
     if model is None:
@@ -6541,7 +6564,7 @@ def elastic_buckling_factors(
         )
     flange_critical_stress = _flange_outstand_critical_stress(panel)
     flange_stress = _elastic_flange_stress(panel, section, stiffener_section)
-    if flange_critical_stress is not None and flange_stress > EPS:
+    if flange_critical_stress is not None and not (math.isfinite(flange_stress) and flange_stress <= EPS):
         factor_rows.append(
             {
                 "factor": flange_critical_stress / flange_stress,
@@ -6621,6 +6644,8 @@ def elastic_buckling_factors(
                 "failure_family": GLOBAL_PANEL_SHEAR_FAILURE_FAMILY,
             }
         )
+    # Again: the coupling has changed factors and added one.
+    factor_rows = _usable_factor_rows(factor_rows)
     if not factor_rows:
         return {
             "critical_factor": None,
@@ -6715,7 +6740,7 @@ def elastic_u3_buckling_factors(
             "failure_family": "plate",
         }
         for mode in modes
-        if mode.geometric_stiffness > EPS
+        if not mode.geometric_stiffness <= EPS
     ]
     shear_factor = _plate_strip_shear_buckling(
         panel,
@@ -8784,7 +8809,11 @@ class _SnipedPlate:
         )
 
     def capacity(self, load: float, stop: float = math.inf) -> float | None:
-        """Return the capacity for the stresses at ``load``, infinite above ``stop``; None when no path is found."""
+        """Return the capacity for the stresses at ``load``, infinite above ``stop``; None when no failure is found.
+
+        Without a finite ``stop`` it is never infinite: the membrane stress
+        yields before the mean stress does.
+        """
 
         config = self.config
         panel, modes, geometric, elastic = self.loaded(load)
@@ -8826,9 +8855,12 @@ class _SnipedPlate:
                 end if math.isfinite(end) else None,
             )
             if followed.kind in ("yield", "stability"):
+                if not 0.0 <= followed.load < math.inf:
+                    return None
                 if followed.load < lowest:
                     lowest, self.failure = followed.load, (followed.kind, first)
-            elif followed.kind == "non-convergence":
+            elif followed.kind != "passed" or end > reference["load_range"]:
+                # No failure found, and no load up to which that holds.
                 return None
         return lowest
 
@@ -8905,7 +8937,7 @@ def _sniped_plate_failure(plate: _SnipedPlate, capacity: float, runtime: RitzRun
 
     def axial(load: float) -> float:
         value = plate.stress(load) / load
-        if math.isnan(value):
+        if not math.isfinite(value):
             raise _NotANumber
         # No axial compression: hardly any.
         return math.log(value) if value > 0.0 else math.log(EPS)
@@ -8938,8 +8970,8 @@ def _sniped_plate_failure(plate: _SnipedPlate, capacity: float, runtime: RitzRun
             return None
         if count == 0 and value >= capacity * (1.0 - 1.0e-9):
             return capacity
-        if math.isinf(value):  # beyond yield under the mean stresses: no failure near this load
-            value = 2.0 * load
+        if math.isinf(value):
+            return None
         gap = math.log(value / load)
         point = (axial(load), math.log(value))
         if known is not None and abs(point[0] - known[0]) > 1.0e-9:
@@ -9305,7 +9337,7 @@ def _plate_ratio_under_pressure(panel: S3PanelInput, load_factor: float) -> floa
     largest = _plate_factor_under_pressure(panel, shared=False)
     if largest == 0.0:
         return math.inf
-    return load_factor / largest if largest > 0.0 else math.nan
+    return load_factor / largest if 0.0 < largest < math.inf else math.nan
 
 
 @lru_cache(maxsize=32)
@@ -10834,7 +10866,7 @@ def _with_sniped_plate_limit(
     before = 1.0 / max(float(result.ultimate_usage_factor), EPS)
     plate = _SnipedPlate(loaded, section, modes, column_force, config)
     capacity = _sniped_plate_capacity(plate, before, shared["runtime"])
-    if capacity is None:
+    if capacity is None or not 0.0 < capacity < math.inf:
         return _attach_reliability(
             _invalid_result("non-convergence", {"stage": "sniped-plate", "load_factor": before}),
             panel,
@@ -11098,7 +11130,7 @@ def _solve_s3_path(
         )
     buckling, applied_buckling = shared["buckling"], shared["applied_buckling"]
     buckling_factor = applied_buckling["critical_factor"]
-    if any(item["critical_factor"] == UNDETERMINED_FACTOR for item in (buckling, applied_buckling)):
+    if _is_undetermined(buckling) or _is_undetermined(applied_buckling):
         return _attach_reliability(
             _invalid_result("undetermined-buckling-factor", {"buckling": buckling}),
             applied_panel,
@@ -11231,7 +11263,7 @@ def _solve_s3_path(
     ultimate_capacity_factor = yield_capacity_factor = (
         None if followed.kind == "range" else followed.load
     )
-    if ultimate_capacity_factor is None or not ultimate_capacity_factor > EPS:
+    if ultimate_capacity_factor is None or not EPS < ultimate_capacity_factor < math.inf:
         return _attach_reliability(
             _invalid_result(
                 "no-collapse-within-load-range",
@@ -11270,7 +11302,8 @@ def _solve_s3_path(
     plate_under_pressure = None
     if panel.stiffener_boundary == "Cont" and panel.pressure > 0.0:
         plate_factor = s3_major_yield_limit * _plate_factor_under_pressure(panel)
-        if not plate_factor > 0.0:
+        # Only without any in-plane stress there is no limit, and such a panel has no load factor.
+        if not 0.0 < plate_factor < math.inf:
             return _attach_reliability(
                 _invalid_result("non-convergence", {"stage": "plate-under-pressure"}),
                 applied_panel,
@@ -11595,7 +11628,7 @@ def _solve_u3_path(
         shared["buckling"] = elastic_u3_buckling_factors(panel, modes, config)
     buckling = shared["buckling"]
     buckling_factor = buckling["critical_factor"]
-    if buckling_factor == UNDETERMINED_FACTOR:
+    if _is_undetermined(shared["buckling"]):
         return _attach_reliability(
             _invalid_u3_result("undetermined-buckling-factor", {"buckling": buckling}),
             panel,
@@ -11645,7 +11678,7 @@ def _solve_u3_path(
     stability_loss = followed.stability
     collapse_state = "first-yield" if stability_loss is None else "local-stability-loss"
     yield_capacity_factor = None if followed.kind == "range" else followed.load
-    if yield_capacity_factor is None or not yield_capacity_factor > EPS:
+    if yield_capacity_factor is None or not EPS < yield_capacity_factor < math.inf:
         return _attach_reliability(
             _invalid_u3_result(
                 "no-collapse-within-load-range",
