@@ -3030,9 +3030,14 @@ def validate_u3_input(panel: U3PanelInput, config: S3SolverConfig) -> str | None
     return reasons[0] if reasons else None
 
 
+# MPa.  The deflection from less is lost in the round-off of the membrane forces of
+# the imperfection, and the equilibrium at the pressure alone did not converge: found
+# up to 1.1e-11 in 120 random panels.  It is left out of the Ritz equations only.
+NEGLIGIBLE_PRESSURE = 1.0e-9
+
+
 def _pressure_generalized_force(panel: S3PanelInput, m: int, n: int, share: float) -> float:
-    # A deflection from less than this is too small to start the load path from.
-    if panel.pressure <= EPS or m % 2 == 0 or n % 2 == 0:
+    if panel.pressure <= NEGLIGIBLE_PRESSURE or m % 2 == 0 or n % 2 == 0:
         return 0.0
     return share * panel.pressure * 4.0 * panel.length * panel.width / (m * n * math.pi**2)
 

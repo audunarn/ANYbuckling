@@ -369,11 +369,11 @@ def test_interval_that_stays_undecided_counts_as_a_zero(monkeypatch):
 
 # --- third review round: a load of almost nothing, and a flange without a buckling stress --------------------------
 
-TEE_300, FLAT_200 = ('T-bar', 300, 10, 120, 16), ('Flatbar', 200, 12, 0, 0)
+SMALL_TEE, SMALL_FLAT = ('T-bar', 300, 10, 120, 16), ('Flatbar', 200, 12, 0, 0)
 
 
 @pytest.mark.parametrize('end', ['Cont', 'Sniped'])
-@pytest.mark.parametrize('geometry', [(4000, 700, 16, TEE_300), (2000, 600, 12, FLAT_200)])
+@pytest.mark.parametrize('geometry', [(4000, 700, 16, SMALL_TEE), (2000, 600, 12, SMALL_FLAT)])
 @pytest.mark.parametrize('loads, names', [
     (dict(tau=90), ('axial_stress',)), (dict(tau=90), ('transverse_stress_1', 'transverse_stress_2')),
     (dict(sy=60), ('axial_stress',)), (dict(sx=120), ('transverse_stress_1', 'transverse_stress_2')),
@@ -404,3 +404,16 @@ def test_flange_without_a_buckling_stress_refuses_the_panel(monkeypatch, bad, sh
             assert solve(panel).valid
             patch.setattr(S, '_flange_outstand_critical_stress', lambda panel: bad)
             assert not solve(panel).valid
+
+
+@pytest.mark.parametrize('panel', [
+    s3(2500, 650, 12, SMALL_TEE, tau=95), s3(2500, 650, 12, SMALL_TEE, tau=95, end='Sniped'), u3(1400, 500, 6, tau=95),
+    s3(1862, 463, 5.5, SMALL_FLAT, sy=-25.5, end='Sniped'), s3(1081, 531, 15, SMALL_TEE, sx=107, sy=-43, tau=40),
+])
+def test_no_refusal_for_any_small_pressure(panel):
+    """The pressure was refused in a range that starts near 1e-12 MPa and ends near 1e-11, not at one value."""
+    expected = solve(panel).ultimate_usage_factor
+    for value in np.geomspace(1.001e-12, 3e-9, 60):
+        found = solve(replace(panel, pressure=float(value)))
+        assert found.valid, (value, found.invalid_reason)
+        assert found.ultimate_usage_factor == pytest.approx(expected, rel=1e-5)
