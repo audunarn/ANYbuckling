@@ -55,7 +55,9 @@ def test_slender_plate_is_not_below_the_finite_element_maximum_load(shape, loads
     '''Usage factor at the maximum load; nonlinear shell models, two spans and two bays, imperfections of the rules.'''
     panel = sniped(shape, **loads)
     for convention in ('puls', 'mechanical'):
-        assert usage(panel, sniped_stress_convention=convention) >= 0.95 * expected
+        value = usage(panel, sniped_stress_convention=convention)
+        # and not above them by more than README.md states for sniped stiffeners
+        assert 0.95 * expected <= value <= {'puls': 1.75, 'mechanical': 1.42}[convention] * expected
     assert solve(panel).diagnostics['collapse_state'] == 'sniped-plate'
 
 

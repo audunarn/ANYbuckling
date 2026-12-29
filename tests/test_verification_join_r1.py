@@ -91,6 +91,8 @@ def test_plate_that_fails_under_the_pressure_is_found_in_every_state(name):
     for result in (solve(panel), one_side(panel, 'plate')):
         value = result.ultimate_usage_factor
         assert value >= 0.95 * expected or (expected > 1.05 and value > 1.0)
+        # 36 % above the finite elements is the most that README.md states
+        assert value <= 1.37 * expected
 
 
 @pytest.mark.parametrize('shape,loads,expected', [
@@ -138,7 +140,7 @@ def test_applied_stresses_do_not_pass_a_panel_that_collapses(shape, loads, scale
     """Load maxima of shell models; the bending of the buckles takes a part of the plate section."""
     panel = scale_loads(sniped(shape, **loads), scale)
     value = usage(panel, sniped_stress_convention='mechanical')
-    assert value > 1.0 or value >= 0.95 * scale * expected
+    assert 0.95 * scale * expected <= value <= 1.05 * scale * expected
 
 
 def test_section_of_the_buckled_plate():

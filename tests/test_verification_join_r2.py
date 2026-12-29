@@ -38,7 +38,9 @@ def test_yield_of_the_buckled_plate_counts_without_axial_compression(name, loads
 def test_plate_in_axial_tension_with_pressure_has_a_value(sx):
     """The stress of the plate changes its sign on the way: the search ended without a value."""
     panel = sniped(TEE_400, sx=sx, tau=150, p=0.05)
-    assert usage(panel, sniped_stress_convention='mechanical') > 0.0
+    values = [usage(item, sniped_stress_convention='mechanical') for item in (panel, replace(panel, axial_stress=0.0))]
+    # the von Mises stress of the plate with 60 MPa tension besides 150 MPa shear is 2.6 % higher
+    assert 0.9 <= values[0] / values[1] <= 1.1
 
 
 @pytest.mark.parametrize('end', ['Sniped', 'Cont'])
