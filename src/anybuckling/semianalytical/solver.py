@@ -3841,6 +3841,9 @@ def plate_mode_tuples(
     half-waves of the elastic factor) and, for plates wider than long
     (b > a), about 2 b/a transverse half-waves.  Slender plates get more
     half-waves in both directions, see ``SLENDER_PLATE_BASIS``.
+
+    The number of half-waves goes in steps, so the usage factor has small
+    steps where it changes: up to 0.08 % measured at b/t = 52.
     """
 
     longitudinal = tuple(config.longitudinal_modes)
@@ -7747,6 +7750,8 @@ class _SnipedPlate:
             )
         self.modes = [mode for mode in modes if mode.family == "local"]
         self.runtime: RitzRuntime | None = None
+        # End of the governing load path and yield ratio without in-plane loads, of the last capacity.
+        self.failure: tuple[str, float] = ("", 0.0)
 
     def stress(self, load: float) -> float:
         return _sniped_plate_stress(
@@ -7811,7 +7816,8 @@ class _SnipedPlate:
                 end if math.isfinite(end) else None,
             )
             if followed.kind in ("yield", "stability"):
-                lowest = min(lowest, followed.load)
+                if followed.load < lowest:
+                    lowest, self.failure = followed.load, (followed.kind, first)
             elif followed.kind == "non-convergence":
                 return None
         return lowest
@@ -9320,44 +9326,109 @@ def _with_sniped_plate_limit(
             [],
         )
     governs = capacity < before
-    stress = plate.stress(capacity)
     diagnostics = {
         **result.diagnostics,
         "sniped_plate": {
             "governs": governs,
             "capacity_factor": capacity if governs else None,
-            "axial_stress": stress,
+            "axial_stress": plate.stress(capacity),
             "elastic_factor": plate.loaded(capacity)[3] if config.include_solver_diagnostics else None,
             "bar_area": plate.bar_area,
             "transfer": plate.transfer,
         },
     }
     if governs:
-        strength = {
-            **result.diagnostics["buckling_strength"],
-            "ultimate_usage_factor": 1.0 / capacity,
-            "reported_ultimate_capacity_factor": capacity,
-        }
-        limits = dict(strength["component_capacity_factors"])
-        if "ultimate_capacity" in limits:
-            limits["ultimate_capacity"] = capacity
-            control, value = min(limits.items(), key=lambda item: float(item[1]))
-            strength.update(
-                component_capacity_factors=limits,
-                controlling_limit=control,
-                capacity_factor=value,
-                usage_factor=1.0 / max(value, EPS),
-            )
-        diagnostics.update(collapse_state="sniped-plate", capacity_factor=capacity, buckling_strength=strength)
+        diagnostics, buckling_capacity = _sniped_plate_diagnostics(diagnostics, plate, capacity)
         result = replace(
             result,
-            ultimate_usage_factor=strength["ultimate_usage_factor"],
-            buckling_usage_factor=strength["usage_factor"],
+            ultimate_usage_factor=1.0 / capacity,
+            buckling_usage_factor=1.0 / max(buckling_capacity, EPS),
         )
     result = replace(result, diagnostics=diagnostics)
-    if not config.check_mode_convergence:
+    if not governs and not config.check_mode_convergence:
         return result
     return _attach_reliability(result, panel, config, "S3", solve_s3_panel, [])
+
+
+def _sniped_plate_diagnostics(
+    diagnostics: Mapping[str, Any], plate: _SnipedPlate, capacity: float
+) -> tuple[dict[str, Any], float]:
+    """Return the diagnostics of a sniped panel that its plate limits, and the capacity of the buckling strength.
+
+    What belongs to the load path of the stiffened panel, which the plate ends
+    earlier, moves to ``stiffened_panel_path``.  The reasons for a lower
+    confidence are those of the panel and of this limit.
+    """
+
+    config, limit = plate.config, plate.limit
+    kind, preload = plate.failure
+    names = (
+        "collapse_state",
+        "capacity_factor",
+        "raw_capacity_factor",
+        "yield_capacity_factor",
+        "final_yield_utilization",
+        "continuation",
+        "continuation_stability_loss",
+        "confidence_downgrades",
+    )
+    pressure_dominated = _pressure_dominated_yield_limit(plate.panel, {"max": preload}, {}, config)
+    strength = dict(diagnostics["buckling_strength"])
+    limits = dict(strength["component_capacity_factors"])
+    excluded = dict(strength["excluded_component_capacity_factors"])
+    limits.pop("ultimate_capacity", None)
+    excluded.pop("ultimate_capacity", None)
+    included = config.include_pressure_dominated_yield_in_buckling_strength or not pressure_dominated
+    if included or not limits:
+        limits = {"ultimate_capacity": capacity, **limits}
+    if not included:
+        excluded["ultimate_capacity"] = "pressure-dominated-fixed-preload-yield"
+    control, value = min(limits.items(), key=lambda item: float(item[1]))
+    strength.update(
+        component_capacity_factors=limits,
+        excluded_component_capacity_factors=excluded,
+        controlling_limit=control,
+        capacity_factor=value,
+        usage_factor=1.0 / max(value, EPS),
+        ultimate_usage_factor=1.0 / capacity,
+        raw_ultimate_usage_factor=1.0 / capacity,
+        raw_ultimate_capacity_factor=capacity,
+        reported_ultimate_capacity_factor=capacity,
+        pressure_dominated_yield_limit=pressure_dominated,
+        ultimate_included=included,
+        notes=strength["notes"] if not included else [],
+    )
+    downgrades = _slender_plate_downgrades(plate.panel)
+    cap = strength["global_column_elastic_cap"]
+    if cap is not None:
+        strength["global_column_elastic_cap"] = cap = {**cap, "applied": False}
+        if capacity >= GLOBAL_CAP_PROXIMITY * float(cap["factor"]):
+            downgrades.append("ultimate-close-to-global-column-elastic-factor")
+    if kind == "stability":
+        downgrades.append("continuation-lost-stability")
+    changed = {
+        "collapse_state": "sniped-plate",
+        "capacity_factor": capacity,
+        "raw_capacity_factor": capacity,
+        "yield_capacity_factor": capacity,
+        "final_yield_utilization": {
+            "max": limit if kind == "yield" else None,
+            "plate": limit if kind == "yield" else None,
+            "stiffener": None,
+            "stiffener_induced": None,
+            "plate_induced": None,
+        },
+        "continuation": {"end": kind},
+        "continuation_stability_loss": None,
+        "global_column_elastic_cap": cap,
+        "buckling_strength": strength,
+        "confidence_downgrades": downgrades,
+    }
+    return {
+        **diagnostics,
+        **{name: item for name, item in changed.items() if name in diagnostics},
+        "stiffened_panel_path": {name: diagnostics[name] for name in names if name in diagnostics},
+    }, value
 
 
 def _solve_s3_path(

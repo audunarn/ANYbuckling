@@ -67,7 +67,11 @@ def test_slender_plate_is_not_below_the_finite_element_maximum_load(shape, loads
     (TEE_5555, dict(sx=80, sy=60, sy2=10, tau=-40), 0.577),
 ])
 def test_compact_plates_keep_their_usage_factor(shape, loads, before):
-    assert usage(sniped(shape, **loads)) == pytest.approx(before, rel=0.03)
+    panel = sniped(shape, **loads)
+    # Row 673 is 2.5 % above: the PULS factor A / A_plate = 2.24 on sy and tau is not from mechanics, and the plate
+    # check multiplies it into higher stresses.  Without it the value stays below the one before.
+    assert usage(panel) == pytest.approx(before, rel=0.02 if shape is not TEE_673 else 0.026)
+    assert usage(panel, sniped_stress_convention='mechanical') <= 1.02 * before
 
 
 @pytest.mark.parametrize('shape,first,middle', [(BULB_3037, 1.843, 1.782), (TEE_3503, 2.035, 1.92), (TEE_673, 1.965, 1.802)])
@@ -430,6 +434,35 @@ def test_inputs_too_large_to_calculate_with_are_refused():
             assert not result.valid and result.invalid_reason == 'non-finite-input'
     result = solve(replace(u3(1600, 800, 12, sx=100), axial_stress_1=1e155))
     assert not result.valid and result.invalid_reason == 'non-finite-input'
+
+
+def test_diagnostics_belong_to_the_governing_check():
+    result = solve(sniped(TEE_3503, sx=90, sy=10, tau=10))
+    info = result.diagnostics
+    capacity = 1 / result.ultimate_usage_factor
+    for name in ('capacity_factor', 'raw_capacity_factor', 'yield_capacity_factor'):
+        assert info[name] == pytest.approx(capacity, rel=1e-12)
+        assert info['stiffened_panel_path'][name] > 1.2 * capacity
+    assert info['buckling_strength']['raw_ultimate_usage_factor'] == pytest.approx(result.ultimate_usage_factor, rel=1e-12)
+    assert info['final_yield_utilization']['plate'] == info['final_yield_utilization']['max'] == pytest.approx(1)
+    assert info['final_yield_utilization']['stiffener'] is None
+    assert info['stiffened_panel_path']['collapse_state'] == 'major-yield'
+    # not governed by the plate: as before
+    other = solve(sniped(ANGLE_3039, sx=90, tau=10)).diagnostics
+    assert not other['sniped_plate']['governs'] and 'stiffened_panel_path' not in other
+
+
+@pytest.mark.parametrize('thickness,loads', [(11, dict(sx=150, p=0.06)), (12, dict(sx=100, tau=18)), (9, dict(sx=60, p=0.03))])
+@pytest.mark.parametrize('config', [dict(), dict(include_pressure_dominated_yield_in_buckling_strength=False),
+                                    dict(include_solver_diagnostics=False)])
+def test_confidence_is_that_of_the_final_result(thickness, loads, config):
+    length, spacing, _, stiffener, fy = TEE_NAN
+    panel = sniped((length, spacing, thickness, stiffener, fy), **loads)
+    result = solve(panel, **config)
+    assert result.valid and result.diagnostics['sniped_plate']['governs']
+    again = S._attach_reliability(result, panel, S.S3SolverConfig(**config), 'S3', S.solve_s3_panel, [])
+    assert (result.confidence, result.confidence_reasons) == (again.confidence, again.confidence_reasons)
+    assert result.buckling_usage_factor >= result.ultimate_usage_factor or result.confidence == 'low'
 
 
 def test_diagnostics_and_convergence_check_use_the_limit():
