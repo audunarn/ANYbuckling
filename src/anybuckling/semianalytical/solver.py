@@ -9211,7 +9211,7 @@ def _continuous_stiffener_yield_ratios(
     if not plastic:
         return result
     twists = {sign: tuple(map(float, warping[sides.index(sign)])) for sign in (1.0, -1.0) if _SIDE_NAMES[sign] in plastic}
-    return {**ratios(), "plastic_moments": plastic, "plastic_varying_stress": twists, "plate_ratio": plate_ratio}
+    return {**ratios(), "plastic_moments": plastic, "plastic_varying_stress": twists}
 
 
 _SIDE_NAMES = {1.0: "plate", -1.0: "stiffener"}
@@ -10230,7 +10230,7 @@ def _stiffener_yield_ratios(
     # Perry lateral-deformation moment (with its slenderness reduction)
     # carries the global bending in the SI/PI branches, while the cylindrical
     # response enters the limit states through the membrane field.
-    sniped, plastic_moments, lowest_ratio = None, {}, 0.0
+    sniped, plastic_moments = None, {}
     if panel.stiffener_boundary == "Sniped":
         sniped = _sniped_stiffener_yield_ratios(
             panel,
@@ -10260,9 +10260,6 @@ def _stiffener_yield_ratios(
         )
         plastic_moments = branches["plastic_moments"]
         if plastic_moments:
-            # The elastic moments decide up to the first: no step in the ratio along the load path.  The second is the
-            # floor of the move, which the twist of the moments that are left can miss a little.
-            lowest_ratio = max(elastic_up_to, branches["plate_ratio"])
             varying = {**(torsional_deformation["varying_stress"] or {}), **branches["plastic_varying_stress"]}
             torsional_deformation["varying_stress"] = varying
             # The twist of the moments that are left, not of the elastic ones.
@@ -10282,8 +10279,9 @@ def _stiffener_yield_ratios(
     si_ratio = si_stress["ratio"]
     pi_ratio = pi_stress["ratio"]
     largest_ratio = _largest_ratio(si_ratio, pi_ratio)
-    if largest_ratio < lowest_ratio:
-        largest_ratio = lowest_ratio
+    if plastic_moments and largest_ratio < elastic_up_to:
+        # The elastic moments decide up to here: no step in the ratio along the load path.
+        largest_ratio = elastic_up_to
     return {
         "max": largest_ratio,
         "stiffener_induced": si_ratio,
