@@ -94,17 +94,24 @@ def test_pressure_never_raises_the_factor_of_a_sniped_stiffener():
             assert all(b <= a * (1 + 1e-9) for a, b in zip(values, values[1:]))
 
 
-@pytest.mark.parametrize('stiffener', [('L-bulb', 630, 11.7, 49, 12), ('T-bar', 700, 10, 100, 12), ('Flatbar', 350, 12, 0, 0)])
-def test_uneven_transverse_stress_never_raises_the_factor_before_the_plate_buckles(stiffener):
-    '''The mode of the even stress is one possible mode, and it sees the mean.  Flange in compression under axial tension.'''
-    even = s3(4000, 600, 30, stiffener, fy=5000, sx=-100, sy=30, end='Sniped')
-    # long simply supported strip under transverse stress: pi^2 E / (12 (1 - nu^2)) (t / s)^2
-    strip = math.pi ** 2 * 210000 / (12 * (1 - NU ** 2)) * (30 / 600) ** 2
-    assert elastic(even) * 30 < strip
+@pytest.mark.parametrize('stiffener, sx', [(('L-bulb', 800, 9, 49, 12), 300), (('T-bar', 700, 10, 100, 12), 300), (('Flatbar', 500, 9, 0, 0), 20)])
+def test_uneven_transverse_stress_never_raises_the_factor_before_the_plate_buckles(stiffener, sx):
+    '''The mode of the even stress is one possible mode, and it sees the mean.'''
+    even = s3(4000, 600, 40, stiffener, fy=5000, sx=sx, sy=30, end='Sniped')
+    # long simply supported strip under transverse stress: pi^2 E / (12 (1 - nu^2)) (t / s)^2, and 4 times that along it
+    strip = math.pi ** 2 * 210000 / (12 * (1 - NU ** 2)) * (40 / 600) ** 2
+    assert elastic(even) * (30 + sx / 4) < strip
     values = [elastic(even)]
     for difference in (5, 10, 15):
         values.append(elastic(replace(even, transverse_stress_1=30.0 - difference, transverse_stress_2=30.0 + difference)))
     assert all(b <= a * (1 + 1e-9) for a, b in zip(values, values[1:])), values
+
+
+@pytest.mark.parametrize('stiffener', [('L-bulb', 630, 11.7, 49, 12), ('T-bar', 700, 10, 100, 12), ('Flatbar', 350, 12, 0, 0)])
+def test_axial_tension_at_the_plate_does_not_trip_a_sniped_stiffener(stiffener):
+    '''It bends the flange into compression, but the finite elements carried 1.22 times such a load (trip round 2, item 4).'''
+    for difference in (0, 5, 10, 15):
+        assert elastic(s3(4000, 600, 30, stiffener, fy=5000, sx=-100, sy=30 - difference, sy2=30 + difference, end='Sniped')) == math.inf
 
 
 # --- values that are not a number ----------------------------------------------------------------------------------
