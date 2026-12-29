@@ -3031,7 +3031,8 @@ def validate_u3_input(panel: U3PanelInput, config: S3SolverConfig) -> str | None
 
 
 def _pressure_generalized_force(panel: S3PanelInput, m: int, n: int, share: float) -> float:
-    if panel.pressure <= 0.0 or m % 2 == 0 or n % 2 == 0:
+    # A deflection from less than this is too small to start the load path from.
+    if panel.pressure <= EPS or m % 2 == 0 or n % 2 == 0:
         return 0.0
     return share * panel.pressure * 4.0 * panel.length * panel.width / (m * n * math.pi**2)
 
@@ -4611,6 +4612,10 @@ def _stiffener_column_factor(
         return None
     if not axial_resultant + transverse_resultant < math.inf:
         return math.nan
+    # A resultant this small is no load.  Each of the others has a candidate
+    # below at every half-wave count, however small it is.
+    axial_resultant = axial_resultant if axial_resultant > EPS else 0.0
+    transverse_resultant = transverse_resultant if transverse_resultant > EPS else 0.0
 
     cross_rigidity = stiffness.d12 + 2.0 * stiffness.d66
     best: float | None = None
@@ -4624,18 +4629,18 @@ def _stiffener_column_factor(
         load_1 = transverse_resultant
 
         candidates = []
-        if load_0 > EPS:
+        if load_0 > 0.0:
             candidates.append(bending_0 / load_0)
-        if load_1 > EPS:
+        if load_1 > 0.0:
             # Interior stationary point of the Rayleigh quotient in u = ky^2:
             # c2 e u^2 + 2 c2 d u + (c1 d - e c0) = 0.
             a_term = bending_2 * load_1
             b_term = 2.0 * bending_2 * load_0
             c_term = bending_1 * load_0 - load_1 * bending_0
             discriminant = b_term * b_term - 4.0 * a_term * c_term
-            if a_term > EPS and discriminant >= 0.0:
+            if a_term > 0.0 and discriminant >= 0.0:
                 root = (-b_term + math.sqrt(discriminant)) / (2.0 * a_term)
-                if root > EPS:
+                if root > 0.0:
                     candidates.append(
                         (bending_0 + bending_1 * root + bending_2 * root * root)
                         / (load_0 + load_1 * root)
@@ -6334,6 +6339,15 @@ def _flange_outstand_critical_stress(panel: S3PanelInput) -> float | None:
     )
 
 
+def _flange_outstand_limit(panel: S3PanelInput) -> float | None:
+    """Return :func:`_flange_outstand_critical_stress`; NaN if a flange has no positive finite one, None without a flange."""
+
+    if panel.stiffener_type == "Flatbar" or panel.flange_width <= 0.0 or panel.flange_thickness <= 0.0:
+        return None
+    stress = _flange_outstand_critical_stress(panel)
+    return stress if stress is not None and 0.0 < stress < math.inf else math.nan
+
+
 def _global_stiffened_strip_capacity_adjustment(
     panel: S3PanelInput,
     section: S3SectionProperties,
@@ -6549,7 +6563,7 @@ def elastic_buckling_factors(
                 "failure_family": "torsional-stiffener",
             }
         )
-    flange_critical_stress = _flange_outstand_critical_stress(panel)
+    flange_critical_stress = _flange_outstand_limit(panel)
     flange_stress = _elastic_flange_stress(panel, section, stiffener_section)
     if flange_critical_stress is not None and not (math.isfinite(flange_stress) and flange_stress <= EPS):
         factor_rows.append(
@@ -8484,7 +8498,7 @@ def _sniped_stiffener_yield_ratios(
             for bow in sorted({moments["bow_midspan"], -moments["bow_midspan"]})
         ]
     ).T[:, :, None]
-    flange_critical_stress = _flange_outstand_critical_stress(panel)
+    flange_critical_stress = _flange_outstand_limit(panel)
     inertia = max(stiffener_section.inertia_x, EPS)
     plate_yield = max(panel.yield_stress_plate, EPS)
     stiffener_yield = max(panel.yield_stress_stiffener, EPS)
@@ -9144,11 +9158,12 @@ def _continuous_stiffener_yield_ratios(
     # A flange in compression reaches its outstand buckling stress before yield
     # when c / t_f is large.  The stiffener has then lost its flange, so no
     # reserve is credited.
-    flange_critical_stress = _flange_outstand_critical_stress(panel)
+    flange_critical_stress = _flange_outstand_limit(panel)
     compression_limit = (
         stiffener_yield
         if flange_critical_stress is None
-        else max(min(stiffener_yield, flange_critical_stress), EPS)
+        # First in ``min``, so that a value that is not a number stays.
+        else min(flange_critical_stress, stiffener_yield)
     )
 
     def branch(checks: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray, float, float]]) -> dict[str, float]:
@@ -9749,8 +9764,11 @@ def _plate_section_ratio(
     carry ``D a (k^2 + l^2)^2 sin sin`` with every ``n``, not only with Poisson's
     ratio, and need no moment at the edges.  Twist that yields at the corner of
     a buckle passes load on to bending in its middle.  Every state in
-    equilibrium below yield counts (lower bound theorem), so ``n`` is the one
-    from 0 to 1 with the lowest ratio.
+    equilibrium below yield would count (lower bound theorem), so ``n`` is the
+    one from 0 to 1 with the lowest ratio.  It is an estimate and no proven
+    lower bound: Ilyushin's condition is itself an approximation (up to 0.3 %
+    above a stress block found) and is checked at the grid points only.  The
+    evidence is the comparison with shell models.
     """
 
     membrane = _plate_yield_ratio(panel, modes, amplitudes, load_factor, config, runtime)

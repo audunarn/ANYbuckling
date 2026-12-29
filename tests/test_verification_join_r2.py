@@ -365,3 +365,42 @@ def test_interval_that_stays_undecided_counts_as_a_zero(monkeypatch):
     assert model.factor(0.5, (1.0,), 1.0) is None
     monkeypatch.setattr(type(model), '_stays_positive', lambda self, low, high, sign, scale: not low <= 0.3 <= high)
     assert model.factor(0.5, (1.0,), 1.0)[0] == pytest.approx(0.3, abs=1e-8)
+
+
+# --- third review round: a load of almost nothing, and a flange without a buckling stress --------------------------
+
+TEE_300, FLAT_200 = ('T-bar', 300, 10, 120, 16), ('Flatbar', 200, 12, 0, 0)
+
+
+@pytest.mark.parametrize('end', ['Cont', 'Sniped'])
+@pytest.mark.parametrize('geometry', [(4000, 700, 16, TEE_300), (2000, 600, 12, FLAT_200)])
+@pytest.mark.parametrize('loads, names', [
+    (dict(tau=90), ('axial_stress',)), (dict(tau=90), ('transverse_stress_1', 'transverse_stress_2')),
+    (dict(sy=60), ('axial_stress',)), (dict(sx=120), ('transverse_stress_1', 'transverse_stress_2')),
+    (dict(sx=120), ('pressure',)), (dict(tau=90), ('pressure',)),
+])
+def test_a_load_of_almost_nothing_changes_nothing(end, geometry, loads, names):
+    """1e-9 MPa axial stress next to shear, and 1e-13 MPa pressure, refused the panel."""
+    panel = s3(*geometry, end=end, **loads)
+    expected = solve(panel)
+    assert expected.valid
+    for value in (1e-13, 1e-11, 1e-10, 1e-9, 1e-7):
+        found = solve(replace(panel, **{name: value for name in names}))
+        assert found.valid, (value, found.invalid_reason)
+        assert found.ultimate_usage_factor == pytest.approx(expected.ultimate_usage_factor, rel=2e-3)
+        assert found.elastic_buckling_usage_factor == pytest.approx(expected.elastic_buckling_usage_factor, rel=1e-6)
+
+
+@pytest.mark.parametrize('bad', [None, math.nan, -math.inf, -1.0, 0.0, math.inf])
+@pytest.mark.parametrize('shape', [
+    ((2500, 700, 14, ('Angle', 400, 10, 240, 10)), dict(sx=160, tau=20)),
+    ((4000, 700, 14, ('Angle', 400, 10, 240, 10)), dict(tau=100, p=0.1)),
+])
+def test_flange_without_a_buckling_stress_refuses_the_panel(monkeypatch, bad, shape):
+    """The check of the flange was left out: usage factor 0.78 for 1.47."""
+    for end in ('Cont', 'Sniped'):
+        panel = s3(*shape[0], end=end, **shape[1])
+        with monkeypatch.context() as patch:
+            assert solve(panel).valid
+            patch.setattr(S, '_flange_outstand_critical_stress', lambda panel: bad)
+            assert not solve(panel).valid
