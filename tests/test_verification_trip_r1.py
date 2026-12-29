@@ -103,6 +103,18 @@ def random_varying(r, **extra):
               sy2=r.choice([sy, r.uniform(-100, 40)]), tau=r.choice([0, r.uniform(0, 50)]), p=r.uniform(0.01, 0.15), **extra)
 
 
+def sniped_limit(panel):
+    '''Load factor up to which the two properties below hold for a sniped stiffener.
+
+    At the Euler load the moment of any pressure is infinite.  Beyond buckling of the plate, which carries 1 + A e^2 / I times the mean
+    stress, its restraint is zero, not negative, and may come back where the stress is smaller.
+    '''
+    whole = section(panel)
+    euler = math.pi ** 2 * E * whole.inertia / (whole.area * panel.length ** 2 * panel.axial_stress)
+    plate = solve(panel).diagnostics['buckling']['elastic_global_coupling']['local_reference_factor']
+    return min(0.99 * euler, plate / (1 + whole.area * whole.z ** 2 / whole.inertia))
+
+
 def test_varying_stress_only_lowers_the_factor_and_vanishes_smoothly():
     '''The mean stress with one half-wave number is one possible mode.  With a vanishing pressure or difference of the ends its factor and
     the usage factor come back.'''
@@ -111,10 +123,11 @@ def test_varying_stress_only_lowers_the_factor_and_vanishes_smoothly():
     for number in range(40):
         panel = random_varying(r, end='Cont' if number % 4 else 'Sniped')
         even = replace(panel, transverse_stress_1=panel.mean_transverse_stress, transverse_stress_2=panel.mean_transverse_stress, pressure=0.0)
-        assert factor(panel) <= factor(even) * (1 + 1e-9)
+        limit = math.inf if number % 4 else sniped_limit(even)
+        assert min(factor(panel), limit) <= factor(even) * (1 + 1e-9)
         lowered += factor(panel) < 0.98 * factor(even)
         almost = replace(even, transverse_stress_1=even.transverse_stress_1 + 1e-7, pressure=1e-9)
-        assert factor(almost) == pytest.approx(factor(even), rel=1e-6)
+        assert min(factor(almost), limit) == pytest.approx(min(factor(even), limit), rel=1e-6)
         if number < 8:
             assert solve(almost).ultimate_usage_factor == pytest.approx(solve(even).ultimate_usage_factor, rel=1e-4)
         turned = replace(panel, transverse_stress_1=panel.transverse_stress_2, transverse_stress_2=panel.transverse_stress_1)

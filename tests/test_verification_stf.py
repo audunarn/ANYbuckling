@@ -310,9 +310,16 @@ def test_elastic_flange_buckling_of_a_sniped_stiffener(sy):
 
 
 def test_tripping_of_a_sniped_stiffener_gets_no_relief_from_transverse_compression():
-    '''The mean stress of the stiffener falls, its flange stress rises.'''
+    '''The mean stress of the stiffener falls, its flange stress rises.
+
+    Without transverse stress the moment of the axial force has taken the flange out of compression: no tripping.
+    '''
     panel = s3(3000, 700, 20, ('T-bar', 350, 9, 150, 14), sx=100, end='Sniped')
-    factor = lambda sy: solve(replace(panel, transverse_stress_1=sy, transverse_stress_2=sy)).diagnostics['buckling'][
-        'stiffener_torsional']['factor']
+
+    def factor(sy):
+        found = solve(replace(panel, transverse_stress_1=sy, transverse_stress_2=sy)).diagnostics['buckling'][
+            'stiffener_torsional']
+        return math.inf if found is None else found['factor']
+
     assert factor(100) < factor(0)
     assert factor(-100) < factor(0)

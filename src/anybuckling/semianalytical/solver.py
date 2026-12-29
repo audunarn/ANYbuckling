@@ -424,7 +424,8 @@ class S3SolverConfig:
     auto_mode_count: bool = True
     # Sniped stiffeners: "puls" multiplies the transverse and shear stress by
     # A / A_plate in the ultimate capacity, as PULS does; "mechanical" uses the
-    # applied stresses.  See ``_ultimate_load_panel``.
+    # applied stresses.  See ``_ultimate_load_panel``.  The check of the plate
+    # between the stiffeners always uses the applied stresses.
     sniped_stress_convention: str = "puls"
     # Continuous stiffeners, lateral pressure: "both" checks either side in
     # every span; "panel" uses ``pressure_side`` of the panel, as for sniped
@@ -10070,11 +10071,16 @@ def _with_sniped_plate_limit(
     section.  In a sniped panel the plate carries more, at the frame and over
     the whole span (:func:`_sniped_plate_stress`), and a slender plate buckles
     under it.  A panel for which the limit cannot be found is refused.
+
+    This check has the applied transverse and shear stress, also with the
+    convention "puls": it has the axial stress that the plate really carries,
+    and the factor total area / plate area has no mechanical derivation
+    (:func:`_ultimate_load_panel`).
     """
 
-    loaded, section, column_force = shared["sniped"]
+    loaded, section, column_force, modes = shared["sniped"]
     before = 1.0 / max(float(result.ultimate_usage_factor), EPS)
-    plate = _SnipedPlate(loaded, section, shared["runtime"].modes, column_force, config)
+    plate = _SnipedPlate(loaded, section, modes, column_force, config)
     capacity = _sniped_plate_capacity(plate, before, shared["runtime"])
     if capacity is None:
         return _attach_reliability(
@@ -10382,7 +10388,22 @@ def _solve_s3_path(
         else math.inf
     )
     if panel.stiffener_boundary == "Sniped":
-        shared["sniped"] = (panel, section, column_force)
+        shared["sniped"] = (panel, section, column_force, shared["runtime"].modes)
+        if panel is not applied_panel:
+            # The check of the plate alone has the applied stresses, see _with_sniped_plate_limit.
+            shared["sniped"] = (
+                applied_panel,
+                section,
+                _sniped_column_force(
+                    applied_panel,
+                    section,
+                    stiffener_section,
+                    _optional_float(applied_buckling["elastic_global_coupling"]["local_reference_factor"]),
+                )
+                if math.isfinite(column_force)
+                else column_force,
+                build_ritz_modes(applied_panel, section, config, plate_imperfection=()),
+            )
     s3_major_yield_limit = _s3_major_yield_utilization_limit(config)
     path_reference = _path_reference(
         panel, _optional_float(buckling["elastic_global_coupling"]["local_reference_factor"]), config
@@ -10560,7 +10581,8 @@ def _solve_s3_path(
         }
         notes.append(
             "sniped stiffener, PULS convention: transverse and shear stress are multiplied by total area / "
-            f"plate area = {inplane_stress_factor:.4g} in the ultimate capacity (no mechanical derivation)"
+            f"plate area = {inplane_stress_factor:.4g} in the ultimate capacity (no mechanical derivation), "
+            "but not in the check of the plate between the stiffeners"
             if config.sniped_stress_convention == "puls"
             else "sniped stiffener, mechanical convention: transverse and shear stress as applied"
         )

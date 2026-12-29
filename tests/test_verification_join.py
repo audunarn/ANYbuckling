@@ -94,6 +94,19 @@ def test_pressure_never_raises_the_factor_of_a_sniped_stiffener():
             assert all(b <= a * (1 + 1e-9) for a, b in zip(values, values[1:]))
 
 
+@pytest.mark.parametrize('stiffener', [('L-bulb', 630, 11.7, 49, 12), ('T-bar', 700, 10, 100, 12), ('Flatbar', 350, 12, 0, 0)])
+def test_uneven_transverse_stress_never_raises_the_factor_before_the_plate_buckles(stiffener):
+    '''The mode of the even stress is one possible mode, and it sees the mean.  Flange in compression under axial tension.'''
+    even = s3(4000, 600, 30, stiffener, fy=5000, sx=-100, sy=30, end='Sniped')
+    # long simply supported strip under transverse stress: pi^2 E / (12 (1 - nu^2)) (t / s)^2
+    strip = math.pi ** 2 * 210000 / (12 * (1 - NU ** 2)) * (30 / 600) ** 2
+    assert elastic(even) * 30 < strip
+    values = [elastic(even)]
+    for difference in (5, 10, 15):
+        values.append(elastic(replace(even, transverse_stress_1=30.0 - difference, transverse_stress_2=30.0 + difference)))
+    assert all(b <= a * (1 + 1e-9) for a, b in zip(values, values[1:])), values
+
+
 # --- values that are not a number ----------------------------------------------------------------------------------
 
 def spoil(value):
@@ -144,3 +157,24 @@ def test_design_usage_of_tripping_that_is_not_a_number_is_refused(monkeypatch):
     assert S._design_yield_usage([('end', panel)], config, 0.87, (0.5, 0.5)) is not None
     monkeypatch.setattr(S, '_design_tripping_usage', lambda *_: math.nan)
     assert S._design_yield_usage([('end', panel)], config, 0.87, (0.5, 0.5)) is None
+
+
+# --- transverse and shear stress in the check of the plate ---------------------------------------------------------
+
+@pytest.mark.parametrize('stiffener, shape, loads, finite_elements', [
+    # one direction alone, then row 3503 with its finite element value
+    (('T-bar', 665, 12, 160, 40), (2400, 870, 12, 315), dict(sx=90, sy=10), None),
+    (('T-bar', 665, 12, 160, 40), (2400, 870, 12, 315), dict(sx=90, tau=30), None),
+    (('T-bar', 665, 12, 160, 40), (2400, 870, 12, 315), dict(sx=90, sy=10, tau=10), 0.921),
+])
+def test_plate_check_has_the_applied_stresses(stiffener, shape, loads, finite_elements):
+    '''The factor A / A_plate (here 2.4) on the transverse and shear stress belongs to the check of the stiffened panel only.'''
+    length, spacing, plate, fy = shape
+    panel = s3(length, spacing, plate, stiffener, fy=fy, end='Sniped', **loads)
+    puls, mechanical = (solve(panel, sniped_stress_convention=name) for name in ('puls', 'mechanical'))
+    assert puls.diagnostics['sniped_plate']['governs'] and mechanical.diagnostics['sniped_plate']['governs']
+    assert puls.ultimate_usage_factor == pytest.approx(mechanical.ultimate_usage_factor, rel=2e-4)
+    path = [result.diagnostics['stiffened_panel_path']['capacity_factor'] for result in (puls, mechanical)]
+    assert abs(path[0] / path[1] - 1) > 0.01
+    if finite_elements:
+        assert 0.95 * finite_elements <= puls.ultimate_usage_factor <= 1.10 * finite_elements

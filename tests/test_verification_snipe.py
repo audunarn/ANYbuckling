@@ -90,9 +90,7 @@ def test_effects_left_out_do_not_make_the_result_unsafe(shape, stiffener_yield, 
 ])
 def test_compact_plates_keep_their_usage_factor(shape, loads, before):
     panel = sniped(shape, **loads)
-    # Row 673 is 2.5 % above: the PULS factor A / A_plate = 2.24 on sy and tau is not from mechanics, and the plate
-    # check multiplies it into higher stresses.  Without it the value stays below the one before.
-    assert usage(panel) == pytest.approx(before, rel=0.02 if shape is not TEE_673 else 0.026)
+    assert usage(panel) == pytest.approx(before, rel=0.02)
     assert usage(panel, sniped_stress_convention='mechanical') <= 1.02 * before
 
 
