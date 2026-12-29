@@ -194,12 +194,12 @@ def test_warping_stress_of_the_coupled_half_waves(stiffener):
     crest = share * twist * (waves * math.pi / 3000) ** 2 / (critical / 100 - 1)
     distance = np.minimum(x, 1 - x)
     shapes = np.where(np.outer(waves, distance) < 0.5, np.sin(np.outer(waves, distance) * math.pi), 1)
-    assert model.warping_stress(1.0, 0.0, (0.0,), 1.0, twist) == pytest.approx((crest[:, None] * shapes).max(axis=0), rel=0.05)
+    assert model.warping_stress(1.0, 0.0, (0.0,), 1.0, twist)[0.0] == pytest.approx((crest[:, None] * shapes).max(axis=0), rel=0.05)
 
     panel = replace(panel, pressure=0.05, transverse_stress_2=-60.0)
     model = S._CoupledTripping(panel)
     limit = min(model.factor(50.0, (sign,), 1.0)[0] for sign in (1.0, 0.0))
-    near = [model.warping_stress(limit * (1 - gap), 0.0, (1.0, 0.0), 1.0, twist).max() * gap for gap in (1e-2, 1e-3)]
+    near = [model.warping_stress(limit * (1 - gap), 0.0, (1.0, 0.0), 1.0, twist)[1.0].max() * gap for gap in (1e-2, 1e-3)]
     assert near[0] == pytest.approx(near[1], rel=0.04) and near[0] > 0
     assert model.warping_stress(limit * 1.001, 0.0, (1.0, 0.0), 1.0, twist) is None
 
@@ -214,3 +214,15 @@ def test_usage_factor_is_continuous(seed):
     name = r.choice(['stiffener_height', 'web_thickness', 'plate_thickness', 'length', 'stiffener_spacing', 'axial_stress', 'pressure'])
     usage = np.array([solve(replace(panel, **{name: getattr(panel, name) * (1 + 0.03 * i / 40)})).ultimate_usage_factor for i in range(41)])
     assert np.max(np.abs(usage[1:-1] / (usage[:-2] + usage[2:]) * 2 - 1)) < 0.003
+
+
+def test_twist_of_a_pressure_direction_acts_with_its_own_moment():
+    '''Pressure on the plate side makes the flange twist more than on the stiffener side, where it is in tension at the frames.  The
+    stress of the one may not be added to the moment of the other: the usage by hand of either direction, continuous_usage, is 1.'''
+    from test_verification_stf import continuous_usage
+    panel = s3(4000, 570, 10, ('T-bar', 500, 12, 120, 25), sx=30, sy=20, tau=-20, p=0.4)
+    result = S.solve_s3_panel(panel)
+    twist = result.diagnostics['final_yield_utilization']['torsional_deformation']['varying_stress']
+    assert set(twist) == {1.0, -1.0}
+    assert max(twist[1.0]) > 1.5 * max(twist[-1.0])
+    assert continuous_usage(panel, result)[0] == pytest.approx(1, abs=0.004)

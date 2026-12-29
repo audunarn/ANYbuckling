@@ -57,7 +57,8 @@ def continuous_usage(panel, result):
     shed = state['effective_axial_stress']['membrane_shed_stress']
     stiffener = load * panel.axial_stress + shed - NU * transverse * sec_.plate / sec_.area
     plate = stiffener + NU * transverse
-    pressure = np.abs(panel.pressure * panel.stiffener_spacing * panel.length ** 2 / 12 * shape)
+    moment = panel.pressure * panel.stiffener_spacing * panel.length ** 2 / 12 * shape
+    pressure = np.abs(moment)
     bow = state['lateral_deformation_moment']['moment'] * np.sin(math.pi * x)
     # warping stress of the tripping imperfection: sin(m pi x / L), the envelope between the outer crests, largest of all m; and the
     # one of the coupled half-waves (test_verification_trip.py and test_verification_trip_r1.py check their size)
@@ -65,12 +66,14 @@ def continuous_usage(panel, result):
     warping = np.zeros_like(x)
     for m, crest in enumerate(torsion['wave_stresses'], 1):
         warping = np.maximum(warping, crest * np.sin(math.pi * np.minimum(np.minimum(x, 1 - x) * m, 0.5)))
-    if torsion['varying_stress'] is not None:
-        warping = np.maximum(warping, np.interp(x, np.linspace(0, 1, 41), torsion['varying_stress']))
+    # the coupled half-waves belong to one direction of the pressure (1: plate side, compresses the flange at the frames; 0: absent)
+    twist = {sign: np.maximum(warping, np.interp(x, np.linspace(0, 1, 41), (torsion['varying_stress'] or {}).get(sign, 0 * np.linspace(0, 1, 41))))
+             for sign in (1.0, -1.0, 0.0)}
     fys, fyp = panel.yield_stress_stiffener, panel.yield_stress_plate
     usage = {}
-    for name, moments in (('support', pressure), ('any', pressure + bow)):
-        usage[name] = max((np.abs(stiffener) + moments * sec_.top / sec_.inertia + warping).max() / fys,
+    for name, moments, more in (('support', pressure, 0 * bow), ('any', pressure + bow, bow)):
+        usage[name] = max(max((np.abs(stiffener - sign * moment * sec_.top / sec_.inertia) + more * sec_.top / sec_.inertia + twist[sign]).max() / fys
+                              for sign in twist),
                           (np.abs(stiffener) + moments * abs(sec_.z - panel.plate_thickness / 2) / sec_.inertia).max() / fys,
                           (np.abs(plate) + moments * sec_.bottom / sec_.inertia).max() / fyp)
     return usage['any'], usage

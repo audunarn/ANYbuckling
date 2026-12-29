@@ -5813,8 +5813,11 @@ class _CoupledTripping:
         pressure_signs: Sequence[float],
         scale: float,
         amplitudes: np.ndarray,
-    ) -> np.ndarray | None:
+    ) -> dict[float, np.ndarray] | None:
         """Return the envelope of the warping stress at ``_CONTINUOUS_STATIONS``; None when the stiffener has tripped.
+
+        One envelope for every direction of the pressure: the twist grows with
+        the moment of that direction and may only be added to that moment.
 
         ``amplitudes`` are the initial sideways movements of the flange times
         ``E`` and the distance of its edge.  Each half-wave number is imperfect
@@ -5823,8 +5826,9 @@ class _CoupledTripping:
         :func:`_tripping_stress_shape`.
         """
 
-        largest = np.zeros(len(_CONTINUOUS_STATIONS))
+        result = {}
         for sign in pressure_signs:
+            largest = np.zeros(len(_CONTINUOUS_STATIONS))
             for (stiffness, work, restraint), (_, shapes) in zip(self.matrices(load_factor, shed_stress, sign), self.cases):
                 try:
                     np.linalg.cholesky(scale * stiffness - work)
@@ -5834,7 +5838,8 @@ class _CoupledTripping:
                 response = np.linalg.solve(scale * stiffness - work, work * initial).T
                 sine, cosine = response @ self.curvature
                 largest = np.maximum(largest, np.max(np.sqrt(sine**2 + cosine**2) * self.crests, axis=0))
-        return largest
+            result[sign] = largest
+        return result
 
 
 @lru_cache(maxsize=32)
@@ -7990,14 +7995,14 @@ def _sniped_stiffener_yield_ratios(
     end_axial_stress = load_factor * panel.axial_stress * gross_section.area / max(stiffener_section.area, EPS)
     # One row per combination: membrane stress shed by the plate field (never
     # credited as a relief), pressure moment and bow, all at midspan.
-    pressure_moments = {0.0} | {
-        sign * moments["pressure_midspan"] for sign in PRESSURE_SIDE_SIGNS[panel.pressure_side]
+    pressure_moments = {(0.0, 0.0)} | {
+        (sign * moments["pressure_midspan"], sign) for sign in PRESSURE_SIDE_SIGNS[panel.pressure_side]
     }
-    shed, pressure_moment, bow_moment = np.asarray(
+    shed, pressure_moment, bow_moment, pressure_signs = np.asarray(
         [
-            (shed, pressure, bow)
+            (shed, pressure, bow, sign)
             for shed in sorted({0.0, effective_axial_stress - end_axial_stress})
-            for pressure in sorted(pressure_moments)
+            for pressure, sign in sorted(pressure_moments)
             for bow in sorted({moments["bow_midspan"], -moments["bow_midspan"]})
         ]
     ).T[:, :, None]
@@ -8027,7 +8032,10 @@ def _sniped_stiffener_yield_ratios(
             moment = moment + end_difference * _beam_column_end_difference_shape(moments["parameter"], x)
         axial = end_axial_stress + shed * half_wave + stiffener_share * transverse
         # The torsional stress has opposite signs at the two flange edges.
+        # The twist of a pressure direction goes with the moment of that direction only.
         warping = _tripping_stress_envelope(torsional, x)
+        for sign in PRESSURE_SIDE_SIGNS[panel.pressure_side]:
+            warping = np.where(pressure_signs == sign, _tripping_stress_envelope(torsional, x, sign), warping)
         edge = axial - moment / max(stiffener_section.top_section_modulus, EPS)
         outer = axial + moment / max(stiffener_section.attached_plate_section_modulus, EPS)
         root = axial + moment * (moments["eccentricity"] - 0.5 * panel.plate_thickness) / inertia
@@ -8204,9 +8212,10 @@ def _continuous_stiffener_yield_ratios(
       (:func:`_tripping_stress_envelope`).
 
     The pressure may act on either side or be absent in the span considered,
-    and the bow has both directions.  The moments therefore add with either
-    sign.  With ``pressure_side`` "plate" or "stiffener" the pressure acts on
-    that side or is absent.  Checked are the free edge and the root of
+    and the bow has both directions.  Each direction of the pressure goes with
+    its own moment and the twist that this moment causes.  With
+    ``pressure_side`` "plate" or "stiffener" the pressure acts on that side or
+    is absent.  Checked are the free edge and the root of
     the stiffener and the outer surface of the plate; axial stresses of
     :func:`_transverse_strain_shares`.
     """
@@ -8224,20 +8233,18 @@ def _continuous_stiffener_yield_ratios(
     # An infinite bow (load beyond the global elastic factor) is infinite at every section.
     bow = bow_moment * np.sin(math.pi * x) if math.isfinite(bow_moment) else np.full(len(x), math.inf)
     # Moments that compress the flange are positive.
-    moments = (bow, -bow)
+    warping = _tripping_stress_envelope(torsional, x)
+    cases = [(bow, warping), (-bow, warping)]
     if pressure_moment > 0.0:
         ratio = load_factor * panel.axial_stress * gross_section.area / max(column_force, EPS)
         parameter = math.copysign(0.5 * math.pi * math.sqrt(abs(ratio)), ratio)
         # Beyond the column load there is no equilibrium: the bow is infinite there.
         shape = _clamped_beam_column_shape(min(parameter, 0.5 * math.pi), x)
-        if pressure_side == "both":
-            largest_moment = bow + pressure_moment * np.abs(shape)
-            moments = (largest_moment, -largest_moment)
-        else:
+        for side in PRESSURE_SIDE_SIGNS[pressure_side]:
             # Pressure on the plate side compresses the flange at the frames.
-            signed = pressure_moment * shape * (-1.0 if pressure_side == "plate" else 1.0)
-            moments = (signed + bow, signed - bow, bow, -bow)
-    warping = _tripping_stress_envelope(torsional, x)
+            signed = -side * pressure_moment * shape
+            warping = _tripping_stress_envelope(torsional, x, side)
+            cases += [(signed + bow, warping), (signed - bow, warping)]
     top_modulus = max(stiffener_section.top_section_modulus, EPS)
     plate_modulus = max(stiffener_section.attached_plate_section_modulus, EPS)
     # Positive where the root is on the plate side of the centroid.
@@ -8272,7 +8279,7 @@ def _continuous_stiffener_yield_ratios(
 
     stiffener_checks, plate_checks = [], []
     for sign, edge_limit in ((1.0, compression_limit), (-1.0, stiffener_yield)):
-        for moment in moments:
+        for moment, warping in cases:
             along = sign * moment
             stiffener_checks.append((axial, along / top_modulus + warping, moment, sign, edge_limit))
             stiffener_checks.append((axial, -along * root_distance / inertia, moment, sign, stiffener_yield))
@@ -8342,8 +8349,8 @@ def _stiffener_torsional_deformation_stress(
     waves that is the web, and the flange has only its share of it.
 
     With ``load_factor`` the stresses that vary along the span are added,
-    ``varying_stress`` from :meth:`_CoupledTripping.warping_stress` with the
-    plate at this load; ``shed_stress`` is the compression that the buckled
+    ``varying_stress`` from :meth:`_CoupledTripping.warping_stress` for every
+    direction of the pressure, with the plate at this load; ``shed_stress`` is the compression that the buckled
     plate has shed into the stiffener.  ``tripped`` tells that no equilibrium
     is left.
     """
@@ -8408,12 +8415,19 @@ def _stiffener_torsional_deformation_stress(
         if varying is None:
             result.update(stress=math.inf, tripped=True)
         else:
-            result.update(stress=max(result["stress"], float(np.max(varying))), varying_stress=tuple(varying.tolist()))
+            result.update(
+                stress=max([result["stress"], *(float(np.max(values)) for values in varying.values())]),
+                varying_stress={sign: tuple(values.tolist()) for sign, values in varying.items()},
+            )
     return result
 
 
-def _tripping_stress_envelope(torsional: Mapping[str, Any], x: np.ndarray) -> np.ndarray:
-    """Return the largest warping stress of tripping at x / L, see :func:`_stiffener_torsional_deformation_stress`."""
+def _tripping_stress_envelope(torsional: Mapping[str, Any], x: np.ndarray, pressure_sign: float = 0.0) -> np.ndarray:
+    """Return the largest warping stress of tripping at x / L, see :func:`_stiffener_torsional_deformation_stress`.
+
+    ``pressure_sign`` is the direction of the pressure whose moment acts together with it: 1 plate side, -1
+    stiffener side, 0 absent.
+    """
 
     stress = np.zeros(np.shape(x))
     crests = np.asarray(torsional["wave_stresses"])
@@ -8423,8 +8437,9 @@ def _tripping_stress_envelope(torsional: Mapping[str, Any], x: np.ndarray) -> np
         waves = np.flatnonzero(crests >= np.maximum.accumulate(crests[::-1])[::-1]) + 1
         for half_waves in waves:
             stress = np.maximum(stress, crests[half_waves - 1] * _tripping_stress_shape(half_waves, x))
-    if torsional["varying_stress"] is not None:
-        stress = np.maximum(stress, np.interp(x, _CONTINUOUS_STATIONS, torsional["varying_stress"]))
+    varying = (torsional["varying_stress"] or {}).get(pressure_sign)
+    if varying is not None:
+        stress = np.maximum(stress, np.interp(x, _CONTINUOUS_STATIONS, varying))
     return stress
 
 
