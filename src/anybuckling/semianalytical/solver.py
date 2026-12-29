@@ -439,12 +439,12 @@ class S3SolverConfig:
     # Set it to False to use exactly the configured mode tuples (faster, but
     # the ultimate is then not converged for a/b > 1).
     auto_mode_count: bool = True
-    # Sniped stiffeners: "puls" multiplies the transverse and shear stress by
-    # A / A_plate in the ultimate capacity, as PULS does; "mechanical" uses the
-    # applied stresses.  See ``_ultimate_load_panel``.  The check of the plate
+    # Sniped stiffeners: "mechanical" uses the applied stresses; "puls" multiplies
+    # the transverse and shear stress by A / A_plate in the ultimate capacity, as
+    # PULS does.  See ``_ultimate_load_panel``.  The check of the plate
     # between the stiffeners always uses the applied stresses; with
     # "mechanical" it counts the bending of the buckles as well.
-    sniped_stress_convention: str = "puls"
+    sniped_stress_convention: str = "mechanical"
     # Continuous stiffeners, lateral pressure: "both" checks either side in
     # every span; "panel" uses ``pressure_side`` of the panel, as for sniped
     # stiffeners (the pressure may still be absent from the span).
@@ -3032,7 +3032,8 @@ def validate_u3_input(panel: U3PanelInput, config: S3SolverConfig) -> str | None
 
 # MPa.  The deflection from less is lost in the round-off of the membrane forces of
 # the imperfection, and the equilibrium at the pressure alone did not converge: found
-# up to 1.1e-11 in 120 random panels.  It is left out of the Ritz equations only.
+# up to 1.1e-11 in 120 random panels.  It is left out of the Ritz equations and of the
+# imperfections, which with it could leave the load path without a next step.
 NEGLIGIBLE_PRESSURE = 1.0e-9
 
 
@@ -3826,7 +3827,7 @@ def _equivalent_deflections(panel: S3PanelInput | U3PanelInput, modes: Sequence[
             continue
         mirrored = np.where(((m + 1) * mirror_x + (n + 1) * mirror_y * (n > 0)) % 2 == 0, 1.0, -1.0)
         for reversal in (1.0, -1.0):
-            if panel.pressure > 0.0 and reversal < 0.0:
+            if panel.pressure > NEGLIGIBLE_PRESSURE and reversal < 0.0:
                 continue
             if np.all(reversal * mirrored[bows] == 1.0):
                 signs.append(reversal * mirrored)
@@ -3844,7 +3845,7 @@ def _local_pressure_imperfection(panel: S3PanelInput) -> float:
     stiffener lines.
     """
 
-    if panel.pressure <= 0.0:
+    if panel.pressure <= NEGLIGIBLE_PRESSURE:
         return 0.0
     return panel.pressure * panel.width**4 / (
         384.0 * _plate_bending_rigidity(panel)
@@ -7216,6 +7217,8 @@ PATH_SOFT_EIGENVALUE = 1.0
 # The Newton tolerance is relative to the largest term of all equations.  Steps along the arc are taken where one
 # direction is soft; it needs a smaller residual for the same accuracy.
 ARC_TOLERANCE_FACTOR = 1.0e-4
+# Round-off of the membrane forces, relative to the terms that cancel.
+MEMBRANE_ROUND_OFF = 1.0e-15
 # Smallest arc length relative to the size of the state.
 PATH_MIN_ARC = 1.0e-7
 PATH_MAX_STEPS = 3000
@@ -7365,6 +7368,18 @@ class _LoadPath:
         self.geometric = runtime.geometric * self.size[:, None] * self.size[None, :]
         self.offset = runtime.imperfection / self.size
         self.pressure = runtime.pressure * self.size
+        # The membrane forces of the imperfection alone cancel; what is left of them is
+        # round-off.  Terms so small that the tolerance is below that cannot be balanced better.
+        # The floor is set for steps along the arc; at a fixed load, where the tolerance is
+        # larger, it accepts 1e-11 of the cancelling terms.
+        self.smallest_magnitude = 0.0
+        field = runtime.membrane
+        if field is not None:
+            initial = np.asarray(runtime.imperfection, dtype=float)
+            gradients = _coupling_gradients(field, initial)
+            force = 2.0 * self.size * (_energy_product(field, gradients @ initial) @ gradients)
+            round_off = MEMBRANE_ROUND_OFF * float(np.abs(force).max())
+            self.smallest_magnitude = round_off / (config.newton_tolerance * ARC_TOLERANCE_FACTOR)
 
     def amplitudes(self, state: _PathState) -> np.ndarray:
         return state.y * self.size
@@ -7409,6 +7424,7 @@ class _LoadPath:
             float(np.abs(force).max()),
             abs(load) * float(np.abs(drive).max()),
             float(np.abs(self.pressure).max()),
+            self.smallest_magnitude,
         )
         if tangent is not None:
             tangent = tangent - load * self.geometric
@@ -12992,7 +13008,7 @@ def benchmark_csv(
     target_uf_min: float | None = None,
     target_uf_max: float | None = None,
 ) -> BenchmarkReport:
-    config = config or S3SolverConfig()
+    config = config or _puls_comparison_config()
     if fixture:
         sample_method = CSV_SAMPLE_METHOD_STRATIFIED
         sample_size = DEFAULT_CSV_FIXTURE_SAMPLE_SIZE if sample_size is None else sample_size
@@ -13036,12 +13052,18 @@ def benchmark_csv(
     )
 
 
+def _puls_comparison_config(**settings: Any) -> S3SolverConfig:
+    """Return the config of comparisons with PULS results: the default, with the PULS stresses of sniped stiffeners."""
+
+    return S3SolverConfig(sniped_stress_convention="puls", **settings)
+
+
 def benchmark_ship_section(
     path: str | Path,
     config: S3SolverConfig | None = None,
     limit: int | None = None,
 ) -> BenchmarkReport:
-    return _benchmark_rows(iter_ship_section_rows(path, limit=limit), config or S3SolverConfig())
+    return _benchmark_rows(iter_ship_section_rows(path, limit=limit), config or _puls_comparison_config())
 
 
 def benchmark_ship_sections(
@@ -13049,7 +13071,7 @@ def benchmark_ship_sections(
     config: S3SolverConfig | None = None,
     limit: int | None = None,
 ) -> BenchmarkReport:
-    return _benchmark_rows(iter_ship_section_file_rows(paths, limit=limit), config or S3SolverConfig())
+    return _benchmark_rows(iter_ship_section_file_rows(paths, limit=limit), config or _puls_comparison_config())
 
 
 def benchmark_u3_ship_section(
@@ -13366,7 +13388,7 @@ def write_ship_section_comparison_csv(
 ) -> Path:
     """Write row-level S3/PULS comparison for ANYstructure section exports."""
 
-    config = config or S3SolverConfig()
+    config = config or _puls_comparison_config()
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     intermediate_fieldnames = [
@@ -14049,7 +14071,7 @@ def run_verification_suite(
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     baseline = _load_baseline(baseline_path)
-    config = S3SolverConfig(check_mode_convergence=check_mode_convergence)
+    config = _puls_comparison_config(check_mode_convergence=check_mode_convergence)
     reports: dict[str, BenchmarkReport] = {}
 
     reports["s3_ship_sections"] = benchmark_ship_sections(ship_section_paths, config=config)
@@ -14245,7 +14267,7 @@ def run_full_csv_verification(
 
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    config = S3SolverConfig(check_mode_convergence=False)
+    config = _puls_comparison_config(check_mode_convergence=False)
     selection = select_csv_sample_indices(csv_path, sample_method=CSV_SAMPLE_METHOD_FULL)
     report = _benchmark_rows(
         iter_csv_rows(csv_path),
@@ -14418,7 +14440,7 @@ def run_speed_benchmark(
 
 
 def _benchmark_command(args: argparse.Namespace) -> int:
-    config = S3SolverConfig(
+    config = _puls_comparison_config(
         max_load_factor=args.max_load_factor,
         use_effective_stiffener_width=args.effective_stiffener_width,
     )
@@ -14442,7 +14464,7 @@ def _benchmark_command(args: argparse.Namespace) -> int:
 
 
 def _ship_section_command(args: argparse.Namespace) -> int:
-    config = S3SolverConfig(
+    config = _puls_comparison_config(
         max_load_factor=args.max_load_factor,
         use_effective_stiffener_width=args.effective_stiffener_width,
     )
@@ -14462,7 +14484,7 @@ def _ship_section_command(args: argparse.Namespace) -> int:
 
 
 def _u3_ship_section_command(args: argparse.Namespace) -> int:
-    config = S3SolverConfig(
+    config = _puls_comparison_config(
         max_load_factor=args.max_load_factor,
     )
     report = benchmark_u3_ship_sections(args.input, config=config, limit=args.limit)

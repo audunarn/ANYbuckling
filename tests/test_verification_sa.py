@@ -670,11 +670,11 @@ STOCKY = dict(geometry=(2400, 600, 25), stf=('T-bar', 250, 14, 120, 20))
 @pytest.mark.parametrize('load, plate_stress', [(dict(tau=100), 100 * 3 ** 0.5), (dict(sy=-150), 150),
                                                 (dict(sy=-150, tau=60), math.sqrt(150 ** 2 + 3 * 60 ** 2))])
 def test_r11_sniped_transverse_and_shear_stress_follow_the_puls_convention(load, plate_stress):
-    '''Owner decision 2026-12-27: like PULS, times A / A_plate in the ultimate usage factor (stocky plate: yield).'''
+    '''With 'puls' times A / A_plate in the ultimate usage factor (stocky plate: yield); default since 2026-12-29: as applied.'''
     panel = s3(*STOCKY['geometry'], STOCKY['stf'], sx=0, end='Sniped', **load)
     factor = section(panel).area / section(panel).plate
     assert factor == pytest.approx(1 + (250 * 14 + 120 * 20) / (600 * 25))
-    puls, mechanical = solve(panel), solve(panel, sniped_stress_convention='mechanical')
+    puls, mechanical = solve(panel, sniped_stress_convention='puls'), solve(panel)
     # the initial deflection of the plate adds a little to the uniform stress state
     assert 1 - 1e-3 <= puls.ultimate_usage_factor / (factor * plate_stress / 355) <= 1.01
     assert 1 - 1e-3 <= mechanical.ultimate_usage_factor / (plate_stress / 355) <= 1.01
@@ -688,7 +688,31 @@ def test_r11_axial_stress_pressure_and_continuous_panels_are_not_scaled():
     for panel in (s3(*STOCKY['geometry'], STOCKY['stf'], sx=-150, p=0.05, end='Sniped'),
                   s3(*STOCKY['geometry'], STOCKY['stf'], sx=100, sy=60, tau=70, p=0.05)):
         assert (solve(panel).ultimate_usage_factor
-                == solve(panel, sniped_stress_convention='mechanical').ultimate_usage_factor)
+                == solve(panel, sniped_stress_convention='puls').ultimate_usage_factor)
+
+
+@pytest.mark.parametrize('call', [
+    lambda path: S.benchmark_csv('x.csv'), lambda path: S.benchmark_ship_section('x'), lambda path: S.benchmark_ship_sections(['x']),
+    lambda path: S.run_full_csv_verification('x.csv', path, None),
+    lambda path: S.run_verification_suite(path, None),
+    lambda path: S.main(['benchmark']), lambda path: S.main(['ship-section', '--input', 'x']),
+    lambda path: S.write_ship_section_comparison_csv(['x'], path / 'x.csv'),
+])
+def test_r11_comparisons_with_puls_keep_its_stresses(monkeypatch, tmp_path, call):
+    class Seen(Exception):
+        pass
+
+    def seen(rows, config, *args, **settings):
+        raise Seen(config.sniped_stress_convention)
+
+    monkeypatch.setattr(S, '_benchmark_rows', seen)
+    monkeypatch.setattr(S, 'select_csv_sample_indices', lambda *args, **settings: SimpleNamespace(row_indices=None, manifest={}))
+    monkeypatch.setattr(S, 'solve_s3_panel', lambda panel, config: seen(None, config))
+    monkeypatch.setattr(S, 'iter_ship_section_file_rows', lambda *args, **settings: iter([(0, {})]))
+    monkeypatch.setattr(S, 'row_to_s3_input', lambda row: None)
+    monkeypatch.setattr(S, 'iter_csv_rows', lambda *args, **settings: iter([(0, {})]))
+    with pytest.raises(Seen, match='^puls$'):
+        call(tmp_path)
 
 
 def test_r11_unknown_convention_is_refused():
@@ -717,16 +741,16 @@ def test_r11_convention_is_set_through_the_puls_parameters():
     panel.set_puls_parameters(stiffener_end='Continuous')
     assert usage()[0] is None
     panel.set_puls_parameters(stiffener_end='Sniped')
-    puls = usage()
-    assert puls[0] == 'puls'
-    panel.set_puls_parameters(sniped_stress_convention='mechanical')
     mechanical = usage()
     assert mechanical[0] == 'mechanical'
+    panel.set_puls_parameters(sniped_stress_convention='puls')
+    puls = usage()
+    assert puls[0] == 'puls'
     assert puls[1] > 1.2 * mechanical[1] and puls[2] > 1.2 * mechanical[2]
     panel.set_puls_parameters(puls_boundary='Int')  # omitted: kept
-    assert usage() == mechanical
-    panel.set_puls_parameters(sniped_stress_convention=None)  # explicit None: default
     assert usage() == puls
+    panel.set_puls_parameters(sniped_stress_convention=None)  # explicit None: default
+    assert usage() == mechanical
     with pytest.raises(AssertionError):
         panel.set_puls_parameters(sniped_stress_convention='other')
 

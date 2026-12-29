@@ -123,8 +123,9 @@ def test_no_transverse_stress_no_pressure_is_unchanged():
     with it the usage factor is not lower.'''
     for args, old in UNCHANGED:
         panel = s3(*args[:3], args[3], **args[4])
-        assert solve(panel, **WITHOUT_TRIPPING).ultimate_usage_factor == old
-        assert solve(panel).ultimate_usage_factor >= old * (1 - 1e-9)
+        # that code multiplied the shear of sniped panels as PULS does
+        assert solve(panel, sniped_stress_convention='puls', **WITHOUT_TRIPPING).ultimate_usage_factor == old
+        assert solve(panel, sniped_stress_convention='puls').ultimate_usage_factor >= old * (1 - 1e-9)
 
 
 # sigma_x and tau only, values of commit 9014a90 without tripping (no imperfection, no critical stress)
