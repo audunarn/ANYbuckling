@@ -9106,6 +9106,9 @@ def _continuous_stiffener_yield_ratios(
         or parameter >= 0.5 * math.pi * (1.0 - 1.0e-9)
     ):
         return result
+    plate_ratio = _plate_ratio_under_pressure(panel, load_factor)
+    if not plate_ratio >= 0.0:
+        return {**result, "plate_induced": {**result["plate_induced"], "ratio": math.nan}}
     # The same checks as straight lines: ratio of the axial stress, per moment, per warping stress.
     lines = [
         (sign * stress / limit, sign * per_moment / limit, twisted / limit)
@@ -9118,7 +9121,7 @@ def _continuous_stiffener_yield_ratios(
     ]
     moment, warping, plastic = _move_moments(
         lines, np.array(sides), moment, warping, parameter, envelope, torsional["plastic_varying_stress"], elastic_up_to,
-        _plate_ratio_under_pressure(panel, load_factor),
+        plate_ratio,
     )
     if not plastic:
         return result
@@ -9226,24 +9229,122 @@ def _move_moments(
 
 
 def _plate_ratio_under_pressure(panel: S3PanelInput, load_factor: float) -> float:
-    """Return the ratio of the plate that carries the pressure to the stiffeners and the in-plane stresses as well.
+    """Return the load factor over the largest one at which every section of the plate carries the pressure.
 
-    A span whose moments have moved is in equilibrium only if the pressure
-    reaches the stiffeners.  A plate strip clamped at them (width ``s``,
-    thickness ``t``) carries ``4 f_y (t / s)^2`` with hinges at the edges and
-    in the middle.  A rectangular section with the part ``m`` of its plastic
-    moment has ``sqrt(1 - m)`` of its strength left for membrane stresses.
-    Membrane action of the deflected plate is not counted on.
+    Moments that move along the stiffener count on the plate as its flange, up
+    to yield, where they are largest.  There the plate has its own transverse
+    stress, and it does not hang between the stiffeners.
+    """
+
+    largest = _plate_factor_under_pressure(panel, shared=False)
+    if largest == 0.0:
+        return math.inf
+    return load_factor / largest if largest > 0.0 else math.nan
+
+
+@lru_cache(maxsize=32)
+def _plate_factor_under_pressure(panel: S3PanelInput, shared: bool = True) -> float:
+    """Return the largest load factor at which the plate carries the in-plane stresses and the pressure together.
+
+    The stiffeners get the pressure through the plate, whatever their own
+    moments are.  The plate is a row of strips across the spacing ``s``,
+    clamped at the stiffeners, with hinges at the edges and in the middle.
+    Near a frame a strip has only the load up to the lines at 45 degrees, the
+    rest goes to the frame: at the distance ``x`` it needs
+    ``p x^2 / 2 = 2 M``, from ``x = s / 2`` on ``p s^2 / 8``.  (A plate shorter
+    than ``s`` has such strips only.)
+
+    Section of a strip, von Mises, plane stress: the longitudinal stress
+    ``sx`` and the shear stress are uniform over the thickness, and the
+    transverse stress is ``sx / 2 + R`` in one part of it and ``sx / 2 - R`` in
+    the other, ``R^2 = fy^2 - 3 tau^2 - 3 sx^2 / 4``.  With the mean ``n`` it
+    has the moment
+
+        M = t^2 / 4 (R^2 - (n - sx / 2)^2) / R = t^2 / 4 (fy^2 - vm^2) / R,
+
+    ``t^2 fy / 4`` without in-plane stress.  Every point is at yield.
+
+    The edges stay straight, so the strips share the transverse force as they
+    can.  One that cannot carry its load in bending hangs between the
+    stiffeners with a small tension and takes no transverse compression.  The
+    mean of the largest ``n`` over the strips has to reach the applied stress,
+    in each half of the span with that half's stress.  The size of the
+    deflection is no part of this: the pressure alone is not judged here, see
+    ``plate_bending`` of :func:`s3_pressure_capacity_limits`.
+
+    Not ``shared``: every strip has the applied stress and carries ``p s^2 / 8``
+    in bending; 0 where it cannot at any load factor.
     """
 
     strength = max(panel.yield_stress_plate, EPS)
-    bending = abs(panel.pressure) / (4.0 * strength * (panel.plate_thickness / max(panel.width, EPS)) ** 2)
-    if not bending < 1.0:
-        return math.inf
-    return max(
-        _stress_von_mises(load_factor * panel.axial_stress, load_factor * transverse, load_factor * panel.shear_stress)
-        for transverse in (panel.transverse_stress_1, panel.transverse_stress_2)
-    ) / (strength * math.sqrt(1.0 - bending))
+    short = min(panel.length, panel.width)
+    demand = abs(panel.pressure) / (4.0 * strength * (panel.plate_thickness / max(short, EPS)) ** 2)
+    ends = short / max(panel.length, EPS)
+    plate_share = _transverse_strain_shares(panel, build_section_properties(panel))[1]
+    first, second = panel.transverse_stress_1, panel.transverse_stress_2
+    lowest = math.inf
+    for transverse in {0.75 * first + 0.25 * second, 0.25 * first + 0.75 * second}:
+        axial = panel.axial_stress + plate_share * transverse
+        stresses = axial / strength, transverse / strength, panel.shear_stress / strength
+        mises = _stress_von_mises(*stresses)
+        if math.isnan(mises) or math.isnan(demand):
+            return math.nan
+        if mises <= EPS:
+            continue
+        # From the von Mises limit down: tension can make the lower loads the harder ones.
+        parts = 64
+        step = next(
+            (n for n in range(parts) if _strips_carry(1.0 / mises * (1.0 - n / parts), stresses, demand, ends, shared)), parts
+        )
+        low, high = (1.0 / mises * (1.0 - n / parts) for n in (step, max(step - 1, 0)))
+        while high - low > 1.0e-13 * high:
+            middle = 0.5 * (low + high)
+            if not low < middle < high:
+                break
+            if _strips_carry(middle, stresses, demand, ends, shared):
+                low = middle
+            else:
+                high = middle
+        lowest = min(lowest, low)
+    return lowest
+
+
+def _strips_carry(
+    load_factor: float, stresses: tuple[float, float, float], demand: float, ends: float, shared: bool
+) -> bool:
+    """Return whether the strips of :func:`_plate_factor_under_pressure` are in equilibrium, stresses over ``fy``.
+
+    ``demand`` is the pressure over the one that a strip carries without
+    in-plane stress, ``ends`` the part of the span with less load.
+    """
+
+    axial, transverse, shear = (load_factor * stress for stress in stresses)
+    centre = 0.5 * axial
+    square = 1.0 - 3.0 * shear**2 - 3.0 * centre**2
+    if not square > 0.0:
+        return False
+    reach = math.sqrt(square)
+    if abs(transverse - centre) > reach * (1.0 + 1.0e-12):
+        return False
+    if not shared:
+        return (square - (transverse - centre) ** 2) / reach >= demand
+    if centre <= -reach:
+        # Every strip is in tension and can hang.
+        return True
+    # A strip at zero transverse stress or above it carries this in bending.
+    limit = reach if centre >= 0.0 else (square - centre**2) / reach
+    bent = 1.0 if demand <= limit else math.sqrt(limit / demand)
+    # Integral of sqrt(1 - (rate xi)^2) from 0 to ``bent``.
+    rate = math.sqrt(demand / reach)
+    edge = math.sqrt(max(1.0 - (rate * bent) ** 2, 0.0))
+    root = 0.5 * (bent * edge + (math.asin(min(rate * bent, 1.0)) / rate if rate > 1.0e-6 else bent))
+    middle = centre + reach * edge if demand <= limit else 0.0
+    if transverse > ends * (centre * bent + reach * root) + (1.0 - ends) * middle + 1.0e-12:
+        return False
+    if centre >= reach:
+        # No strip can be in tension.
+        return demand <= limit and transverse >= centre - reach * (ends * root + (1.0 - ends) * edge) - 1.0e-12
+    return True
 
 
 def _least_largest(values: np.ndarray, slopes: np.ndarray, floor: float) -> float:
@@ -10971,6 +11072,23 @@ def _solve_s3_path(
             confidence_downgrades.append("ultimate-close-to-global-column-elastic-factor")
     if stability_loss is not None:
         confidence_downgrades.append("continuation-lost-stability")
+    plate_under_pressure = None
+    if panel.stiffener_boundary == "Cont" and panel.pressure > 0.0:
+        plate_factor = s3_major_yield_limit * _plate_factor_under_pressure(panel)
+        if not plate_factor > 0.0:
+            return _attach_reliability(
+                _invalid_result("non-convergence", {"stage": "plate-under-pressure"}),
+                applied_panel,
+                config,
+                "S3",
+                solve_s3_panel,
+                validation_reasons,
+            )
+        plate_under_pressure = {"factor": plate_factor, "applied": plate_factor < ultimate_capacity_factor}
+        if plate_under_pressure["applied"]:
+            # The moments of the stiffener do not show whether the pressure reaches it.
+            ultimate_capacity_factor = plate_factor
+            collapse_state = "plate-under-pressure"
 
     pressure_dominated_yield = _pressure_dominated_yield_limit(
         panel,
@@ -11058,6 +11176,7 @@ def _solve_s3_path(
         ),
         "global_elastic_cutoff_factor": global_elastic_cutoff_factor,
         "global_column_elastic_cap": global_column_cap,
+        "plate_under_pressure": plate_under_pressure,
         "continuation_stability_loss": stability_loss,
         "buckling": applied_buckling,
         "pressure_preload_yield_utilization": pressure_yield,
@@ -11088,6 +11207,7 @@ def _solve_s3_path(
         "plate_imperfection": _imperfection_summary(modes, imperfection, shared["candidates"]),
         "global_elastic_cutoff_factor": global_elastic_cutoff_factor,
         "global_column_elastic_cap": global_column_cap,
+        "plate_under_pressure": plate_under_pressure,
         "continuation_stability_loss": stability_loss,
         "pressure_preload_iterations": pressure_iterations,
         "mode_count": len(modes),

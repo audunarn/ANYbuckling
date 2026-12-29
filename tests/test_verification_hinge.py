@@ -104,8 +104,12 @@ def test_plate_that_does_not_carry_the_pressure_keeps_the_elastic_moments(monkey
 
 
 def test_plate_strip_under_pressure_and_membrane_stress():
-    '''Rectangle at full yield: the outer part 1 - n carries the bending 1 - n^2, the middle n the membrane stress.'''
-    panel = s3(3000, 600, 12, ('Flatbar', 200, 14, 0, 0), fy=300, sx=120, p=0.0)
+    '''Rectangle at full yield: the outer part 1 - n carries the bending 1 - n^2, the middle n the stress across the strip.'''
+    # so long a span that the ends, where a frame takes a part of the pressure, do not count
+    panel = s3(3e7, 600, 12, ('Flatbar', 200, 14, 0, 0), fy=300, sy=120, p=0.0)
+    whole = S.build_section_properties(panel)
+    # no axial stress in the plate: nu sigma_y of the plate alone would be shared with the bar
+    panel = replace(panel, axial_stress=-S._transverse_strain_shares(panel, whole)[1] * 120)
     for n in (0.2, 0.7, 0.95):
         stress = np.where(np.abs(np.linspace(-1, 1, 20001)) <= n, 1.0, np.sign(np.linspace(-1, 1, 20001)))
         moment = 300 * 12 ** 2 / 4 * np.mean(stress * np.linspace(-1, 1, 20001)) * 2

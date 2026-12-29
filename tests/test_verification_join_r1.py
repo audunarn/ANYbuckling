@@ -1,0 +1,125 @@
+'''
+Panels under pressure and panels with sniped stiffeners: first review round of the joined branch (2026-12-29).
+
+Expected values come from nonlinear finite element models, statics or
+invariance, not from the output of the solver under test.  MPa, mm, compression positive.
+'''
+import math
+import random
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from anybuckling.semianalytical import solver as S
+from test_verification_hinge import one_side, usage
+from test_verification_sa import s3, scale_loads, section, solve
+from test_verification_snipe import TEE_673, plate_model, sniped
+from test_verification_trip_r1 import factor
+
+
+# --- 1: the plate between the stiffeners carries the pressure ------------------------------------------------------
+
+def bent(share, along, shear, fy, t):
+    """Moment and mean transverse stress of a section, from stresses at yield; share: part with the higher transverse stress."""
+    z = (np.arange(4000) + 0.5) / 4000 * t - 0.5 * t
+    root = math.sqrt(fy ** 2 - 3 * shear ** 2 - 0.75 * along ** 2)
+    transverse = np.where(z < (share - 0.5) * t, 0.5 * along + root, 0.5 * along - root)
+    assert np.sqrt(along ** 2 - along * transverse + transverse ** 2 + 3 * shear ** 2) == pytest.approx(fy)
+    return abs(np.mean(transverse * z)) * t, np.mean(transverse)
+
+
+def carried(along, transverse, shear, p, fy, t, spacing, length, count=600):
+    """Whether strips across the spacing, clamped at the stiffeners, carry the pressure and the transverse stress."""
+    if along ** 2 - along * transverse + transverse ** 2 + 3 * shear ** 2 >= fy ** 2:
+        return False
+    sections = [bent(share, along, shear, fy, t) for share in np.linspace(0, 1, 201)]
+    x = (np.arange(count) + 0.5) / count * 0.5 * length
+    highest = []
+    for loaded in np.minimum(x, 0.5 * spacing):         # the rest of the load is nearer to a frame
+        carrying = [mean for moment, mean in sections if 2 * moment >= 0.5 * p * loaded ** 2]
+        # tension: hangs between the stiffeners and takes no compression
+        highest.append(max(carrying + ([0.0] if min(mean for _, mean in sections) <= 0 else [-math.inf])))
+    return np.mean(highest) >= transverse
+
+
+@pytest.mark.parametrize('loads', [
+    dict(sx=0, sy=0, tau=100, p=0.5), dict(sx=-188, sy=0, tau=50, p=0.35), dict(sx=100, sy=60, tau=-30, p=0.5),
+    dict(sx=-60, sy=-80, tau=20, p=0.6), dict(sx=60, sy=40, tau=80, p=1.1), dict(sx=0, sy=90, tau=0, p=0.3),
+])
+def test_strips_across_the_spacing_are_in_equilibrium_below_yield(loads):
+    """Same statics with the stresses integrated over the thickness."""
+    panel = s3(3000, 700, 14, ('T-bar', 400, 12, 120, 20), fy=300, **loads)
+    whole = section(panel)
+    # the bar follows the shortening of the plate, but not its widening
+    share = (1 - whole.plate / whole.area) * 0.3
+    found = S._plate_factor_under_pressure(panel)
+
+    def carries(k):
+        return carried(k * (loads['sx'] + share * loads['sy']), k * loads['sy'], k * loads['tau'], loads['p'], 300, 14, 700, 3000)
+
+    assert carries(0.97 * found) and not carries(1.03 * found)
+
+
+def test_plate_without_in_plane_stress_or_pressure():
+    """Pressure up to 4 fy (t / s)^2 leaves the plate a transverse stress; with no pressure the plate yields by von Mises."""
+    panel = s3(3000, 700, 14, ('T-bar', 400, 12, 120, 20), fy=300, sx=90, sy=0, tau=70)
+    assert S._plate_factor_under_pressure(panel) == pytest.approx(300 / math.sqrt(90 ** 2 + 3 * 70 ** 2))
+    assert S._plate_factor_under_pressure(replace(panel, pressure=1e-9)) == pytest.approx(S._plate_factor_under_pressure(panel), rel=1e-6)
+    strip = 4 * 300 * (14 / 700) ** 2
+    only = replace(panel, axial_stress=0.0, shear_stress=1.0)
+    # 1 - 3 (tau / fy)^2 = m^2 for a strip that carries all of it in bending
+    assert S._plate_factor_under_pressure(replace(only, pressure=0.6 * strip)) >= 300 * math.sqrt((1 - 0.36) / 3)
+
+
+# Pressure on the plate side; the load maximum or, 'rising', the end of the run (upper limit of the usage factor).
+PLATE_SIDE = {
+    '1240': (((3900, 650, 16, ('L-bulb', 340, 15, 64, 36.82)), dict(fy=265, sx=-30, sy=50, tau=-100, p=0.38)), 0.805),
+    '74': (((4200, 670, 12, ('T-bar', 660, 12, 200, 30)), dict(fy=355, sx=90, sy=60, tau=-100, p=0.42)), 1.330),
+    '3475': (((4100, 680, 13, ('L-bulb', 450, 14, 98, 23.68)), dict(fy=235, sx=-20, sy=60, tau=70, p=0.39)), 1.725),
+    '5178': (((3500, 810, 12, ('L-bulb', 650, 12, 110, 45.04)), dict(fy=235, sx=-20, sy=30, tau=-20, p=0.42)), 5.016),
+    '828': (((2300, 660, 12, ('Angle', 350, 11.5, 120, 18)), dict(fy=235, sx=0, sy=70, tau=10, p=0.4)), 1.506),
+    '4833': (((4700, 830, 17, ('Angle', 775, 14, 200, 30)), dict(fy=235, sx=10, sy=70, tau=-20, p=0.45)), 1.648),
+}
+
+
+@pytest.mark.parametrize('name', PLATE_SIDE)
+def test_plate_that_fails_under_the_pressure_is_found_in_every_state(name):
+    """The stiffener stays elastic, or no moment moves: the plate was not asked for the pressure."""
+    (shape, loads), expected = PLATE_SIDE[name]
+    panel = s3(*shape, **loads)
+    for result in (solve(panel), one_side(panel, 'plate')):
+        value = result.ultimate_usage_factor
+        assert value >= 0.95 * expected or (expected > 1.05 and value > 1.0)
+
+
+@pytest.mark.parametrize('shape,loads,expected', [
+    # blind 5: uniform stress along the strip leaves more bending than a full von Mises block; still rising at 1 / 0.916
+    ((3829, 895, 23, ('L-bulb', 392, 13.3, 53, 23.5)), dict(fy=235, sx=-188, tau=50, p=0.201), 0.916),
+    # 5862: 2.5 times the strip load and it reaches its load maximum at a usage factor of 0.491
+    ((2000, 880, 10, ('Angle', 300, 10.5, 100, 15)), dict(fy=315, sx=60, sy=10, tau=-20, p=0.41), 0.491),
+    # 4013 and 3728: still rising
+    ((4300, 820, 11, ('T-bar', 500, 14, 200, 50)), dict(fy=355, sx=60, sy=-10, tau=100, p=0.39), 0.625),
+    ((3500, 810, 12, ('Angle', 450, 11.5, 120, 25)), dict(fy=265, sx=-80, sy=-20, tau=80, p=0.42), 0.641),
+])
+def test_plate_check_does_not_refuse_what_the_finite_elements_carry(shape, loads, expected):
+    panel = s3(*shape, **loads)
+    assert 1 / S._plate_factor_under_pressure(panel) <= 1.0
+    assert 0.95 * expected <= usage(panel) <= 1.0
+
+
+def test_no_step_where_the_plate_starts_to_govern():
+    panel = s3(3900, 650, 16, ('L-bulb', 340, 15, 64, 36.82), fy=265, sx=-30, sy=50, tau=-100)
+    values, states = [], set()
+    for p in np.linspace(0.0, 0.38, 39):
+        result = one_side(replace(panel, pressure=p), 'plate')
+        values.append(result.ultimate_usage_factor)
+        states.add(result.diagnostics['collapse_state'])
+    assert 'plate-under-pressure' in states and len(states) > 1
+    assert max(abs(np.diff(values))) < 0.03
+
+
+def test_plate_check_is_absent_without_pressure_and_for_sniped_stiffeners():
+    panel = s3(3900, 650, 16, ('L-bulb', 340, 15, 64, 36.82), fy=265, sx=30, sy=50, tau=-100)
+    assert solve(panel).diagnostics['plate_under_pressure'] is None
+    assert solve(replace(panel, pressure=0.05, stiffener_boundary='Sniped')).diagnostics['plate_under_pressure'] is None

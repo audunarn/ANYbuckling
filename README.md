@@ -69,6 +69,13 @@ Continuous stiffeners with lateral pressure: a flange that yields passes bending
 moment on along the span, from the frame to midspan or back, as far as the
 rest of the section and the plate can take it. The ultimate UF is therefore
 lower than at first yield; the pressure alone must still be carried elastically.
+The ultimate UF also asks whether the plate between the stiffeners carries the
+pressure together with the in-plane stresses (yield lines, von Mises). Where
+this governs, `collapse_state` is `'plate-under-pressure'`. Strips of the plate
+that hang between the stiffeners count as carrying the pressure, whatever their
+deflection. Above about the plastic load of the plate strip,
+`4 fy (t / s)^2`, the UF can therefore be too low: by up to 26 % against shell
+models. It was also up to 28 % too high.
 
 Sniped stiffeners (`set_puls_parameters(stiffener_end='Sniped')`): the axial
 force enters through the plate alone, and its eccentricity bends the stiffener.
