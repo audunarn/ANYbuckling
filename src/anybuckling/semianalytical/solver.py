@@ -36,7 +36,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, MutableMapping, N
 import numpy as np
 from scipy import sparse
 from scipy.linalg import cho_factor, cho_solve
-from scipy.linalg.lapack import dposv
+from scipy.linalg.lapack import dposv, dpotrf
 
 try:
     from numba import njit
@@ -5270,7 +5270,8 @@ def _plate_rotational_restraint(
         small = np.abs(argument) < 1.0e-6
         return np.where(small, 2.0 / spacing, root / np.where(small, 1.0, tanh))
 
-    difference = h(mean + half) - h(mean - half)
+    first, second = h(np.stack([mean + half, mean - half]))
+    difference = first - second
     with np.errstate(divide="ignore", invalid="ignore"):
         restraint = (4.0 * rigidity * half / difference).real
     # In the full shape: the candidates come on an axis of their own.
@@ -5429,6 +5430,11 @@ class _TrippingShapes(NamedTuple):
     moved: np.ndarray
     web: np.ndarray
 
+    def only(self, waves: np.ndarray | slice) -> "_TrippingShapes":
+        """Return the shapes of some of the half-wave numbers."""
+
+        return _TrippingShapes(*(values[waves] for values in self))
+
     def flange_share(self, restraint: np.ndarray) -> np.ndarray:
         """Return the sideways movement at the top of the web relative to the largest over its height.
 
@@ -5436,8 +5442,11 @@ class _TrippingShapes(NamedTuple):
         """
 
         a, b, _ = self.shares(restraint)
-        movement = np.abs(self.web[:, :, 0] + a[:, None] * self.web[:, :, 1] + b[:, None] * self.web[:, :, 2])
-        return movement[:, -1] / np.max(movement, axis=1)
+        return self._flange_share(a, b)
+
+    def _flange_share(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        movement = np.abs(self.web[:, :, 0] + a[..., None] * self.web[:, :, 1] + b[..., None] * self.web[:, :, 2])
+        return movement[..., -1] / np.max(movement, axis=-1)
 
     def shares(self, restraint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return the shares of the second and third vector and the rotation of the plate."""
@@ -5615,7 +5624,11 @@ def _stiffener_moment_field(
     :func:`_sniped_stiffener_yield_ratios`.  Sniped stiffeners also have the
     moments of the eccentric axial force and of the released transverse strain,
     first order as in :func:`_elastic_flange_stress`: their growth relieves the
-    flange in compression and fades in tension.
+    flange.  An axial tension at the plate compresses the flange.  That is in the
+    stress check and left out here, as in the mode of one half-wave number
+    (:func:`_stiffener_torsional_reference`): a panel that would trip from it
+    (flat bar 400 x 7, 0.96 of the load) carried 1.22 times the load in finite
+    elements without reaching its maximum.
     """
 
     length = panel.length
@@ -5634,7 +5647,7 @@ def _stiffener_moment_field(
     eccentricity = section.centroid_from_plate_midplane
     release = load_factor * panel.poisson_ratio * section.plate_area * eccentricity
     ends = [
-        release * transverse - force * eccentricity
+        release * transverse - max(force, 0.0) * eccentricity
         for transverse in (panel.transverse_stress_1, panel.transverse_stress_2)
     ]
     even, share = _beam_column_shapes(parameter, x)
@@ -5657,6 +5670,35 @@ def _gauss_stations(count: int) -> tuple[np.ndarray, np.ndarray]:
 
     points, weights = np.polynomial.legendre.leggauss(count)
     return 0.5 * (points + 1.0), 0.5 * weights
+
+
+class _TrippingState(NamedTuple):
+    """Matrices of :class:`_CoupledTripping` at one load factor and direction of the pressure."""
+
+    # Restraint from the plate for neighbours moving opposite and alike: place, half-wave number.
+    restraints: list[np.ndarray]
+    # For these and every group of half-wave numbers that couple: their indices, stiffness with restraint, work of
+    # the stresses, work of an axial stress of 1 at one station, share of the flange in the movement.
+    parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]
+    # Axial stress of the stiffener at the stations, one value when it is uniform.
+    axial: np.ndarray
+
+
+# Half-waves per web height in the coupled modes.
+COUPLED_HALF_WAVES = 3.0
+
+
+def _coupled_half_wave_count(panel: S3PanelInput) -> int:
+    """Return the number of half-waves of a mode under stresses that vary along the span.
+
+    Such a mode is no sine wave.  Where the moment is largest it can be as
+    short as the web is high, and needs shorter half-waves than the buckling of
+    one half-wave number.  Three times as many change the lowest factor by less
+    than 0.5 %; more only for angles and stocky T-bars whose lowest factor is so
+    far beyond yield that the capacity is the same.
+    """
+
+    return max(6, math.ceil(COUPLED_HALF_WAVES * panel.length / panel.stiffener_height))
 
 
 class _CoupledTripping:
@@ -5682,72 +5724,100 @@ class _CoupledTripping:
         self.panel = panel
         self.section = build_section_properties(panel)
         length, spacing = panel.length, panel.stiffener_spacing
-        count = _tripping_half_wave_count(panel)
-        self.waves = np.arange(1, count + 1)
-        self.k = self.waves * math.pi / length
-        stiffness, work, one_sided, self.varying = _tripping_matrices(panel, self.k)
+        count = _coupled_half_wave_count(panel)
+        self.all_waves = np.arange(1, count + 1)
+        self.all_k = self.all_waves * math.pi / length
+        # Imperfect are the half-wave numbers of tripping; in shorter ones the web buckles.
+        self.waves = self.all_waves[: _tripping_half_wave_count(panel)]
+        self.k = self.all_k[: len(self.waves)]
+        stiffness, work, one_sided, self.varying = _tripping_matrices(panel, self.all_k)
         self.rigidity = _plate_bending_rigidity(panel)
         shear = _plate_strip_shear_buckling(panel, length, spacing, panel.plate_thickness, panel.shear_stress)
         self.shear_force = {
             alike: 0.0
             if shear is None
-            else _strip_transverse_buckling_force(self.rigidity, spacing, self.k, alike) / shear["factor"] ** 2
+            else _strip_transverse_buckling_force(self.rigidity, spacing, self.all_k, alike) / shear["factor"] ** 2
             for alike in (False, True)
         }
+        # With stresses that are symmetric about midspan odd and even half-wave numbers do not couple,
+        # and half of the span is enough.
+        self.symmetric = symmetric = panel.transverse_stress_1 == panel.transverse_stress_2
+        self.blocks = [np.arange(count)[start::2] for start in (0, 1)] if symmetric else [np.arange(count)]
+        self.x, weights = _gauss_stations(2 * count + 8)
+        places = np.linspace(0.0, 1.0, self.PLACES)
+        if symmetric:
+            self.x, weights = self.x[: count + 4], 2.0 * weights[: count + 4]
+            places = places[: self.PLACES // 2 + 1]
         self.cases = []
         for alike in (False, True) if one_sided else (False,):
             case = stiffness.copy()
             if not alike:
                 case[:, 3, 3] += 24.0 * self.rigidity / spacing**3
-            self.cases.append((alike, _tripping_critical_stress(case, work, self.varying["web_movement"])))
-        self.x, weights = _gauss_stations(2 * count + 8)
-        phase = np.outer(self.x, self.waves) * math.pi
+            shapes = _tripping_critical_stress(case, work, self.varying["web_movement"])
+            # The shorter half-waves only sharpen the mode.  One of them alone is local buckling of web or flange,
+            # which is not counted with a uniform stress either: its critical stress is raised to the lowest one of
+            # tripping where it is below that, whatever the restraint, and so never governs.
+            alone = np.stack([
+                shapes.critical(np.full(count, restraint * self.rigidity / spacing))
+                for restraint in (0.0, *np.logspace(-2.0, 6.0, 17))
+            ])
+            raised = np.maximum(np.min(np.max(alone, axis=0)[: len(self.waves)]) - np.min(alone, axis=0), 0.0)
+            raised[: len(self.waves)] = 0.0
+            self.cases.append((alike, [shapes.only(block) for block in self.blocks], raised * self.all_k**2))
+        phase = np.outer(self.x, self.all_waves) * math.pi
         scale = np.sqrt(2.0 * weights)[:, None]
-        self.sine, self.slope = scale * np.sin(phase), scale * self.k * np.cos(phase)
+        sine, slope = scale * np.sin(phase), scale * self.all_k * np.cos(phase)
+        self.waveforms = [(sine[:, block], slope[:, block]) for block in self.blocks]
+        self.uniform = [slope.T @ slope for _, slope in self.waveforms]
         self.transverse = panel.transverse_stress_1 + (panel.transverse_stress_2 - panel.transverse_stress_1) * self.x
         self.strain_share = _transverse_strain_shares(panel, self.section)[0]
         # The restraint is calculated at a few places and linear between them.
-        places = np.linspace(0.0, 1.0, self.PLACES)
-        self.between = np.stack([np.interp(self.x, places, row) for row in np.eye(self.PLACES)], axis=1)
+        self.between = np.stack([np.interp(self.x, places, row) for row in np.eye(len(places))], axis=1)
         self.everywhere = np.concatenate([self.x, places])
         self.transverse_at_places = (
             panel.transverse_stress_1 + (panel.transverse_stress_2 - panel.transverse_stress_1) * places
         )[:, None]
-        phase = np.outer(self.waves, _CONTINUOUS_STATIONS) * math.pi
-        self.curvature = np.square(self.k)[:, None] * np.stack([np.sin(phase), np.cos(phase)])
-        self.crests = _tripping_stress_shape(self.waves[:, None], _CONTINUOUS_STATIONS)
-        self.uniform = self.slope.T @ self.slope
-        self.known: dict[tuple[float, float], list[tuple[np.ndarray, ...]]] = {}
+        stations = _CONTINUOUS_STATIONS[: len(_CONTINUOUS_STATIONS) // 2 + 1] if symmetric else _CONTINUOUS_STATIONS
+        phase = np.outer(self.all_waves, stations) * math.pi
+        curvature = np.square(self.all_k)[:, None] * np.stack([np.sin(phase), np.cos(phase)])
+        crests = _tripping_stress_shape(self.waves[:, None], stations)
+        self.imperfect = [block[block < len(self.waves)] for block in self.blocks]
+        self.curvature = [curvature[:, block] for block in self.blocks]
+        self.crests = [crests[waves] for waves in self.imperfect]
+        names = ("bending_shear", "axial_shear", "bending", "vertical", "axial")
+        self.forms = np.stack([self.varying[name] for name in names])[:, None]
+        self.known: dict[tuple[float, float], _TrippingState] = {}
+        self.last_twist: tuple[Any, Any] = (None, None)
 
     PLACES = 11
     # The load paths of the different imperfections pass the same load factors.
-    KEPT_STATES, KEPT_WAVES = 48, 60
+    KEPT_STATES, KEPT_WAVES = 48, 120
 
-    def matrices(
-        self, load_factor: float, shed_stress: float, pressure_sign: float, also: Sequence[float] = ()
-    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        """Return stiffness with restraint, work of the stresses and mean restraint, for neighbours moving opposite and alike.
+    def state(self, load_factor: float, pressure_sign: float, also: Sequence[float] = ()) -> _TrippingState:
+        """Return the matrices at a load factor.
 
         ``also`` names the other directions of the pressure that will be asked for at this load: together they
         take little more time than one.
         """
 
-        states = self.known.get((load_factor, pressure_sign))
-        if states is None:
+        state = self.known.get((load_factor, pressure_sign))
+        if state is None:
             signs = (pressure_sign, *(sign for sign in also if sign != pressure_sign))
             calculated = self._states(load_factor, signs)
-            states = calculated[0]
-            if len(self.waves) <= self.KEPT_WAVES:
+            state = calculated[0]
+            if len(self.all_waves) <= self.KEPT_WAVES:
                 while self.known and len(self.known) + len(signs) > self.KEPT_STATES:
                     del self.known[next(iter(self.known))]
                 self.known.update(zip([(load_factor, sign) for sign in signs], calculated))
-        return [
-            (stiffness, work + shed_stress * uniform_work, restraint)
-            for stiffness, work, uniform_work, restraint in states
-        ]
+        return state
 
-    def _states(self, load_factor: float, pressure_signs: Sequence[float]) -> list[list[tuple[np.ndarray, ...]]]:
-        """Return the terms of :meth:`matrices` for every pressure sign; the third one is the work of a uniform axial stress of 1."""
+    def _states(
+        self, load_factor: float, pressure_signs: Sequence[float], gone: Sequence[np.ndarray] | None = None
+    ) -> list[_TrippingState]:
+        """Return the matrices for every pressure sign.
+
+        ``gone`` tells for every case of neighbours, place and half-wave number where the restraint is left out.
+        """
 
         panel, plate = self.panel, self.panel.plate_thickness
         # First axis of all arrays: the pressure sign.
@@ -5774,42 +5844,60 @@ class _CoupledTripping:
         def integral(values: np.ndarray, left: np.ndarray, right: np.ndarray) -> np.ndarray:
             return (left.T * values[..., None, :]) @ right
 
+        # In the order of ``self.forms``.
         fields = [
-            (integral(axial, self.slope, self.slope), "axial"),
-            (integral(moment, self.slope, self.slope), "bending"),
-            (integral(moment_curvature, self.sine, self.sine), "vertical"),
+            (
+                integral(moment_slope, slope, sine),
+                0.0 if axial_slope == 0.0 else axial_slope * (slope.T @ sine),
+                integral(moment, slope, slope),
+                integral(moment_curvature, sine, sine),
+                axial[0] * uniform if axial_slope == 0.0 else integral(axial, slope, slope),
+            )
+            for (sine, slope), uniform in zip(self.waveforms, self.uniform)
         ]
-        crossed = [(integral(moment_slope, self.slope, self.sine), "bending_shear")]
-        if axial_slope != 0.0:
-            crossed.append((axial_slope * (self.slope.T @ self.sine), "axial_shear"))
-        diagonal = np.arange(len(self.waves))
-        result: list[list[tuple[np.ndarray, ...]]] = [[] for _ in pressure_signs]
-        for alike, shapes in self.cases:
+        result = [_TrippingState([], [], axial[:1] if axial_slope == 0.0 else axial) for _ in pressure_signs]
+        for number, (alike, parts, raised) in enumerate(self.cases):
             restraint = _plate_rotational_restraint(
                 self.rigidity,
                 panel.stiffener_spacing,
-                self.k,
+                self.all_k,
                 plate_force[:, :, None],
                 load_factor * self.transverse_at_places * plate + load_factor**2 * self.shear_force[alike],
                 alike,
             )
-            held = np.sqrt(self.between @ restraint) * self.sine
-            mean_restraint = np.sum(held**2, axis=1)
-            a, b, rotation = shapes.shares(mean_restraint)
-            vectors = shapes.vectors[:, :, 0] + a[..., None] * shapes.vectors[:, :, 1] + b[..., None] * shapes.vectors[:, :, 2]
-            vectors[..., 0] = rotation
-            flange = vectors[..., 1].copy()
-            vectors /= flange[..., None]
-            turned = np.swapaxes(vectors, 1, 2)
-            stiffness = (np.swapaxes(held, 1, 2) @ held) * (vectors[..., :, None, 0] * vectors[..., None, :, 0])
-            stiffness[:, diagonal, diagonal] += shapes.quadratic(shapes.energy, a, b) / flange**2
-            work = sum(values * (vectors @ self.varying[name] @ turned) for values, name in fields)
-            for values, name in crossed:
-                part = values * (vectors @ self.varying[name] @ turned)
-                work = work + part + np.swapaxes(part, 1, 2)
-            uniform_work = self.uniform * (vectors @ self.varying["axial"] @ turned)
-            for index, states in enumerate(result):
-                states.append((stiffness[index], work[index], uniform_work[index], mean_restraint[index]))
+            if gone is not None:
+                restraint = np.where(gone[number], 0.0, restraint)
+            for state, values in zip(result, restraint):
+                state.restraints.append(values)
+            amplitude = np.sqrt(self.between @ restraint)
+            for index, (block, shapes) in enumerate(zip(self.blocks, parts)):
+                held = amplitude[..., block] * self.waveforms[index][0]
+                mean_restraint = np.sum(held**2, axis=1)
+                a, b, rotation = shapes.shares(mean_restraint)
+                vectors = (
+                    shapes.vectors[:, :, 0]
+                    + a[..., None] * shapes.vectors[:, :, 1]
+                    + b[..., None] * shapes.vectors[:, :, 2]
+                )
+                vectors[..., 0] = rotation
+                flange = vectors[..., 1].copy()
+                vectors /= flange[..., None]
+                turned = np.swapaxes(vectors, 1, 2)
+                stiffness = (np.swapaxes(held, 1, 2) @ held) * (vectors[..., :, None, 0] * vectors[..., None, :, 0])
+                diagonal = np.arange(len(block))
+                stiffness[:, diagonal, diagonal] += shapes.quadratic(shapes.energy, a, b) / flange**2
+                forms = vectors @ self.forms @ turned
+                stiffness[:, diagonal, diagonal] += raised[block] * forms[-1][:, diagonal, diagonal]
+                work = fields[index][0] * forms[0]
+                if axial_slope != 0.0:
+                    work += fields[index][1] * forms[1]
+                work = work + np.swapaxes(work, 1, 2)
+                for values, form in zip(fields[index][2:], forms[2:]):
+                    work += values * form
+                count = len(self.imperfect[index])
+                share = shapes.only(slice(count))._flange_share(a[:, :count], b[:, :count])
+                for sign, state in enumerate(result):
+                    state.parts.append((block, stiffness[sign], work[sign], forms[-1, sign], share[sign]))
         return result
 
     def lowest(
@@ -5818,51 +5906,99 @@ class _CoupledTripping:
         """Return the lowest eigenvalue of ``A`` relative to its stiffness, and the main half-wave number of its shape."""
 
         lowest = math.inf, 1
-        for stiffness, work, _ in self.matrices(load_factor, 0.0, pressure_sign, also):
+        for block, stiffness, work, _, _ in self.state(load_factor, pressure_sign, also).parts:
             size = 1.0 / np.sqrt(scale * np.diag(stiffness))
             values, shapes = np.linalg.eigh((scale * stiffness - work) * np.outer(size, size))
             if values[0] < lowest[0]:
-                lowest = float(values[0]), int(np.argmax(np.abs(shapes[:, 0] * size * self.k))) + 1
+                lowest = float(values[0]), int(self.all_waves[block[np.argmax(np.abs(shapes[:, 0] * size * self.all_k[block]))]])
         return lowest
 
-    def factor(self, upper: float, pressure_signs: Sequence[float], scale: float) -> tuple[float, int] | None:
-        """Return the lowest load factor below ``upper`` with ``A`` singular, and the half-wave number; None without one.
+    def _stays_positive(self, low: float, high: float, pressure_sign: float, scale: float) -> bool:
+        """Return whether ``A``, positive at two load factors, is surely positive between them.
 
-        Zero when the pressure alone makes the stiffener trip.  The lowest
-        energy is concave in the stresses, and these are almost linear in the
-        load factor, so an ``A`` that is positive at both ends is taken as
-        positive between them.
+        The restraint is the lowest energy of the plate and so a concave
+        function of the load factor until the plate has buckled; ``-G`` is
+        almost linear.  ``A`` is then above the line between its values at
+        both ends.  Where the plate buckles between them, or gets stiff again,
+        that holds with the restraint left out at the other end as well.
+        """
+
+        ends = [self.state(load, pressure_sign).restraints for load in (low, high)]
+        for load, own, other in ((low, *ends), (high, *reversed(ends))):
+            gone = [(mine > 0.0) & (its <= 0.0) for mine, its in zip(own, other)]
+            if any(np.any(lost) for lost in gone):
+                for _, stiffness, work, _, _ in self._states(load, (pressure_sign,), gone)[0].parts:
+                    if dpotrf(scale * stiffness - work)[1]:
+                        return False
+        return True
+
+    def _first_zero(
+        self, left: float, low: float, right: float, high: tuple[float, int], pressure_sign: float, scale: float
+    ) -> tuple[float, int]:
+        """Return a load factor with ``A`` singular between ``left`` (lowest eigenvalue ``low`` > 0) and ``right``.
+
+        The number of negative eigenvalues of ``A`` is zero at the one that is
+        returned and not zero just above it.
+        """
+
+        (value, waves), side = high, 0
+        for _ in range(60):
+            if right - left <= 1.0e-10 * right:
+                break
+            trial = left + low * (right - left) / (low - value)
+            trial = min(max(trial, left + 1.0e-3 * (right - left)), right - 1.0e-3 * (right - left))
+            found, trial_waves = self.lowest(trial, pressure_sign, scale)
+            if found > 0.0:
+                left, low = trial, found
+                value *= 0.5 if side > 0 else 1.0
+                side = 1
+            else:
+                right, value, waves = trial, found, trial_waves
+                low *= 0.5 if side < 0 else 1.0
+                side = -1
+            if abs(found) < 1.0e-12:
+                left = trial
+                break
+        return left, waves
+
+    def factor(self, upper: float, pressure_signs: Sequence[float], scale: float) -> tuple[float, int] | None:
+        """Return the lowest load factor up to ``upper`` with ``A`` singular, and the half-wave number; None without one.
+
+        Zero when the pressure alone makes the stiffener trip, whatever
+        in-plane tension does to it.  ``A`` can become positive again above a
+        zero: a buckled plate gives no restraint, while tension of the
+        stiffener goes on growing.  So positive values at both ends prove
+        nothing, and every interval is halved until :meth:`_stays_positive`.
         """
 
         found = None
         for sign in pressure_signs:
-            high, waves = self.lowest(upper, sign, scale, pressure_signs if found is None else ())
-            if high > 0.0:
-                continue
-            low, start = self.lowest(0.0, sign, scale)
+            also = pressure_signs if found is None else ()
+            low, waves = self.lowest(0.0, sign, scale, also)
             if low <= 0.0:
-                return 0.0, start
-            left, right, side = 0.0, upper, 0
-            for _ in range(60):
-                if right - left <= 1.0e-10 * right:
-                    break
-                trial = left + low * (right - left) / (low - high)
-                trial = min(max(trial, left + 1.0e-3 * (right - left)), right - 1.0e-3 * (right - left))
-                value, trial_waves = self.lowest(trial, sign, scale)
-                if value > 0.0:
-                    left, low = trial, value
-                    high *= 0.5 if side > 0 else 1.0
-                    side = 1
+                return 0.0, waves
+            high = self.lowest(upper, sign, scale, also)
+            if high[0] <= 0.0:
+                found = self._first_zero(0.0, low, upper, high, sign, scale)
+                upper = found[0]
+            open_intervals = [(0.0, low, upper)]
+            while open_intervals:
+                left, low, right = open_intervals.pop()
+                if right - left <= self.SHORTEST_INTERVAL * upper or self._stays_positive(left, right, sign, scale):
+                    continue
+                middle = 0.5 * (left + right)
+                between = self.lowest(middle, sign, scale)
+                if between[0] > 0.0:
+                    open_intervals += [(middle, between[0], right), (left, low, middle)]
                 else:
-                    right, high, waves = trial, value, trial_waves
-                    low *= 0.5 if side < 0 else 1.0
-                    side = -1
-                if abs(value) < 1.0e-12:
-                    left = trial
-                    break
-            upper = left
-            found = left, waves
+                    # Nothing above this zero matters.
+                    found = self._first_zero(left, low, middle, between, sign, scale)
+                    upper = found[0]
+                    open_intervals = [(left, low, upper)]
         return found
+
+    # Relative to the range of the load factor.
+    SHORTEST_INTERVAL = 1.0e-3
 
     def warping_stress(
         self,
@@ -5880,25 +6016,48 @@ class _CoupledTripping:
         ``amplitudes`` are the initial sideways movements of the flange times
         ``E`` and the distance of its edge.  Each half-wave number is imperfect
         on its own, and the largest stress counts: ``(E + C - G) a = G a_0``.
+        On the right side axial tension is left out, as for one half-wave
+        number: it straightens the stiffener, and the stress of that does not
+        reduce the strength.
+
         Between the outer crests the envelope of the waves counts, as in
-        :func:`_tripping_stress_shape`.
+        :func:`_tripping_stress_shape`, and nowhere less than the stress itself.
         """
 
+        # The checks at one point of the load path ask for the same twist.
+        asked = load_factor, shed_stress, tuple(pressure_signs), scale, amplitudes.tobytes()
+        if self.last_twist[0] == asked:
+            return self.last_twist[1]
+        self.last_twist = asked, None
         result = {}
         for sign in pressure_signs:
-            largest = np.zeros(len(_CONTINUOUS_STATIONS))
-            for (stiffness, work, restraint), (_, shapes) in zip(
-                self.matrices(load_factor, shed_stress, sign, pressure_signs), self.cases
-            ):
-                initial = amplitudes * shapes.flange_share(restraint)
+            largest = np.zeros(self.crests[0].shape[1])
+            state = self.state(load_factor, sign, pressure_signs)
+            axial = state.axial + shed_stress
+            for index, (_, stiffness, work, axial_form, share) in enumerate(state.parts):
+                index %= len(self.blocks)
+                if shed_stress:
+                    work = work + shed_stress * self.uniform[index] * axial_form
+                driving = work
+                if len(axial) == 1:
+                    if axial[0] < 0.0:
+                        driving = work - axial[0] * self.uniform[index] * axial_form
+                elif np.any(axial < 0.0):
+                    slope = self.waveforms[index][1]
+                    driving = work - ((slope.T * np.minimum(axial, 0.0)) @ slope) * axial_form
+                waves = self.imperfect[index]
+                count = len(waves)
                 # Cholesky: solves and tells whether the matrix is positive definite.
-                _, response, failed = dposv(scale * stiffness - work, work * initial)
+                _, response, failed = dposv(
+                    scale * stiffness - work, driving[:, :count] * (amplitudes[waves] * share)
+                )
                 if failed:
                     return None
-                response = response.T
-                sine, cosine = response @ self.curvature
-                largest = np.maximum(largest, np.max(np.sqrt(sine**2 + cosine**2) * self.crests, axis=0))
-            result[sign] = largest
+                sine, cosine = response.T @ self.curvature[index]
+                envelope = np.sqrt(sine**2 + cosine**2) * self.crests[index]
+                largest = np.maximum(largest, np.max(np.maximum(envelope, np.abs(sine)), axis=0))
+            result[sign] = np.concatenate([largest, largest[-2::-1]]) if self.symmetric else largest
+        self.last_twist = asked, result
         return result
 
 
