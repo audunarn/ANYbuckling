@@ -2925,7 +2925,9 @@ def collect_s3_validation_reasons(panel: S3PanelInput, config: S3SolverConfig) -
     if panel.stiffener_height > 0.0 and _exceeds(
         panel.length / panel.stiffener_height,
         MAX_SPAN_TO_WEB_HEIGHT_VARYING_STRESS
-        if panel.pressure > 0.0 or panel.transverse_stress_1 != panel.transverse_stress_2
+        if panel.pressure > 0.0
+        or panel.transverse_stress_1 != panel.transverse_stress_2
+        or panel.stiffener_boundary == "Sniped"
         else MAX_SPAN_TO_WEB_HEIGHT,
     ):
         reasons.append("slenderness")
@@ -5177,13 +5179,11 @@ def _stiffener_torsional_buckling(
 
     The lowest factor of one half-wave number under the mean stress
     (:func:`_stiffener_torsional_reference`) and, where the stress varies along
-    the span, of the coupled half-waves under the real stresses with the
-    lateral pressure held (:class:`_CoupledTripping`).
+    the span or over the height, of the coupled half-waves under the real
+    stresses with the lateral pressure held (:class:`_CoupledTripping`).
     """
 
-    compression = max(
-        panel.axial_stress + _tripping_transverse_strain_stress(panel, build_section_properties(panel)), 0.0
-    )
+    compression = _tripping_mean_compression(panel, build_section_properties(panel))
     config = config or S3SolverConfig()
     single = None
     if compression > EPS:
@@ -5921,24 +5921,48 @@ class _CoupledTripping:
 def _coupled_tripping(panel: S3PanelInput) -> _CoupledTripping | None:
     """Return the model for stresses that vary along the span; None when one half-wave number at a time is exact.
 
-    That is so without pressure and with a uniform transverse stress; the
-    eccentric axial force of sniped stiffeners is then left out, see
-    :func:`_stiffener_torsional_reference`.
+    That is so for a continuous stiffener without pressure and with a uniform
+    transverse stress.  In a sniped stiffener the eccentric axial force bends
+    the section under every load, so its stress varies over the height.
     """
 
-    if panel.pressure <= 0.0 and panel.transverse_stress_1 == panel.transverse_stress_2:
+    if (
+        panel.stiffener_boundary != "Sniped"
+        and panel.pressure <= 0.0
+        and panel.transverse_stress_1 == panel.transverse_stress_2
+    ):
         return None
     return _CoupledTripping(panel)
 
 
 def _tripping_pressure_signs(panel: S3PanelInput, config: S3SolverConfig) -> tuple[float, ...]:
-    """Return the directions of the pressure in the span: 1 plate side, -1 stiffener side, 0 absent."""
+    """Return the directions of the pressure in the span: 1 plate side, -1 stiffener side, 0 absent.
 
-    signs = (0.0,) if panel.transverse_stress_1 != panel.transverse_stress_2 else ()
+    Without pressure only what varies without it needs the coupled half-waves, see :func:`_coupled_tripping`.
+    """
+
+    varies = panel.stiffener_boundary == "Sniped" or panel.transverse_stress_1 != panel.transverse_stress_2
+    signs = (0.0,) if varies else ()
     if panel.pressure <= 0.0:
         return signs
     both = panel.stiffener_boundary == "Cont" and config.continuous_pressure_side == "both"
     return PRESSURE_SIDE_SIGNS["both" if both else panel.pressure_side] + signs
+
+
+def _tripping_mean_compression(panel: S3PanelInput, section: S3SectionProperties) -> float:
+    """Return the compression that counts in tripping with one half-wave number, for the elastic factor.
+
+    In a sniped stiffener the moment of the axial force about the centroid
+    takes the flange out of the compression
+    (:func:`_sniped_tripping_relief`).  Its first-order value, without the
+    growth and with the bow against it, is proportional to the load like the
+    axial stress itself; the held pressure is in the coupled half-waves.
+    """
+
+    stress = panel.axial_stress + _tripping_transverse_strain_stress(panel, section)
+    if panel.stiffener_boundary == "Sniped":
+        stress += _sniped_tripping_relief(replace(panel, pressure=0.0), section, section, 1.0, math.inf)
+    return max(stress, 0.0)
 
 
 def _stiffener_torsional_reference(panel: S3PanelInput, config: S3SolverConfig) -> dict[str, Any]:
@@ -5949,14 +5973,14 @@ def _stiffener_torsional_reference(panel: S3PanelInput, config: S3SolverConfig) 
     is ``sin(m pi x / L)`` with any whole ``m``.  The web bends in series with
     the plate, and the restraint from the plate falls to zero at the buckling
     load of the plate (:func:`_plate_rotational_restraint`).  Sniped
-    stiffeners use the same shapes with their mean stress; their flange has no
+    stiffeners use the same shapes with the stress of
+    :func:`_tripping_mean_compression`; their flange has no
     support at the snipe, but the axial force of the plate puts it in tension.
 
     ``torsional_restraint_factor`` scales the stress (1: no scaling).
     """
 
-    stress = panel.axial_stress + _tripping_transverse_strain_stress(panel, build_section_properties(panel))
-    stresses, _, _ = _tripping_stresses(panel, max(stress, 0.0))
+    stresses, _, _ = _tripping_stresses(panel, _tripping_mean_compression(panel, build_section_properties(panel)))
     index = int(np.argmin(stresses))
     return {
         "critical_stress": config.torsional_restraint_factor * float(stresses[index]),
@@ -8599,7 +8623,7 @@ def _sniped_plate_failure(plate: _SnipedPlate, capacity: float, runtime: RitzRun
 
 # Longest span of a stiffener as a multiple of its web height: tripping needs
 # 1.5 half-waves per web height.  The second one holds with pressure or uneven
-# transverse stress, where all half-waves are in one matrix.  Such bars do not
+# transverse stress and for sniped stiffeners, where all half-waves are in one matrix.  Such bars do not
 # stiffen the plate; those of the PULS sample stay below 100.
 MAX_SPAN_TO_WEB_HEIGHT = 2500.0
 MAX_SPAN_TO_WEB_HEIGHT_VARYING_STRESS = 150.0

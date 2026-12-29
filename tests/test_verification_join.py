@@ -1,0 +1,94 @@
+'''
+Tripping and plate of sniped stiffeners together (joined 2026-12-29).
+
+The axial force of a sniped stiffener enters at the plate.  Its moment about the centroid bends the flange into tension under compression
+and into compression under tension; tripping has it once in every description of the stress.  Expected values: 20-node solid models
+(work/fe-tripping, panels 27 to 30), shell models, statics and invariance; never the output of the solver.  MPa, mm, compression positive.
+'''
+import math
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from anybuckling.semianalytical import solver as S
+from test_verification_sa import NU, s3, section, solve
+
+
+def elastic(panel, **config):
+    found = S._stiffener_torsional_buckling(panel, S.S3SolverConfig(**config))
+    return math.inf if found is None else found['factor']
+
+
+# --- the moment of the axial force in the elastic factor -----------------------------------------------------------
+
+@pytest.mark.parametrize('length, spacing, plate, stiffener, loads, lowest', [
+    (3000, 800, 20, ('T-bar', 400, 12, 120, 16), dict(sx=100), 15.2),
+    (3600, 750, 18, ('Angle', 350, 11, 90, 14), dict(sx=-100, sy=30), 12.5),
+    (2400, 700, 20, ('Flatbar', 250, 14, 0, 0), dict(sx=80, sy=40), 16.6),
+    (2800, 650, 20, ('L-bulb', 300, 11, 50, 26), dict(sx=100, sy=-50, tau=30), 26.4),
+])
+def test_sniped_stiffener_does_not_trip_before_the_solid_model(length, spacing, plate, stiffener, loads, lowest):
+    '''No tripping mode of the solids below ``lowest``.  The mean stress alone gave 5.45, none, 3.85 and 5.63.
+
+    The high yield stress keeps the search from ending at yield.
+    '''
+    assert elastic(s3(length, spacing, plate, stiffener, fy=5000, end='Sniped', **loads)) >= lowest
+
+
+@pytest.mark.parametrize('stiffener', [('Flatbar', 200, 12, 0, 0), ('T-bar', 300, 10, 120, 16), ('L-bulb', 300, 10, 45, 22)])
+def test_mean_stress_mode_has_the_moment_of_the_axial_force_once(stiffener):
+    '''Mean over the height, with the square of the distance from the plate, of the stress of a bar loaded at the plate mid-plane and bowed by L / 1000.'''
+    panel = s3(3000, 800, 12, stiffener, sx=80, end='Sniped')
+    whole = section(panel)
+    _, hw, tw, bf, tf = stiffener
+    heights = 6 + (np.arange(20000) + 0.5) * hw / 20000
+    parts = [(heights, np.full(20000, hw * tw / 20000)), (np.array([6 + hw + tf / 2]), np.array([bf * tf]))]
+    moment = 80 * whole.area * (whole.z - 3.0)
+    stress = lambda z: 80 - moment * (z - whole.z) / whole.inertia
+    mean = sum(np.sum(a * z ** 2 * stress(z)) for z, a in parts) / sum(np.sum(a * z ** 2) for z, a in parts)
+    got = S._tripping_mean_compression(panel, S.build_section_properties(panel))
+    assert got == pytest.approx(max(mean, 0.0), rel=1e-4, abs=1e-9)
+    # proportional to the load; pressure is not in it; a continuous stiffener has no such moment
+    twice = replace(panel, axial_stress=160.0, pressure=0.05, pressure_side='stiffener')
+    assert S._tripping_mean_compression(twice, S.build_section_properties(panel)) == pytest.approx(2 * got, rel=1e-12)
+    continuous = replace(panel, stiffener_boundary='Cont')
+    assert S._tripping_mean_compression(continuous, S.build_section_properties(panel)) == 80
+
+
+def test_axial_tension_adds_no_compression_to_the_mean_stress():
+    panel = s3(3000, 800, 12, ('T-bar', 300, 10, 120, 16), sx=-80, end='Sniped')
+    assert S._tripping_mean_compression(panel, S.build_section_properties(panel)) == 0
+
+
+def test_coupled_mode_has_the_stress_of_a_bar_loaded_at_the_plate():
+    '''Moment of the coupled half-waves without pressure: - N e and the released strain moment, once.'''
+    panel = s3(3000, 800, 12, ('T-bar', 300, 10, 120, 16), sx=80, sy=30, end='Sniped')
+    model = S._coupled_tripping(panel)
+    whole = section(panel)
+    moment, _, _ = S._stiffener_moment_field(panel, model.section, 1.5, 0.0, np.linspace(0, 1, 5))
+    assert moment == pytest.approx(np.full(5, 1.5 * whole.z * (NU * 30 * whole.plate - 80 * whole.area)), rel=1e-9)
+    assert S._coupled_tripping(replace(panel, stiffener_boundary='Cont')) is None
+
+
+# deep bulb under axial tension with some transverse compression: the moment of the axial force compresses the flange
+DEEP_BULB = (4680, 850, 16, ('L-bulb', 630, 11.7, 49, 12))
+
+
+@pytest.mark.parametrize('loads', [dict(sx=-60, sy=30), dict(sx=-150), dict(sx=100), dict(sy=60)])
+def test_no_step_between_no_pressure_and_hardly_any(loads):
+    '''The moment of the axial force was counted with pressure only.'''
+    panel = s3(*DEEP_BULB, end='Sniped', **loads)
+    for side in ('plate', 'stiffener'):
+        almost = replace(panel, pressure=1e-9, pressure_side=side)
+        assert min(elastic(almost), 50) == pytest.approx(min(elastic(panel), 50), rel=1e-6)
+        assert solve(almost).ultimate_usage_factor == pytest.approx(solve(panel).ultimate_usage_factor, rel=1e-5)
+
+
+def test_pressure_never_raises_the_factor_of_a_sniped_stiffener():
+    '''The pressure may be absent, so its moment is no relief.'''
+    for loads in (dict(sx=-60, sy=30), dict(sx=100), dict(sx=100, sy=-80)):
+        panel = s3(*DEEP_BULB, end='Sniped', **loads)
+        for side in ('plate', 'stiffener'):
+            values = [min(elastic(replace(panel, pressure=p, pressure_side=side)), 50) for p in (0, 0.02, 0.06, 0.15)]
+            assert all(b <= a * (1 + 1e-9) for a, b in zip(values, values[1:]))
