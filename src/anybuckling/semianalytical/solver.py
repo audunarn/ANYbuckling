@@ -9688,6 +9688,10 @@ def _plate_yield_ratio(
     return _max_von_mises_ratio(sigma_x, sigma_y, tau, panel.yield_stress_plate)
 
 
+# Halvings of the range of the share of twist and bending in :func:`_plate_section_ratio`.
+MOMENT_SHARE_STEPS = 16
+
+
 def _plate_section_ratio(
     panel: S3PanelInput,
     modes: Sequence[RitzMode],
@@ -9701,11 +9705,23 @@ def _plate_section_ratio(
     :func:`_plate_yield_ratio` leaves the bending of the plate out.  In a plate
     that buckles near yield (``s / t`` 30 to 50) the bending of the buckles
     takes a part of the section.  Ilyushin's condition for membrane forces and
-    moments together, with the moments of the elastic deflection:
+    moments together:
 
         |N|^2 / (fy t)^2 + |M|^2 / (fy t^2 / 4)^2 + |(N, M)| / (sqrt(3) fy t fy t^2 / 4) = 1,
 
     ``|.|`` von Mises and ``(N, M)`` its scalar product.
+
+    The deflection is the elastic one.  It fixes the lateral load on the plate,
+    ``p`` and the membrane forces times the curvature, but not how bending and
+    twisting share it: with ``w = a sin(k x) sin(l y)`` the moments
+
+        M_x = D a (k^2 + n l^2) sin sin,  M_y = D a (l^2 + n k^2) sin sin,  M_xy = -D a (1 - n) k l cos cos
+
+    carry ``D a (k^2 + l^2)^2 sin sin`` with every ``n``, not only with Poisson's
+    ratio, and need no moment at the edges.  Twist that yields at the corner of
+    a buckle passes load on to bending in its middle.  Every state in
+    equilibrium below yield counts (lower bound theorem), so ``n`` is the one
+    from 0 to 1 with the lowest ratio.
     """
 
     membrane = _plate_yield_ratio(panel, modes, amplitudes, load_factor, config, runtime)
@@ -9724,26 +9740,52 @@ def _plate_section_ratio(
     x = np.outer(field.grid_x_fractions * panel.length, kx)
     y = np.outer(field.grid_y_fractions * panel.width, ky)
     waves = np.sin(x) * np.sin(y)
-    curvature_x, curvature_y = waves @ (added * kx**2), waves @ (added * ky**2)
-    twist = (np.cos(x) * np.cos(y)) @ (added * kx * ky)
     # Stress at the surface times 2 / 3: the moment over the one of the plastic section, times the yield stress.
     poisson = panel.poisson_ratio
     scale = panel.elastic_modulus * panel.plate_thickness / (3.0 * (1.0 - poisson**2))
-    bending_x = scale * (curvature_x + poisson * curvature_y)
-    bending_y = scale * (curvature_y + poisson * curvature_x)
-    torsion = -scale * (1.0 - poisson) * twist
-    square = (
-        sigma_x**2 - sigma_x * sigma_y + sigma_y**2 + 3.0 * tau**2
-        + bending_x**2 - bending_x * bending_y + bending_y**2 + 3.0 * torsion**2
-        + np.abs(
+    across_x, across_y = waves @ (scale * added * kx**2), waves @ (scale * added * ky**2)
+    twist = (np.cos(x) * np.cos(y)) @ (-scale * added * kx * ky)
+    alone = sigma_x**2 - sigma_x * sigma_y + sigma_y**2 + 3.0 * tau**2
+
+    def largest(share: float) -> tuple[float, float]:
+        """Return the largest left side of the condition, times ``fy^2``, for ``n = share`` and its slope by ``n``."""
+
+        bending_x, bending_y = across_x + share * across_y, across_y + share * across_x
+        torsion = (1.0 - share) * twist
+        both = (
             sigma_x * bending_x
             + sigma_y * bending_y
             - 0.5 * (sigma_x * bending_y + sigma_y * bending_x)
             + 3.0 * tau * torsion
         )
-        / math.sqrt(3.0)
-    )
-    return _largest_ratio(membrane, math.sqrt(float(np.max(square))) / max(panel.yield_stress_plate, EPS))
+        square = (
+            alone
+            + bending_x**2 - bending_x * bending_y + bending_y**2 + 3.0 * torsion**2
+            + np.abs(both) / math.sqrt(3.0)
+        )
+        at = np.unravel_index(int(np.argmax(square)), square.shape)
+        x_, y_, mx, my, mxy = (values[at] for values in (across_x, across_y, bending_x, bending_y, torsion))
+        nx, ny, nxy = (np.broadcast_to(values, square.shape)[at] for values in (sigma_x, sigma_y, tau))
+        slope = (2.0 * mx - my) * y_ + (2.0 * my - mx) * x_ - 6.0 * mxy * twist[at]
+        slope += math.copysign(1.0, both[at]) / math.sqrt(3.0) * (
+            nx * y_ + ny * x_ - 0.5 * (nx * x_ + ny * y_) - 3.0 * nxy * twist[at]
+        )
+        return float(square[at]), float(slope)
+
+    # The largest of convex functions is convex: its slope tells on which side the lowest value is.  Every value is
+    # that of a state in equilibrium.
+    least, slope = largest(poisson)
+    low, high = (0.0, poisson) if slope > 0.0 else (poisson, 1.0)
+    for _ in range(MOMENT_SHARE_STEPS):
+        if not least >= 0.0 or high - low <= 0.0:
+            break
+        middle = 0.5 * (low + high)
+        value, slope = largest(middle)
+        # Not a number stays: it refuses the panel.
+        least = value if not value >= least else least
+        low, high = (low, middle) if slope > 0.0 else (middle, high)
+    root = math.sqrt(least) if least >= 0.0 else math.nan
+    return _largest_ratio(membrane, root / max(panel.yield_stress_plate, EPS))
 
 
 def applied_plate_stress_field(

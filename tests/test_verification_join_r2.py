@@ -52,3 +52,45 @@ def test_no_load_that_is_exactly_zero_makes_a_step(end, left_out):
         assert first.valid and second.valid
         assert first.ultimate_usage_factor == pytest.approx(second.ultimate_usage_factor, rel=1e-4)
         assert first.elastic_buckling_usage_factor == pytest.approx(second.elastic_buckling_usage_factor, rel=1e-4)
+
+
+# --- 2: twist and bending of the buckles share the load --------------------------------------------------------------
+
+@pytest.mark.parametrize('shape, loads, scale, expected', [
+    ((2000, 750, 15, ('Flatbar', 435.5, 27, 0, 0), 355), dict(sx=100, sy=14, tau=33), 1.45, 0.923),
+    ((2400, 600, 8, ('T-bar', 262.5, 7.5, 74.5, 9.5), 390), dict(sx=100, sy=10, tau=20), 1.44, 0.851),
+    ((3100, 750, 10, ('T-bar', 450, 12, 120, 25), 390), dict(sx=100, sy=-20, tau=80), 1.0, 0.792),
+])
+def test_twist_at_the_corners_of_the_buckles_does_not_fail_a_panel_that_holds(shape, loads, scale, expected):
+    """Load maxima of shell models.  With the twist of the elastic deflection 1.069, 1.042 and 1.076."""
+    value = usage(scale_loads(sniped(shape, **loads), scale), sniped_stress_convention='mechanical')
+    assert 0.95 * expected <= value <= 1.0
+
+
+@pytest.mark.parametrize('shape, loads, scale, expected', [
+    (ANGLE_3115, dict(sx=190, sy=80, tau=70), 1.0, 1.134),
+    (TEE_673, dict(sx=60, sy=50, tau=-50), 1.0, 0.439),
+    ((1000, 650, 16.5, ('Angle', 339, 8.5, 99.5, 16.5), 355), dict(sx=100), 1.0, 0.459),
+])
+def test_panels_that_need_the_bending_of_the_buckles_stay_safe(shape, loads, scale, expected):
+    value = usage(scale_loads(sniped(shape, **loads), scale), sniped_stress_convention='mechanical')
+    assert 0.95 * expected <= value <= 1.05 * expected
+
+
+@pytest.mark.parametrize('share', [0.0, 0.3, 0.6, 1.0])
+def test_every_share_of_twist_and_bending_carries_the_same_load(share):
+    """``M_x,xx + 2 M_xy,xy + M_y,yy`` of the moments by finite differences is the load of the elastic plate."""
+    k, m, h = 2 * math.pi / 2400, 3 * math.pi / 600, 0.5
+
+    def moments(x, y):
+        wave, corner = math.sin(k * x) * math.sin(m * y), math.cos(k * x) * math.cos(m * y)
+        return (k ** 2 + share * m ** 2) * wave, (m ** 2 + share * k ** 2) * wave, -(1 - share) * k * m * corner
+
+    x, y = 370.0, 130.0
+    second_x = (moments(x + h, y)[0] - 2 * moments(x, y)[0] + moments(x - h, y)[0]) / h ** 2
+    second_y = (moments(x, y + h)[1] - 2 * moments(x, y)[1] + moments(x, y - h)[1]) / h ** 2
+    mixed = (moments(x + h, y + h)[2] - moments(x + h, y - h)[2] - moments(x - h, y + h)[2] + moments(x - h, y - h)[2]) / (4 * h ** 2)
+    load = (k ** 2 + m ** 2) ** 2 * math.sin(k * x) * math.sin(m * y)
+    assert -(second_x + 2 * mixed + second_y) == pytest.approx(load, rel=1e-4)
+    # hinged edges carry no moment
+    assert moments(0.0, y)[0] == moments(x, 0.0)[1] == 0.0
