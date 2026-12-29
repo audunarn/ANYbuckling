@@ -226,3 +226,50 @@ def test_twist_of_a_pressure_direction_acts_with_its_own_moment():
     assert set(twist) == {1.0, -1.0}
     assert max(twist[1.0]) > 1.5 * max(twist[-1.0])
     assert continuous_usage(panel, result)[0] == pytest.approx(1, abs=0.004)
+
+
+@pytest.mark.parametrize('alike', [False, True])
+@pytest.mark.parametrize('waves', [1, 2, 4, 6, 9])
+@pytest.mark.parametrize('axial', [0.0, 0.3])
+def test_restraint_of_a_wide_plate_is_gone_when_the_first_half_waves_across_buckle(waves, alike, axial):
+    '''Hinged strip, s = 4200, L = 1700: it buckles with n half-waves across at N_y (n pi / s)^2 + N_x k^2 = D (k^2 + (n pi / s)^2)^2.  For
+    short half-waves along the span n is above 1.  Beyond the first of them the formula has poles, but the buckled plate holds nothing.'''
+    d, s, k = 2.5e7, 4200.0, waves * math.pi / 1700
+    q = (np.arange(1, 60) * math.pi / s) ** 2
+    along = axial * 4 * d * (math.pi / s) ** 2
+    critical = ((d * (k ** 2 + q) ** 2 - along * k ** 2) / q)[[n for n in range(59) if n == 0 or n % 2 == alike]].min()
+    shares = np.linspace(0, 3, 301)
+    held = np.array([S._plate_rotational_restraint(d, s, np.array([k]), along, share * critical, alike)[0] for share in shares])
+    assert (held[shares > 1.001] == 0).all()
+    assert (np.diff(held) <= 1e-9 * held[0]).all()
+    assert held[0] > 0
+
+
+def wide_panel(rng):
+    length = rng.uniform(1500, 5000)
+    stiffener = rng.choice([('T-bar', rng.uniform(200, 500), 11, 120, 18), ('Angle', rng.uniform(150, 350), 11, 90, 15), ('Flatbar', rng.uniform(120, 200), 11, 0, 0)])
+    return s3(length, rng.uniform(0.6, 2.5) * length, rng.uniform(10, 35), stiffener, sx=rng.uniform(-50, 200), sy=rng.uniform(-50, 100),
+              sy2=rng.uniform(-50, 100), tau=rng.uniform(-150, 150), p=rng.choice([0, rng.uniform(0, 0.15)]))
+
+
+@pytest.mark.parametrize('seed', range(20))
+def test_factor_is_where_the_lowest_energy_first_becomes_zero(seed):
+    '''Wide panels, scanned from zero load.  The search returned its lower bound, sometimes zero, when a step met the root.'''
+    panel = wide_panel(random.Random(seed))
+    model = S._CoupledTripping(panel)
+    signs = S._tripping_pressure_signs(panel, S.S3SolverConfig())
+    found = model.factor(20.0, signs, 1.0)
+    energy = lambda load: min(model.lowest(load, sign, 1.0)[0] for sign in signs)
+    if found is None:
+        assert energy(20.0) > 0
+    elif found[0] == 0:
+        assert energy(0.0) <= 0
+    else:
+        assert abs(energy(found[0])) < 1e-6
+        assert min(energy(share * found[0]) for share in np.linspace(0, 0.999, 60)) > 0
+
+
+def test_uneven_transverse_stress_alone_does_not_trip_at_zero_load():
+    '''PULS row 3024: refused, because the factor was found as zero.'''
+    panel = s3(6700, 970, 14, ('Angle', 300, 11.5, 100, 16), sx=-20, sy=290, sy2=260, tau=270, end='Sniped')
+    assert S.solve_s3_panel(panel).valid

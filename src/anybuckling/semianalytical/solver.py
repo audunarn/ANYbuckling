@@ -5208,6 +5208,31 @@ def _stiffener_torsional_buckling(
     }
 
 
+def _strip_wave_numbers(target: np.ndarray, spacing: float, alike: bool) -> np.ndarray:
+    """Return squared wave numbers across a plate strip, among them the ones nearest below and above ``target``.
+
+    Neighbouring stiffeners that rotate in opposite directions bend the plate
+    in 1, 3, 5 ... half-waves between them, ``alike`` in 2, 4, 6 ...  One
+    half-wave is always included: such a plate has buckled in any case.  First
+    axis of the result: the three candidates.
+    """
+
+    first = 2.0 if alike else 1.0
+    waves = np.sqrt(np.maximum(target, 0.0)) * spacing / math.pi
+    below = first + 2.0 * np.floor(np.maximum(waves - first, 0.0) / 2.0)
+    return np.square(np.stack([np.ones_like(below), below, below + 2.0]) * math.pi / spacing)
+
+
+def _strip_transverse_buckling_force(
+    rigidity: float, spacing: float, wave_numbers: np.ndarray, alike: bool = False
+) -> np.ndarray:
+    """Return the transverse force per length that buckles the plate strip in the given half-waves along the span."""
+
+    k2 = np.square(wave_numbers)
+    across = _strip_wave_numbers(k2, spacing, alike)
+    return np.min(rigidity * (k2 + across) ** 2 / across, axis=0)
+
+
 def _plate_rotational_restraint(
     rigidity: float,
     spacing: float,
@@ -5228,17 +5253,19 @@ def _plate_rotational_restraint(
         c = 2 D (q1 - q2) / (h(q1) - h(q2)),
 
     ``4 D / s`` without load for long waves.  It is zero at the buckling load
-    of the simply supported plate in this half-wave,
-    ``N_x k^2 + N_y (pi/s)^2 = D (k^2 + (pi/s)^2)^2``, and stays zero beyond
-    it: a buckled plate does not hold the stiffener.
+    of the simply supported plate in this half-wave along the span,
+    ``N_x k^2 + N_y (n pi/s)^2 = D (k^2 + (n pi/s)^2)^2``, and stays zero beyond
+    it: a buckled plate does not hold the stiffener.  In half-waves along the
+    span that are short against ``s`` the plate buckles with several half-waves
+    ``n`` across first (:func:`_strip_wave_numbers`).
     """
 
     k2 = np.square(wave_numbers)
-    across = (math.pi / spacing) ** 2
+    unloaded = (math.pi / spacing) ** 2
     mean = k2 - 0.5 * transverse_force / rigidity
     half = np.sqrt(np.asarray(mean**2 - k2**2 + axial_force * k2 / rigidity, dtype=complex))
     # The divided difference of the analytic h has no singularity at q1 = q2.
-    step = 1.0e-4 * (across + np.abs(mean))
+    step = 1.0e-4 * (unloaded + np.abs(mean))
     half = np.where(np.abs(half) < step, step, half)
 
     def h(q: np.ndarray) -> np.ndarray:
@@ -5254,7 +5281,8 @@ def _plate_rotational_restraint(
     difference = h(mean + half) - h(mean - half)
     with np.errstate(divide="ignore", invalid="ignore"):
         restraint = (4.0 * rigidity * half / difference).real
-    buckled = axial_force * k2 + transverse_force * across >= rigidity * (k2 + across) ** 2
+    across = _strip_wave_numbers(-mean, spacing, alike)
+    buckled = np.any(axial_force * k2 + transverse_force * across >= rigidity * (k2 + across) ** 2, axis=0)
     return np.where(buckled, 0.0, np.maximum(restraint, 0.0))
 
 
@@ -5505,12 +5533,11 @@ def _tripping_stresses(panel: S3PanelInput, stiffener_stress: float) -> tuple[np
     k = waves * math.pi / length
     stiffness, work, one_sided, varying = _tripping_matrices(panel, k)
     rigidity = _plate_bending_rigidity(panel)
-    across = (math.pi / spacing) ** 2
     ends = (panel.transverse_stress_1, panel.transverse_stress_2)
     transverse = max(ends) + (panel.mean_transverse_stress - max(ends)) / waves
     shear = _plate_strip_shear_buckling(panel, length, spacing, plate, panel.shear_stress)
     shear_share = 0.0 if shear is None else 1.0 / shear["factor"] ** 2
-    plate_buckling = rigidity * (np.square(k) + across) ** 2 / across
+    plate_buckling = {alike: _strip_transverse_buckling_force(rigidity, spacing, k, alike) for alike in (False, True)}
 
     cases = []
     for alike in (False, True) if one_sided else (False,):
@@ -5526,7 +5553,7 @@ def _tripping_stresses(panel: S3PanelInput, stiffener_stress: float) -> tuple[np
             spacing,
             k,
             factor * panel.axial_stress * plate,
-            factor * transverse * plate + factor**2 * shear_share * plate_buckling,
+            factor * transverse * plate + factor**2 * shear_share * plate_buckling[alike],
             alike,
         )
 
@@ -5667,13 +5694,13 @@ class _CoupledTripping:
         self.k = self.waves * math.pi / length
         stiffness, work, one_sided, self.varying = _tripping_matrices(panel, self.k)
         self.rigidity = _plate_bending_rigidity(panel)
-        across = (math.pi / spacing) ** 2
         shear = _plate_strip_shear_buckling(panel, length, spacing, panel.plate_thickness, panel.shear_stress)
-        self.shear_force = (
-            0.0
+        self.shear_force = {
+            alike: 0.0
             if shear is None
-            else self.rigidity * (np.square(self.k) + across) ** 2 / across / shear["factor"] ** 2
-        )
+            else _strip_transverse_buckling_force(self.rigidity, spacing, self.k, alike) / shear["factor"] ** 2
+            for alike in (False, True)
+        }
         self.cases = []
         for alike in (False, True) if one_sided else (False,):
             case = stiffness.copy()
@@ -5735,7 +5762,7 @@ class _CoupledTripping:
                 panel.stiffener_spacing,
                 self.k,
                 plate_force[:, None],
-                load_factor * self.transverse_at_places * plate + load_factor**2 * self.shear_force,
+                load_factor * self.transverse_at_places * plate + load_factor**2 * self.shear_force[alike],
                 alike,
             )
             held = np.sqrt(self.between @ restraint) * self.sine
@@ -5801,6 +5828,7 @@ class _CoupledTripping:
                     low *= 0.5 if side < 0 else 1.0
                     side = -1
                 if abs(value) < 1.0e-12:
+                    left = trial
                     break
             upper = left
             found = left, waves
