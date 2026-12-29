@@ -58,7 +58,13 @@ def continuous_usage(panel, result):
     stiffener = load * panel.axial_stress + shed - NU * transverse * sec_.plate / sec_.area
     plate = stiffener + NU * transverse
     moment = panel.pressure * panel.stiffener_spacing * panel.length ** 2 / 12 * shape
-    pressure = np.abs(moment)
+    # Moment that a yielding flange has passed on: M'' + (N / E I) M = 0, symmetric, with the given value at the frame.
+    # Hinges at the frames: smooth at midspan.  Hinge at midspan: no rotation at the frames.  Flange compression positive.
+    angle, half = np.pi * np.emath.sqrt(load * panel.axial_stress * sec_.area / result.diagnostics['sniped_column_force']), np.minimum(x, 1 - x)
+    signed = {1.0: -moment, -1.0: moment, 0.0: 0 * moment}
+    for side, moved in state['plastic_moments'].items():
+        shape = np.real(np.cos(angle * (0.5 - half)) / np.cos(angle / 2) if moved['at_frames'] else np.cos(angle * half))
+        signed[{'plate': 1.0, 'stiffener': -1.0}[side]] += moved['end'] * shape
     bow = state['lateral_deformation_moment']['moment'] * np.sin(math.pi * x)
     # warping stress of the tripping imperfection: sin(m pi x / L), the envelope between the outer crests, largest of all m; and the
     # one of the coupled half-waves (test_verification_trip.py and test_verification_trip_r1.py check their size)
@@ -71,11 +77,10 @@ def continuous_usage(panel, result):
              for sign in (1.0, -1.0, 0.0)}
     fys, fyp = panel.yield_stress_stiffener, panel.yield_stress_plate
     usage = {}
-    for name, moments, more in (('support', pressure, 0 * bow), ('any', pressure + bow, bow)):
-        usage[name] = max(max((np.abs(stiffener - sign * moment * sec_.top / sec_.inertia) + more * sec_.top / sec_.inertia + twist[sign]).max() / fys
-                              for sign in twist),
-                          (np.abs(stiffener) + moments * abs(sec_.z - panel.plate_thickness / 2) / sec_.inertia).max() / fys,
-                          (np.abs(plate) + moments * sec_.bottom / sec_.inertia).max() / fyp)
+    for name, more in (('support', 0 * bow), ('any', bow)):
+        usage[name] = max(max((np.abs(stiffener + signed[sign] * sec_.top / sec_.inertia) + more * sec_.top / sec_.inertia + twist[sign]).max() / fys,
+                              (np.abs(stiffener) + (np.abs(signed[sign]) + more) * abs(sec_.z - panel.plate_thickness / 2) / sec_.inertia).max() / fys,
+                              (np.abs(plate) + (np.abs(signed[sign]) + more) * sec_.bottom / sec_.inertia).max() / fyp) for sign in signed)
     return usage['any'], usage
 
 
@@ -99,7 +104,7 @@ def test_plate_and_stiffener_share_the_axial_force_at_equal_strain(sx, sy, sy2):
     assert force == pytest.approx(load * sx * sec_.area, rel=1e-12, abs=1e-6 * sec_.area)
 
 
-def test_transverse_tension_loads_the_stiffener():
+def test_transverse_tension_loads_the_stiffener(monkeypatch):
     '''Only sigma_y = -340 and pressure: the stiffener is compressed by 0.3 x 340 x 15580 / 18548 = 85.7 MPa at the
     applied load.  Together with p s L^2 / 12 the flange exceeds yield; without the strain of the plate it does not.'''
     panel = s3(*STOCKY[0], ('Angle', 150, 8, 44, 14), fy=355, sy=-340, p=0.55)
@@ -107,6 +112,9 @@ def test_transverse_tension_loads_the_stiffener():
     axial = 0.3 * 340 * sec_.plate / sec_.area
     bending = 0.55 * 410 * 1600 ** 2 / 12 * sec_.top / sec_.inertia
     assert bending < 355 < axial + bending
+    # The flange passes moment on to midspan (test_verification_hinge.py): 0.980 instead of 1.006, governed by the plate at 340 / 355 = 0.958 and more.
+    assert 0.958 < solve(panel).ultimate_usage_factor < 0.99
+    monkeypatch.setattr(S, 'ELASTIC_MOMENTS_UP_TO', math.inf)
     assert solve(panel).ultimate_usage_factor > 1
 
 

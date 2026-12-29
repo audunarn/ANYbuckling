@@ -336,8 +336,10 @@ def test_shape_of_the_tripping_stress():
         assert shape[outer] == pytest.approx(np.sin(m * math.pi * x[outer]))
 
 
-def test_no_tripping_stress_at_the_frame():
-    '''The frame holds the section: with a large support moment the flange at the frame has the axial and the bending stress only.'''
+def test_no_tripping_stress_at_the_frame(monkeypatch):
+    '''The frame holds the section: with a large support moment the flange at the frame has the axial and the bending stress only.
+    Elastic moments: near yield the flange passes moment on to midspan (test_verification_hinge.py).'''
+    monkeypatch.setattr(S, 'ELASTIC_MOMENTS_UP_TO', math.inf)
     panel = s3(3000, 760, 26, ('T-bar', 355, 12, 120, 15), sx=100, p=0.5)
     sec_ = S.build_section_properties(panel)
     config = S.S3SolverConfig()

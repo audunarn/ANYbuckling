@@ -9016,8 +9016,8 @@ def _continuous_stiffener_yield_ratios(
     the stiffener and the outer surface of the plate; axial stresses of
     :func:`_transverse_strain_shares`.
 
-    Where the largest ratio reaches ``elastic_up_to`` a flange that yields in
-    tension may pass moment on to the rest of the span, :func:`_move_moments`.
+    Where the largest ratio reaches ``elastic_up_to`` a flange that yields may
+    pass moment on to the rest of the span, :func:`_move_moments`.
     """
 
     uniform = panel.transverse_stress_1 == panel.transverse_stress_2
@@ -9102,6 +9102,7 @@ def _continuous_stiffener_yield_ratios(
         pressure_moment <= 0.0
         or not elastic_up_to <= largest < math.inf
         or torsional["tripped"]
+        or torsional["plastic_varying_stress"] is None
         or parameter >= 0.5 * math.pi * (1.0 - 1.0e-9)
     ):
         return result
@@ -9116,12 +9117,17 @@ def _continuous_stiffener_yield_ratios(
         )
     ]
     moment, warping, plastic = _move_moments(
-        lines, np.array(sides), moment, warping, parameter, envelope, torsional["plastic_varying_stress"], elastic_up_to
+        lines, np.array(sides), moment, warping, parameter, envelope, torsional["plastic_varying_stress"], elastic_up_to,
+        _plate_ratio_under_pressure(panel, load_factor),
     )
-    return {**ratios(), "plastic_moments": plastic} if plastic else result
+    if not plastic:
+        return result
+    twists = {sign: tuple(map(float, warping[sides.index(sign)])) for sign in (1.0, -1.0) if _SIDE_NAMES[sign] in plastic}
+    return {**ratios(), "plastic_moments": plastic, "plastic_varying_stress": twists}
 
 
-# From this part of the yield limit on, moments may move from a flange that yields in tension.  Below, the elastic
+_SIDE_NAMES = {1.0: "plate", -1.0: "stiffener"}
+# From this part of the yield limit on, moments may move from a flange that yields.  Below, the elastic
 # moments show that the panel holds; the capacity does not depend on the value.
 ELASTIC_MOMENTS_UP_TO = 0.9
 # The twist follows from the moments: its slope is taken from the last trial.  Every trial is a state in equilibrium.
@@ -9137,14 +9143,16 @@ def _move_moments(
     envelope: np.ndarray,
     varying_stress: Any,
     enough: float,
+    plate_ratio: float,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, _PlasticMoment]]:
-    """Return moments, warping stresses and plastic moments after a flange that yields in tension has passed moment on.
+    """Return moments, warping stresses and plastic moments after a flange that yields has passed moment on.
 
     The pressure ``q`` per length and the axial force fix the moments of a
     span but for the end moment.  Elastic spans have ``q L^2 / 12`` at the
     frames and ``q L^2 / 24`` at midspan, together ``q L^2 / 8``.  When the
     flange yields in tension, at the frame (pressure on the stiffener side) or
-    at midspan (pressure on the plate side), that section goes on turning at
+    at midspan (pressure on the plate side), or in compression at the frame
+    (pressure on the plate side), that section goes on turning at
     the moment it has, and more load is carried by the others.  The moments
     then differ from the elastic ones by those of :class:`_PlasticMoment`,
     which need no load: the state is in equilibrium, also of second order, and
@@ -9155,15 +9163,19 @@ def _move_moments(
     before with the moment it then has: compression of the flange with its
     outstand buckling, tripping with the new moments along the span, the bow,
     the root of the web and the plate.  Moment is moved only until one of these
-    has the same ratio.  A flange in compression passes nothing on: it may
-    trip or buckle when it yields.  Steel in tension does not, so there is no
-    condition on the section.  The shear force at the frame is ``q L / 2`` with
-    any end moment.
+    has the same ratio.  Steel that yields in tension does not buckle.  A
+    flange in compression at the frame keeps its limit stress, yield or the
+    outstand buckling stress if that is lower (a buckled outstand carries on
+    at that stress), and its tripping is checked with the moments after the
+    move.  At midspan it passes nothing on: the bow grows there.  So there is
+    no condition on the section.  The shear force at the frame is ``q L / 2``
+    with any end moment.
 
     ``lines`` are the checks: ratio of the axial stress, change with the moment
     and with the warping stress.  The second half of them is for tension.
     ``varying_stress`` as in :func:`_stiffener_torsional_deformation_stress`.
-    Below the ratio ``enough``, which passes, no more moment is moved.
+    Below the ratio ``enough``, which passes, no more moment is moved, and not
+    below ``plate_ratio``, :func:`_plate_ratio_under_pressure`.
     """
 
     base = np.stack([np.broadcast_to(line[0], moment.shape[1:]) for line in lines])[:, None, :]
@@ -9174,27 +9186,25 @@ def _move_moments(
         ratios = base + per_moment * moment + per_twist * warping
         check, row, station = np.unravel_index(int(np.argmax(ratios)), ratios.shape)
         side, at_frames = float(sides[row]), int(station) in (0, len(envelope) - 1)
-        name = "plate" if side > 0.0 else "stiffener"
-        if (
-            side == 0.0
-            or name in moved
-            or check not in (len(lines) // 2, len(lines) // 2 + 1)
-            or not moment[row, station] < 0.0
-            or at_frames != (side < 0.0)
-        ):
+        name = _SIDE_NAMES.get(side)
+        tension = check in (len(lines) // 2, len(lines) // 2 + 1) and moment[row, station] < 0.0 and at_frames == (side < 0.0)
+        compression = check == 0 and moment[row, station] > 0.0 and at_frames and side > 0.0
+        if side == 0.0 or name in moved or not (tension or compression):
             break
         rows = sides == side
-        shape = _PlasticMoment(1.0, at_frames).shape(parameter, _CONTINUOUS_STATIONS)[0]
+        # Away from the yielding flange: the moment that is added relieves it.
+        direction = 1.0 if tension else -1.0
+        shape = direction * _PlasticMoment(1.0, at_frames).shape(parameter, _CONTINUOUS_STATIONS)[0]
         held, elastic_twist = moment[rows], warping[row]
         start = ratios[:, rows]
         # Without pressure nothing can move, and the other side of the pressure has its own moments.
-        floor = max(enough, float(np.max(ratios[:, ~rows & done])))
+        floor = max(enough, plate_ratio, float(np.max(ratios[:, ~rows & done])))
         best, twist_rate, twist = float(ratios[check, row, station]), np.zeros(len(shape)), None
         for _ in range(MOMENT_TRIALS):
             end = _least_largest(start, per_moment * shape + per_twist * twist_rate, floor)
             if not end > 0.0:
                 break
-            plastic = _PlasticMoment(end, at_frames)
+            plastic = _PlasticMoment(float(direction * end), at_frames)
             varying = varying_stress(side, plastic)
             if varying is None:
                 break
@@ -9209,10 +9219,31 @@ def _move_moments(
         if twist is None:
             break
         moment, warping = moment.copy(), warping.copy()
-        moment[rows] += moved[name].end * shape
+        moment[rows] += abs(moved[name].end) * shape
         warping[rows] = twist
         done = done | rows
     return moment, warping, moved
+
+
+def _plate_ratio_under_pressure(panel: S3PanelInput, load_factor: float) -> float:
+    """Return the ratio of the plate that carries the pressure to the stiffeners and the in-plane stresses as well.
+
+    A span whose moments have moved is in equilibrium only if the pressure
+    reaches the stiffeners.  A plate strip clamped at them (width ``s``,
+    thickness ``t``) carries ``4 f_y (t / s)^2`` with hinges at the edges and
+    in the middle.  A rectangular section with the part ``m`` of its plastic
+    moment has ``sqrt(1 - m)`` of its strength left for membrane stresses.
+    Membrane action of the deflected plate is not counted on.
+    """
+
+    strength = max(panel.yield_stress_plate, EPS)
+    bending = abs(panel.pressure) / (4.0 * strength * (panel.plate_thickness / max(panel.width, EPS)) ** 2)
+    if not bending < 1.0:
+        return math.inf
+    return max(
+        _stress_von_mises(load_factor * panel.axial_stress, load_factor * transverse, load_factor * panel.shear_stress)
+        for transverse in (panel.transverse_stress_1, panel.transverse_stress_2)
+    ) / (strength * math.sqrt(1.0 - bending))
 
 
 def _least_largest(values: np.ndarray, slopes: np.ndarray, floor: float) -> float:
@@ -9921,11 +9952,18 @@ def _stiffener_yield_ratios(
             float(lateral_deformation["moment"]),
             column_force,
             "both" if config.continuous_pressure_side == "both" else panel.pressure_side,
-            elastic_up_to,
+            # The pressure alone is judged with the elastic moments: a stiffener that yields or trips then is refused.
+            elastic_up_to if load_factor > 0.0 else math.inf,
         )
         plastic_moments = branches["plastic_moments"]
+        if plastic_moments:
+            torsional_deformation["varying_stress"] = {
+                **(torsional_deformation["varying_stress"] or {}), **branches["plastic_varying_stress"]
+            }
         si_stress, pi_stress = branches["stiffener_induced"], branches["plate_induced"]
         si_moment, pi_moment = si_stress["moment"], pi_stress["moment"]
+    # A function: not for the diagnostics.
+    del torsional_deformation["plastic_varying_stress"]
     si_moment_stress = si_moment / max(stiffener_section.top_section_modulus, EPS)
     pi_moment_stress = pi_moment / max(stiffener_section.attached_plate_section_modulus, EPS)
     if math.isnan(torsional_deformation["stress"]):
