@@ -550,13 +550,15 @@ def test_s2_transverse_gradient_uses_rp_c201_6_8_design_stress(family):
 # ---------------------------------------------------------------------------------------------------------------------
 # U9 -- yield checks: sigma_y varies along the length, U3 sigma_x across the width
 # ---------------------------------------------------------------------------------------------------------------------
-def _reference_plate_yield_ratio(panel, modes, amplitudes, field, x_values, y_values):
+def _reference_plate_yield_ratio(panel, modes, amplitudes, field, x_values, y_values, strain_share=0.0):
     total = np.asarray(amplitudes) + np.asarray([mode.imperfection for mode in modes])
     second = np.einsum('hij,i,j->h', field.coupling, total, total) - field.imperfection_offset
     gx, gy = field.grid_x_fractions, field.grid_y_fractions
     # RP-C201 Fig 6-5 / 6-6: sigma_x varies across the width (y), sigma_y along the length (x).
     sigma_x = x_values[0] + (x_values[1] - x_values[0]) * gy + field.sigma_x_grid @ second
     sigma_y = y_values[0] + (y_values[1] - y_values[0]) * gx + field.sigma_y_grid @ second
+    # Equal axial strain of plate and stiffener: nu A_s / A of the applied transverse stress.
+    sigma_x = sigma_x + strain_share * (y_values[0] + (y_values[1] - y_values[0]) * gx)
     tau = panel.shear_stress + field.tau_grid @ second
     vm = np.sqrt(np.maximum(sigma_x ** 2 - sigma_x * sigma_y + sigma_y ** 2 + 3.0 * tau ** 2, 0.0))
     return float(vm.max()) / panel.yield_stress_plate
@@ -573,7 +575,8 @@ def test_u9_s3_plate_yield_uses_transverse_stress_along_the_stiffener(target):
     amplitudes = [6.0 if mode.family == 'local' and (mode.m, mode.n) == target else 0.0 for mode in modes]
     field = S.build_membrane_field(modes, panel.length, panel.width, panel.plate_thickness, E,
                                    [mode.imperfection for mode in modes], config.membrane_hot_spot_fractions, NU)
-    expected = _reference_plate_yield_ratio(panel, modes, amplitudes, field, (40.0, 40.0), (150.0, -50.0))
+    expected = _reference_plate_yield_ratio(panel, modes, amplitudes, field, (40.0, 40.0), (150.0, -50.0),
+                                            NU * 3900.0 / (3900.0 + 800.0 * panel.plate_thickness))
     actual = S.yield_utilization(panel, section, section, modes, amplitudes, 1.0, config)['plate']
     assert actual == pytest.approx(expected, rel=1e-9)
 

@@ -215,10 +215,23 @@ def first_singular_load(energy, end, share=0.01, disturbance=1e-5):
     return None if load >= end else load
 
 
+def plate_axial_stress(panel):
+    '''sigma_x of the plate from equal strain (sigma_p - nu sigma_y = sigma_s) and the force sigma_x A = sigma_p A_p + sigma_s A_s.'''
+    if panel.stiffener_boundary == 'Sniped':
+        return panel.axial_stress
+    plate = panel.stiffener_spacing * panel.plate_thickness
+    stiffener = panel.stiffener_height * panel.web_thickness
+    if panel.stiffener_type != 'Flatbar':
+        stiffener += panel.flange_width * panel.flange_thickness
+    return np.linalg.solve([[1, -1], [plate, stiffener]],
+                           [panel.poisson_ratio * panel.transverse_stress_1, panel.axial_stress * (plate + stiffener)])[0]
+
+
 def plate_yield_load(energy, panel, start):
     '''Load factor at first membrane yield of the plate (von Mises, no bending) under uniform stresses, near ``start``.
 
     Stresses at 60 points per half-wave of the shortest wave, edges included; the path is followed at growing load.
+    The plate of a continuous stiffened panel has the axial strain of the stiffeners (:func:`plate_axial_stress`).
     '''
     length, width = energy.size
     px, qy, sine = energy.waves
@@ -227,7 +240,7 @@ def plate_yield_load(energy, panel, start):
     cx, sx, cy, sy = np.cos(np.outer(x, px)), np.sin(np.outer(x, px)), np.cos(np.outer(y, qy)), np.sin(np.outer(y, qy))
     # Airy function a cos(p x) f(q y): f is the cosine, or the sine for products with a cylindrical shape of the S3 panel.
     fy, dy = np.where(sine, sy, cy), np.where(sine, -cy, sy)
-    axial = panel.axial_stress if hasattr(panel, 'stiffener_spacing') else panel.axial_stress_1
+    axial = plate_axial_stress(panel) if hasattr(panel, 'stiffener_spacing') else panel.axial_stress_1
 
     def equilibrium(q, load):
         for _ in range(40):

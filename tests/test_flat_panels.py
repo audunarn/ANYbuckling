@@ -49,7 +49,8 @@ def test_semi_analytical_stiffened_panel(flat_panel_builder):
     # inside the last load step (F6).
     # Review round 4 (item 2): was 1.1402006 with m = 1..11, n = 1, 2; b / t = 57 has 27 x 6 half-waves now.
     # 1.140184 with 34 x 10, independent equilibrium and yield check with them 1.140206.
-    assert results['ultimate UF raw'] == pytest.approx(1.1401842, rel=1e-6)
+    # Stiffener stress (specs/stf.md): was 1.1401842; equal axial strain of plate and stiffener, independent check 1.136713.
+    assert results['ultimate UF raw'] == pytest.approx(1.136646, rel=1e-6)
     # UFs include the material factor of 1.15
     assert results['ultimate UF'] == pytest.approx(results['ultimate UF raw'] * 1.15, rel=1e-9)
     assert results['selected UF'] == results['ultimate UF']

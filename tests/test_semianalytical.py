@@ -53,7 +53,10 @@ def test_solve_s3_panel():
     # inside the last load step (F6).
     # Review round 4 (item 2): was 1.1402006 with m = 1..11, n = 1, 2; b / t = 57 has 27 x 6 half-waves now.
     # 1.140184 with 34 x 10, independent equilibrium and yield check with them 1.140206.
-    assert result.ultimate_usage_factor == pytest.approx(1.1401842, rel=1e-6)
+    # Stiffener stress (specs/stf.md): was 1.1401842; plate and stiffener have the same axial strain now, sigma_x of the
+    # plate + nu sigma_y A_s / A.  Independent equilibrium and yield check with it, 34 x 10: 1.136713.
+    assert result.ultimate_usage_factor == pytest.approx(1.136713, rel=1e-4)
+    assert result.ultimate_usage_factor == pytest.approx(1.136646, rel=1e-6)
 
 
 def test_solve_u3_panel():
@@ -82,7 +85,8 @@ def test_original_parity_with_fixed_mode_basis():
     u3 = solve_u3_panel(row_to_u3_input(U3_ROW), fixed)
 
     assert s3.buckling_usage_factor == pytest.approx(1.445366740628527, rel=1e-6)
-    assert s3.ultimate_usage_factor == pytest.approx(1.0461454, rel=1e-6)
+    # Was 1.0461454 with the nominal sigma_x in the plate; independent check with equal axial strain: 1.043300.
+    assert s3.ultimate_usage_factor == pytest.approx(1.0432995, rel=1e-6)
     assert u3.buckling_usage_factor == pytest.approx(1.5899034146913802, rel=1e-6)
     assert u3.ultimate_usage_factor == pytest.approx(0.9165832, rel=1e-6)
 
