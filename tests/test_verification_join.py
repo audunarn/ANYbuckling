@@ -174,8 +174,12 @@ def test_design_usage_of_tripping_that_is_not_a_number_is_refused(monkeypatch):
     (('T-bar', 665, 12, 160, 40), (2400, 870, 12, 315), dict(sx=90, tau=30), None),
     (('T-bar', 665, 12, 160, 40), (2400, 870, 12, 315), dict(sx=90, sy=10, tau=10), 0.921),
 ])
-def test_plate_check_has_the_applied_stresses(stiffener, shape, loads, finite_elements):
-    '''The factor A / A_plate (here 2.4) on the transverse and shear stress belongs to the check of the stiffened panel only.'''
+def test_plate_check_has_the_applied_stresses(monkeypatch, stiffener, shape, loads, finite_elements):
+    '''The factor A / A_plate (here 2.4) on the transverse and shear stress belongs to the check of the stiffened panel only.
+
+    "mechanical" also counts the bending of the buckles, which is left out here: the stresses are to be the same.
+    '''
+    monkeypatch.setattr(S, '_plate_section_ratio', S._plate_yield_ratio)
     length, spacing, plate, fy = shape
     panel = s3(length, spacing, plate, stiffener, fy=fy, end='Sniped', **loads)
     puls, mechanical = (solve(panel, sniped_stress_convention=name) for name in ('puls', 'mechanical'))
