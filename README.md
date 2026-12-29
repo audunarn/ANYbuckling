@@ -65,6 +65,20 @@ not include it, so check it in addition to them. With lateral pressure and
 `material_factor != 1` the UFs are the larger of `raw UF * gamma_M` and the UF
 solved with `fy / gamma_M`, because the pressure is held fixed in the solve.
 
+Continuous stiffeners with lateral pressure: a flange that yields passes bending
+moment on along the span, from the frame to midspan or back, as far as the
+rest of the section and the plate can take it. The ultimate UF is therefore
+lower than at first yield; the pressure alone must still be carried elastically.
+The ultimate UF also asks whether the plate between the stiffeners carries the
+pressure together with the in-plane stresses (yield lines, von Mises). Where
+this governs, `collapse_state` is `'plate-under-pressure'`. Strips of the plate
+that hang between the stiffeners count as carrying the pressure, whatever their
+deflection. Above about the plastic load of the plate strip,
+`4 fy (t / s)^2`, the UF can therefore be too low: by up to 26 % against shell
+models. It was also up to 36 % too high. Continuous panels above that
+pressure get low confidence, with the reason
+`pressure-above-plastic-capacity-of-plate`.
+
 Sniped stiffeners (`set_puls_parameters(stiffener_end='Sniped')`): the axial
 force enters through the plate alone, and its eccentricity bends the stiffener.
 By default transverse stress and shear are also multiplied by total area / plate
@@ -72,6 +86,15 @@ area in the ultimate UF, as PULS does. This is a PULS convention without a
 mechanical derivation; `set_puls_parameters(sniped_stress_convention='mechanical')`
 uses the applied stresses. `'sniped stress convention'` in the result tells which
 one was used. The elastic buckling UF always uses the applied stresses.
+With `'mechanical'` the check of the plate also counts the bending of its
+buckles, with the split between twist and bending that is best for the plate.
+Against 48 nonlinear shell models the UF was 0.95 to 1.42 times that at the
+maximum load (`'puls'`: 0.93 to 1.75).
+The eccentricity acts over the whole span, so the plate carries 1.3 to 2 times the
+mean axial stress. The ultimate UF includes buckling of the plate under that
+stress, always with the applied transverse and shear stress; the elastic buckling
+UF does not. It also bends the stiffener flange into
+tension, which is counted in the check of tripping.
 
 The torsional buckling strength of stiffeners (RP-C201 sec. 7.5.2) uses
 `beta = 1.0`. The standard also allows eq. (7.35), which gives a higher strength,
