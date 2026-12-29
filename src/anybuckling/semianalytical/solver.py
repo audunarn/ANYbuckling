@@ -8737,7 +8737,7 @@ class _SnipedPlate:
         self.plate_area = panel.width * panel.plate_thickness
         self.bar_area, length = _sniped_plate_bar(panel, section)
         self.transfer = 1.0
-        if length > 0.0:
+        if length != 0.0:  # also not a number
             # 1 - cosh(middle) / cosh(half): the two ends of a short panel share the span.
             half = 0.5 * panel.length / length
             middle = half - 0.5 * min(panel.width, panel.length) / length
@@ -8870,7 +8870,7 @@ def _sniped_plate_capacity(plate: _SnipedPlate, capacity: float, runtime: RitzRu
         found = _sniped_plate_failure(plate, capacity, runtime)
     except (ArithmeticError, ValueError, np.linalg.LinAlgError):
         return None
-    return found if found is not None and math.isfinite(found) else None
+    return found if found is not None and 0.0 < found < math.inf else None
 
 
 def _sniped_plate_failure(plate: _SnipedPlate, capacity: float, runtime: RitzRuntime) -> float | None:

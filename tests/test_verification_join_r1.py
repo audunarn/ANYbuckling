@@ -230,6 +230,15 @@ def test_sniped_plate_with_a_ratio_that_is_none(monkeypatch, bad, convention):
     assert not result.valid or result.ultimate_usage_factor == pytest.approx(normal.ultimate_usage_factor, rel=1e-6)
 
 
+def test_length_of_the_force_transfer_that_is_not_a_number(monkeypatch):
+    """It was taken as a transfer over no length: a stiffener that carries its full share from the end on."""
+    panel = s3(2000, 800, 12, ('T-bar', 300, 12, 100, 16), end='Sniped', sx=160)
+    assert solve(panel).valid
+    bar = S._sniped_plate_bar
+    monkeypatch.setattr(S, '_sniped_plate_bar', lambda *args: (bar(*args)[0], math.nan))
+    assert not solve(panel).valid
+
+
 @pytest.mark.parametrize('bad', [math.nan, -math.inf, -1.0])
 def test_plate_under_pressure_that_is_not_a_number(monkeypatch, bad):
     panel = s3(3900, 650, 16, ('L-bulb', 340, 15, 64, 36.82), fy=265, sx=-39, sy=65, tau=-130, p=0.38)
