@@ -65,6 +65,11 @@ not include it, so check it in addition to them. With lateral pressure and
 `material_factor != 1` the UFs are the larger of `raw UF * gamma_M` and the UF
 solved with `fy / gamma_M`, because the pressure is held fixed in the solve.
 
+Continuous stiffeners with lateral pressure: a flange that yields passes bending
+moment on along the span, from the frame to midspan or back, as far as the
+rest of the section and the plate can take it. The ultimate UF is therefore
+lower than at first yield; the pressure alone must still be carried elastically.
+
 Sniped stiffeners (`set_puls_parameters(stiffener_end='Sniped')`): the axial
 force enters through the plate alone, and its eccentricity bends the stiffener.
 By default transverse stress and shear are also multiplied by total area / plate
