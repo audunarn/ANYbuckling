@@ -242,7 +242,14 @@ def test_restraint_of_a_wide_plate_is_gone_when_the_first_half_waves_across_buck
     held = np.array([S._plate_rotational_restraint(d, s, np.array([k]), along, share * critical, alike)[0] for share in shares])
     assert (held[shares > 1.001] == 0).all()
     assert (np.diff(held) <= 1e-9 * held[0]).all()
-    assert held[0] > 0
+    # Before that: the edge moments M turn the edges by the sum of 4 M / s q_n / (D (k^2 + q_n)^2 - N_x k^2 - N_y q_n); plates on both sides.
+    numbers = np.arange(2 if alike else 1, 400000, 2)
+    q = (numbers * math.pi / s) ** 2
+    rest = s ** 2 / math.pi ** 2 / 2 / (numbers[-1] + 1)
+    for share in (0.0, 0.2, 0.5, 0.8, 0.95, 0.999):
+        turned = 4 / s * (np.sum(q / (d * (k ** 2 + q) ** 2 - along * k ** 2 - share * critical * q)) + rest / d)
+        got = S._plate_rotational_restraint(d, s, np.array([k]), along, share * critical, alike)[0]
+        assert got == pytest.approx(2 / turned, rel=1e-4)
 
 
 def wide_panel(rng):
