@@ -59,8 +59,30 @@ def test_slender_plate_is_not_below_the_finite_element_maximum_load(shape, loads
     assert solve(panel).diagnostics['collapse_state'] == 'sniped-plate'
 
 
+@pytest.mark.parametrize('shape,stiffener_yield,loads,expected,lowest', [
+    # yield of the stiffener under the load that the plate sheds
+    ((2000, 800, 12, ('T-bar', 400, 14, 140, 22), 355), 235, dict(sx=122), 0.795, 0.95),
+    ((1150, 750, 8, ('T-bar', 387.5, 11, 138.5, 17.5), 355), 235, dict(sx=100), 0.971, 0.95),
+    # 7 % below: the plate alone (s/t 39) gets 0.857 of yield, and 0.816 with finite elements; not from the snipe
+    ((1000, 650, 16.5, ('Angle', 339, 8.5, 99.5, 16.5), 355), 355, dict(sx=100), 0.459, 0.92),
+    # shear between the plate and the end of the stiffener
+    ((1800, 700, 16, ('T-bar', 400, 18, 150, 25), 355), 355, dict(sx=162, sy=10, tau=20), 0.975, 0.95),
+    ((2000, 750, 15, ('Flatbar', 435.5, 27, 0, 0), 355), 355, dict(sx=100, sy=14, tau=33), 0.637, 0.95),
+    ((2350, 700, 17, ('Angle', 398, 12, 132, 22), 355), 355, dict(sx=100, sy=6, tau=39), 0.514, 0.95),
+    # short bays with heavy stiffeners
+    ((1200, 800, 10, ('T-bar', 450, 18, 150, 25), 355), 355, dict(sx=100), 0.916, 0.95),
+    ((950, 900, 10, ('Flatbar', 479, 30, 0, 0), 355), 355, dict(sx=100), 0.962, 0.95),
+    ((650, 650, 8, ('Angle', 388.5, 12, 112, 18.5), 355), 355, dict(sx=100), 0.856, 0.95),
+])
+def test_effects_left_out_do_not_make_the_result_unsafe(shape, stiffener_yield, loads, expected, lowest):
+    '''Usage factor at the maximum load of nonlinear shell models, 12 or 16 elements over the spacing.'''
+    panel = replace(sniped(shape, **loads), yield_stress_stiffener=stiffener_yield)
+    for convention in ('puls', 'mechanical'):
+        assert lowest * expected <= usage(panel, sniped_stress_convention=convention) <= 1.25 * expected
+
+
 @pytest.mark.parametrize('shape,loads,before', [
-    # values of 9fd9f04, confirmed by the same finite element models (0.921, <= 0.520, 0.445, <= 0.499)
+    # values of 9fd9f04, confirmed by the same finite element models (0.921, 0.439, 0.445, 0.450)
     (TEE_559, dict(sx=250, sy=80, tau=50), 0.967),
     (TEE_673, dict(sx=60, sy=50, tau=-50), 0.653),
     (ANGLE_3039, dict(sx=90, tau=10), 0.458),

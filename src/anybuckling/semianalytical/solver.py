@@ -7726,6 +7726,14 @@ class _SnipedPlate:
     is lost.  The stresses do not grow in proportion, but up to
     that limit the plate is elastic, so only the end state counts: the panel
     fails at ``capacity(load) = load``.
+
+    Left out: yield at the root of the stiffener under the load that the plate
+    sheds, the shear between the end of the stiffener and the plate, and the
+    spread of the axial stress over the span of a short bay.  They are local;
+    in nonlinear shell models of panels where each is large the usage factor
+    without them is not more than 5 % below the one at the maximum load (in
+    one of nine 7 %, of which 5 % is in the plate without stiffeners), and
+    with them it would be up to 1.3 times that.
     """
 
     def __init__(
