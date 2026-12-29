@@ -56,9 +56,9 @@ def test_nan_setting_no_longer_hides_a_failing_panel():
 
 
 @pytest.mark.parametrize('missing', [math.nan, None])
-def test_missing_ratio_counts_as_the_largest(missing):
-    assert S._largest_usage(0.5, missing) == S._largest_usage(missing, 0.5) == math.inf
-    assert S._largest_usage(0.5, 0.7) == 0.7
+def test_missing_ratio_is_not_dropped(missing):
+    assert math.isnan(S._largest_ratio(0.5, missing)) and math.isnan(S._largest_ratio(missing, 0.5))
+    assert S._largest_ratio(0.5, 0.7) == 0.7
     kept = S._usable_factor_rows([{'factor': 2.0}, {'factor': missing}, {'factor': math.inf}, {'factor': -1.0}])
     assert [row['factor'] for row in kept] == [2.0, S.UNDETERMINED_FACTOR]
 

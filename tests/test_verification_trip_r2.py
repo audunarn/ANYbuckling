@@ -70,3 +70,39 @@ def test_one_cache_for_different_settings_gives_the_values_of_each():
         assert np.array_equal(fresh, cached)
         values.append(fresh[0, 1])
     assert len(set(values)) > 2 and len(cache) == 4
+
+
+# --- ratios that are no usable number --------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('wrong', [-math.inf, math.nan, -0.2])
+def test_ratio_that_is_not_a_usable_number_refuses_the_panel(monkeypatch, wrong):
+    '''-inf is the smallest of all, so the check was dropped: UF 1.032 -> 0.627, valid.  From zero load or only from half of the capacity on.'''
+    panel, plate = s3(3000, 700, 12, ('T-bar', 300, 11, 100, 14), sx=50, tau=200), u3(3000, 700, 14, sx=100, tau=20)
+    capacity = 1 / solve(panel).ultimate_usage_factor
+    assert capacity < 1 and S.solve_u3_panel(plate).valid
+    original = S._plate_yield_ratio
+
+    def broken(panel, modes, amplitudes, load_factor, *args):
+        return wrong if load_factor >= start else original(panel, modes, amplitudes, load_factor, *args)
+
+    monkeypatch.setattr(S, '_plate_yield_ratio', broken)
+    for start in (0.0, 0.5 * capacity):
+        for result in (solve(panel), S.solve_u3_panel(plate)):
+            assert not result.valid and result.ultimate_usage_factor is None
+
+
+@pytest.mark.parametrize('part', ['stiffener_induced', 'plate_induced'])
+def test_negative_infinite_stiffener_ratio_refuses_the_panel(monkeypatch, part):
+    original = S._continuous_stiffener_yield_ratios
+
+    def broken(*args, **kwargs):
+        found = original(*args, **kwargs)
+        return {**found, part: {**found[part], 'ratio': -math.inf}}
+
+    monkeypatch.setattr(S, '_continuous_stiffener_yield_ratios', broken)
+    assert not solve(s3(3000, 700, 12, ('T-bar', 300, 11, 100, 14), sx=50, tau=200)).valid
+
+
+def test_infinite_ratio_is_a_failure_and_no_missing_value():
+    assert S._largest_ratio(0.5, math.inf) == math.inf
+    assert all(math.isnan(S._largest_ratio(0.5, wrong)) for wrong in (math.nan, None, -math.inf, -1e-3))

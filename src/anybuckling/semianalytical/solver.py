@@ -311,12 +311,6 @@ def _checked_setting(value: Any, kind: str, lowest: float) -> Any:
     return value
 
 
-def _largest_usage(*values: float | None) -> float:
-    """Return the largest ratio.  One that is missing or not a number counts as infinite: ``max`` would drop it."""
-
-    return max(math.inf if value is None or math.isnan(value) else value for value in values)
-
-
 def _usable_factor_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return the elastic candidates that can occur.  A factor that is missing or not a number stays, as almost zero."""
 
@@ -1978,7 +1972,7 @@ def _s3_buckling_early_reject_vector(
     )
     if (
         not panel.pressure <= s3_pressure_capacity_limits(panel, section)["minimum"]
-        or pressure_yield["max"] >= config.pressure_yield_limit
+        or not pressure_yield["max"] < config.pressure_yield_limit
     ):
         return np.array([float("inf"), float("inf"), 0.0, float(acceptance_limit)], dtype=float)
 
@@ -7330,7 +7324,42 @@ class _PathResult:
     stability: dict[str, Any] | None = None
 
 
+class _NotANumber(ArithmeticError):
+    """A check on the load path has no value."""
+
+
 def _follow_load_path(
+    path: _LoadPath,
+    amplitudes: Sequence[float],
+    start_ratio: float,
+    yield_ratio: Any,
+    limit: float,
+    reference: Mapping[str, Any],
+    stop: float | None = None,
+) -> _PathResult:
+    """Follow the path from zero load to the first failure, see :func:`_followed_load_path`.
+
+    A yield ratio that is not a number passes every comparison, or fails it,
+    by chance.  Nothing is known about the panel then: the kind is
+    ``non-convergence``, and the panel is refused.  The same goes for an
+    eigenvalue problem without a solution.  An infinite ratio is a failure.
+    """
+
+    def checked(state: Sequence[float], load: float) -> float:
+        value = yield_ratio(state, load)
+        if math.isnan(value):
+            raise _NotANumber
+        return value
+
+    if not math.isnan(start_ratio):
+        try:
+            return _followed_load_path(path, amplitudes, start_ratio, checked, limit, reference, stop)
+        except (_NotANumber, np.linalg.LinAlgError):
+            pass
+    return _PathResult("non-convergence", 0.0, np.asarray(amplitudes, dtype=float))
+
+
+def _followed_load_path(
     path: _LoadPath,
     amplitudes: Sequence[float],
     start_ratio: float,
@@ -7759,6 +7788,15 @@ def _mode_amplitude_summary(
         "max_amplitude": max_amplitude,
         "families": family_maxima,
     }
+
+
+def _largest_ratio(*values: float | None) -> float:
+    """Return the largest ratio, NaN when one of them is missing, negative or not a number: ``max`` would drop it.
+
+    An infinite one stays: the load is beyond a stability limit.
+    """
+
+    return max(values) if all(value is not None and value >= 0.0 for value in values) else math.nan
 
 
 def _stress_von_mises(sigma_x: float, sigma_y: float, tau_xy: float) -> float:
@@ -8665,7 +8703,7 @@ def u3_yield_utilization(
 ) -> dict[str, Any]:
     plate_ratio = _u3_plate_yield_ratio(panel, modes, amplitudes, load_factor, config, runtime)
     return {
-        "max": _largest_usage(plate_ratio),
+        "max": _largest_ratio(plate_ratio),
         "plate": plate_ratio,
         "stiffener": None,
         "stiffener_induced": None,
@@ -8987,7 +9025,7 @@ def _stiffener_yield_ratios(
     si_ratio = si_stress["ratio"]
     pi_ratio = pi_stress["ratio"]
     return {
-        "max": _largest_usage(si_ratio, pi_ratio),
+        "max": _largest_ratio(si_ratio, pi_ratio),
         "stiffener_induced": si_ratio,
         "plate_induced": pi_ratio,
         "effective_axial_stress": effective_axial,
@@ -9033,7 +9071,7 @@ def yield_utilization(
         column_force,
     )
     return {
-        "max": _largest_usage(plate_ratio, stiffener_ratios["max"]),
+        "max": _largest_ratio(plate_ratio, stiffener_ratios["max"]),
         "plate": plate_ratio,
         "stiffener": stiffener_ratios["max"],
         "stiffener_induced": stiffener_ratios["stiffener_induced"],
@@ -9636,7 +9674,7 @@ def _solve_s3_path(
     pressure_preload_response["pressure_capacity_limits"] = pressure_limits
     if (
         not panel.pressure <= pressure_limits["minimum"]
-        or pressure_yield["max"] >= config.pressure_yield_limit
+        or not pressure_yield["max"] < config.pressure_yield_limit
     ):
         return _attach_reliability(
             _invalid_result(
@@ -10107,7 +10145,7 @@ def _solve_u3_path(
     pressure_preload_response["pressure_capacity_limits"] = pressure_limits
     if (
         not panel.pressure <= pressure_limits["minimum"]
-        or pressure_yield["max"] >= config.pressure_yield_limit
+        or not pressure_yield["max"] < config.pressure_yield_limit
     ):
         return _attach_reliability(
             _invalid_u3_result(
