@@ -123,3 +123,36 @@ def test_plate_check_is_absent_without_pressure_and_for_sniped_stiffeners():
     panel = s3(3900, 650, 16, ('L-bulb', 340, 15, 64, 36.82), fy=265, sx=30, sy=50, tau=-100)
     assert solve(panel).diagnostics['plate_under_pressure'] is None
     assert solve(replace(panel, pressure=0.05, stiffener_boundary='Sniped')).diagnostics['plate_under_pressure'] is None
+
+
+# --- 3: one state for yield and tripping ---------------------------------------------------------------------------
+
+def test_yield_and_tripping_use_the_same_moments(monkeypatch):
+    """Row 655: the moments of the span grew by N / 29.6 MN for yield and by N / 50.7 MN for tripping."""
+    panel = s3(5700, 760, 16, ('T-bar', 425, 15, 180, 25), fy=355, sx=90, sy=-20, tau=-10, p=0.19)
+    moved, tripping = [], {}
+    move, field = S._move_moments, S._stiffener_moment_field
+
+    def spy_move(*args):
+        result = move(*args)
+        moved.append((args, result))
+        return result
+
+    def spy_field(panel, section, load, side, x, plastic=None, *rest):
+        if plastic is not None:
+            tripping[plastic] = field(panel, section, load, side, np.array([0.0, 0.5]), plastic, *rest)[0]
+        return field(panel, section, load, side, x, plastic, *rest)
+
+    monkeypatch.setattr(S, '_move_moments', spy_move)
+    monkeypatch.setattr(S, '_stiffener_moment_field', spy_field)
+    S._coupled_tripping.cache_clear()
+    one_side(panel, 'plate')
+    S._coupled_tripping.cache_clear()
+    compared = 0
+    for _, (moment, _, plastics) in moved:
+        if 'plate' in plastics:
+            # the last two rows: bow added and subtracted
+            at = [int(np.argmin(abs(S._CONTINUOUS_STATIONS - place))) for place in (0.0, 0.5)]
+            assert 0.5 * (moment[-1] + moment[-2])[at] == pytest.approx(tripping[plastics['plate']], rel=1e-6)
+            compared += 1
+    assert compared

@@ -5667,12 +5667,15 @@ class _PlasticMoment(NamedTuple):
         return 0.0 if self.at_frames else -2.0 * float(self.shape(parameter, np.asarray(0.5))[1])
 
 
-def _moment_growth_parameter(panel: S3PanelInput, section: S3SectionProperties, load_factor: float) -> float:
-    """Return ``u`` of :func:`_beam_column_shapes` for the applied axial force."""
+def _moment_growth_parameter(
+    panel: S3PanelInput, section: S3SectionProperties, load_factor: float, column_force: float | None = None
+) -> float:
+    """Return ``u`` of :func:`_beam_column_shapes` for the applied axial force, Euler force without ``column_force``."""
 
-    euler_force = math.pi**2 * panel.elastic_modulus * section.inertia_x / panel.length**2
+    if column_force is None:
+        column_force = math.pi**2 * panel.elastic_modulus * section.inertia_x / panel.length**2
     force = load_factor * panel.axial_stress * section.area
-    ratio = min(force / euler_force, 1.0 - 1.0e-6)
+    ratio = min(force / column_force, 1.0 - 1.0e-6)
     return math.copysign(0.5 * math.pi * math.sqrt(abs(ratio)), ratio)
 
 
@@ -5683,6 +5686,7 @@ def _stiffener_moment_field(
     pressure_sign: float,
     x: np.ndarray,
     plastic: _PlasticMoment | None = None,
+    column_force: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the moment of the stiffener with its plating at x / L and its first two derivatives by x.
 
@@ -5701,12 +5705,12 @@ def _stiffener_moment_field(
 
     ``plastic`` is added to the moment of the pressure of a continuous
     stiffener; the force at the kink of a hinge at midspan is not in the second
-    derivative.
+    derivative.  ``column_force`` as in :func:`_moment_growth_parameter`.
     """
 
     length = panel.length
     force = load_factor * panel.axial_stress * section.area
-    parameter = _moment_growth_parameter(panel, section, load_factor)
+    parameter = _moment_growth_parameter(panel, section, load_factor, column_force)
     square = 4.0 * math.copysign(parameter**2, parameter)
     pressure = pressure_sign * panel.pressure * panel.width
     odd = _beam_column_end_difference_shape(parameter, x)
@@ -5865,29 +5869,31 @@ class _CoupledTripping:
         self.crests = [crests[waves] for waves in self.imperfect]
         names = ("bending_shear", "axial_shear", "bending", "vertical", "axial")
         self.forms = np.stack([self.varying[name] for name in names])[:, None]
-        self.known: dict[tuple[float, float], _TrippingState] = {}
+        self.known: dict[tuple[float, float, float | None], _TrippingState] = {}
         self.last_twist: tuple[Any, Any] = (None, None)
 
     PLACES = 11
     # The load paths of the different imperfections pass the same load factors.
     KEPT_STATES, KEPT_WAVES = 48, 120
 
-    def state(self, load_factor: float, pressure_sign: float, also: Sequence[float] = ()) -> _TrippingState:
+    def state(
+        self, load_factor: float, pressure_sign: float, also: Sequence[float] = (), column_force: float | None = None
+    ) -> _TrippingState:
         """Return the matrices at a load factor.
 
         ``also`` names the other directions of the pressure that will be asked for at this load: together they
         take little more time than one.
         """
 
-        state = self.known.get((load_factor, pressure_sign))
+        state = self.known.get((load_factor, pressure_sign, column_force))
         if state is None:
             signs = (pressure_sign, *(sign for sign in also if sign != pressure_sign))
-            calculated = self._states(load_factor, signs)
+            calculated = self._states(load_factor, signs, column_force=column_force)
             state = calculated[0]
             if len(self.all_waves) <= self.KEPT_WAVES:
                 while self.known and len(self.known) + len(signs) > self.KEPT_STATES:
                     del self.known[next(iter(self.known))]
-                self.known.update(zip([(load_factor, sign) for sign in signs], calculated))
+                self.known.update(zip([(load_factor, sign, column_force) for sign in signs], calculated))
         return state
 
     def _states(
@@ -5896,18 +5902,19 @@ class _CoupledTripping:
         pressure_signs: Sequence[float],
         gone: Sequence[np.ndarray] | None = None,
         plastic: _PlasticMoment | None = None,
+        column_force: float | None = None,
     ) -> list[_TrippingState]:
         """Return the matrices for every pressure sign.
 
         ``gone`` tells for every case of neighbours, place and half-wave number where the restraint is left out,
-        ``plastic`` is added to the moments.
+        ``plastic`` is added to the moments, which grow by the axial force up to ``column_force``.
         """
 
         panel, plate = self.panel, self.panel.plate_thickness
         # First axis of all arrays: the pressure sign.
         moment, moment_slope, moment_curvature = np.stack(
             [
-                _stiffener_moment_field(panel, self.section, load_factor, sign, self.everywhere, plastic)
+                _stiffener_moment_field(panel, self.section, load_factor, sign, self.everywhere, plastic, column_force)
                 for sign in pressure_signs
             ],
             axis=1,
@@ -5940,7 +5947,7 @@ class _CoupledTripping:
             for (sine, slope), uniform in zip(self.waveforms, self.uniform)
         ]
         if plastic is not None and not plastic.at_frames:
-            kink = plastic.kink(_moment_growth_parameter(panel, self.section, load_factor))
+            kink = plastic.kink(_moment_growth_parameter(panel, self.section, load_factor, column_force))
             for index, block in enumerate(self.blocks):
                 midspan = math.sqrt(2.0) * np.sin(0.5 * math.pi * self.all_waves[block])
                 bending_shear, axial_shear, bending, vertical, uniform = fields[index]
@@ -6100,6 +6107,7 @@ class _CoupledTripping:
         pressure_signs: Sequence[float],
         scale: float,
         amplitudes: np.ndarray,
+        column_force: float | None = None,
     ) -> dict[float, np.ndarray] | None:
         """Return the envelope of the warping stress at ``_CONTINUOUS_STATIONS``; None when the stiffener has tripped.
 
@@ -6115,16 +6123,19 @@ class _CoupledTripping:
 
         Between the outer crests the envelope of the waves counts, as in
         :func:`_tripping_stress_shape`, and nowhere less than the stress itself.
+
+        ``column_force`` is that of the yield check, whose moments these are.
         """
 
         # The checks at one point of the load path ask for the same twist.
-        asked = load_factor, shed_stress, tuple(pressure_signs), scale, amplitudes.tobytes()
+        asked = load_factor, shed_stress, tuple(pressure_signs), scale, amplitudes.tobytes(), column_force
         if self.last_twist[0] == asked:
             return self.last_twist[1]
         self.last_twist = asked, None
         result = {}
         for sign in pressure_signs:
-            result[sign] = self._twist(self.state(load_factor, sign, pressure_signs), shed_stress, scale, amplitudes)
+            state = self.state(load_factor, sign, pressure_signs, column_force)
+            result[sign] = self._twist(state, shed_stress, scale, amplitudes)
             if result[sign] is None:
                 return None
         self.last_twist = asked, result
@@ -6138,10 +6149,11 @@ class _CoupledTripping:
         scale: float,
         amplitudes: np.ndarray,
         plastic: _PlasticMoment,
+        column_force: float | None = None,
     ) -> np.ndarray | None:
         """Return :meth:`warping_stress` of one direction of the pressure with the moment of a plastic hinge added."""
 
-        state = self._states(load_factor, (pressure_sign,), None, plastic)[0]
+        state = self._states(load_factor, (pressure_sign,), None, plastic, column_force)[0]
         return self._twist(state, shed_stress, scale, amplitudes)
 
     def _twist(
@@ -9403,6 +9415,7 @@ def _stiffener_torsional_deformation_stress(
     config: S3SolverConfig,
     load_factor: float | None = None,
     shed_stress: float = 0.0,
+    column_force: float | None = None,
 ) -> dict[str, Any]:
     """Return the SI-only torsional deformation stress used in stiffener yield.
 
@@ -9430,9 +9443,12 @@ def _stiffener_torsional_deformation_stress(
     direction of the pressure, with the plate at this load; ``plastic_varying_stress`` gives it for one direction
     with the moment of a plastic hinge; ``shed_stress`` is the compression that the buckled
     plate has shed into the stiffener.  ``tripped`` tells that no equilibrium
-    is left.
+    is left.  The moments of a continuous stiffener grow by the axial force up
+    to ``column_force``, as in :func:`_continuous_stiffener_yield_ratios`.
     """
 
+    if panel.stiffener_boundary == "Sniped":
+        column_force = None
     axial_compression = max(effective_axial_stress, 0.0)
     edge_distance = _stiffener_torsional_edge_distance(panel, stiffener_section)
     flange_thickness = 0.0 if panel.stiffener_type == "Flatbar" else panel.flange_thickness
@@ -9492,7 +9508,8 @@ def _stiffener_torsional_deformation_stress(
         def plastic_varying_stress(pressure_sign: float, plastic: _PlasticMoment) -> np.ndarray | None:
             try:
                 return model.plastic_warping_stress(
-                    load_factor, shed_stress, pressure_sign, config.torsional_restraint_factor, amplitudes, plastic
+                    load_factor, shed_stress, pressure_sign, config.torsional_restraint_factor, amplitudes, plastic,
+                    column_force,
                 )
             except _NotANumber:
                 return np.full(len(_CONTINUOUS_STATIONS), math.nan)
@@ -9505,6 +9522,7 @@ def _stiffener_torsional_deformation_stress(
                 _tripping_pressure_signs(panel, config),
                 config.torsional_restraint_factor,
                 amplitudes,
+                column_force,
             )
         except _NotANumber:
             return {**result, "stress": math.nan, "wave_stresses": ()}
@@ -9999,6 +10017,7 @@ def _stiffener_yield_ratios(
         config,
         load_factor,
         effective_axial["membrane_shed_stress"],
+        column_force,
     )
     lateral_deformation = _stiffener_lateral_deformation_moment(
         panel,
