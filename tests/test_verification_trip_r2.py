@@ -267,3 +267,17 @@ def test_negative_infinite_stiffener_ratio_refuses_the_panel(monkeypatch, part):
 def test_infinite_ratio_is_a_failure_and_no_missing_value():
     assert S._largest_ratio(0.5, math.inf) == math.inf
     assert all(math.isnan(S._largest_ratio(0.5, wrong)) for wrong in (math.nan, None, -math.inf, -1e-3))
+
+
+def test_missing_stress_of_one_place_refuses_the_panel(monkeypatch):
+    '''A check that is not a number was skipped when another one of the same stiffener came first.'''
+    panel = s3(3000, 700, 16, ('T-bar', 300, 11, 100, 14), sx=100, p=0.02)
+    original = S._continuous_stiffener_yield_ratios
+    assert solve(panel).valid and solve(replace(panel, stiffener_boundary='Sniped')).valid
+    with monkeypatch.context() as patched:
+        patched.setattr(S, '_continuous_stiffener_yield_ratios',
+                        lambda panel, gross, stiffener, *args, **kwargs: original(panel, gross, replace(stiffener, inertia_x=math.nan), *args, **kwargs))
+        assert not solve(panel).valid
+    with monkeypatch.context() as patched:
+        patched.setattr(S, '_with_varying_stress', lambda *args: args[2] * math.nan)
+        assert not solve(replace(panel, stiffener_boundary='Sniped')).valid

@@ -8223,7 +8223,9 @@ def _sniped_stiffener_yield_ratios(
         * gross_section.area
         / max(panel.width * panel.plate_thickness, EPS)
     )
-    snipe_stress = max(_stress_von_mises(plate_only_stress, transverse, shear) for transverse in transverse_ends)
+    snipe_stress = _largest_ratio(
+        *(_stress_von_mises(plate_only_stress, transverse, shear) for transverse in transverse_ends)
+    )
     snipe_ratio = snipe_stress / max(panel.yield_stress_plate, EPS)
 
     result = {
@@ -8348,7 +8350,8 @@ def _sniped_stiffener_yield_ratios(
             (fine_usage[check, :, check, None], None, fine_moment[:, check, None]),
         ):
             row, column = np.unravel_index(int(np.argmax(values)), values.shape)
-            if values[row, column] > result[name]:
+            # Not a number counts as the largest.
+            if values[row, column] > result[name] or math.isnan(values[row, column]):
                 position = vertex[check][row] if places is None else places[column]
                 result.update(
                     {
@@ -8370,7 +8373,7 @@ def _sniped_stiffener_yield_ratios(
 
 # Longest span of a stiffener as a multiple of its web height: tripping needs
 # 1.5 half-waves per web height.  The second one holds with pressure or uneven
-# transverse stress, where all half-waves are in one matrix.  Such bars do not
+# transverse stress, where twice as many are in one matrix.  Such bars do not
 # stiffen the plate; those of the PULS sample stay below 100.
 MAX_SPAN_TO_WEB_HEIGHT = 2500.0
 MAX_SPAN_TO_WEB_HEIGHT_VARYING_STRESS = 150.0
@@ -8537,7 +8540,8 @@ def _continuous_stiffener_yield_ratios(
             total = sign * stress + bending
             index = np.unravel_index(int(np.argmax(total)), total.shape)
             usage = float(total[index]) / limit
-            if largest is None or usage > largest["ratio"]:
+            # Not a number counts as the largest.
+            if largest is None or usage > largest["ratio"] or math.isnan(usage):
                 largest = {
                     "stress": sign * float(total[index]),
                     "signed_bending_stress": sign * float(bending[index]),
