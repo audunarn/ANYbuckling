@@ -287,6 +287,9 @@ def test_never_stricter_than_the_elastic_moments(monkeypatch):
             old = solve(panel)
         if old.valid:
             assert new.ultimate_usage_factor <= old.ultimate_usage_factor * (1 + 1e-7)
+            # the plate does not carry more than its yield stress
+            mises = math.sqrt(panel.axial_stress ** 2 - panel.axial_stress * panel.transverse_stress_1 + panel.transverse_stress_1 ** 2 + 3 * panel.shear_stress ** 2)
+            assert new.ultimate_usage_factor >= 0.95 * mises / panel.yield_stress_plate
             moved += new.ultimate_usage_factor < 0.99 * old.ultimate_usage_factor
     assert moved >= 5
 

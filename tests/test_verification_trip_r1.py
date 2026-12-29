@@ -135,6 +135,25 @@ def test_varying_stress_only_lowers_the_factor_and_vanishes_smoothly():
     assert lowered > 10
 
 
+def test_varying_stress_lowers_the_factor_of_slender_sniped_webs():
+    '''Same properties where the stiffener trips before the panel buckles: above, the sniped factors are all beyond that limit.'''
+    r, compared = random.Random(3), 0
+    for _ in range(60):
+        web, mean, difference = r.uniform(8, 10), r.uniform(-60, 0), r.uniform(5, 40)
+        panel = s3(r.uniform(1500, 2500), r.uniform(400, 550), r.uniform(20, 32), ('Flatbar', r.uniform(36, 42) * web, web, 0, 0),
+                   sx=r.uniform(40, 150), sy=mean - difference, sy2=mean + difference, tau=r.choice([0, 30]), p=r.uniform(0.02, 0.25), end='Sniped')
+        even = replace(panel, transverse_stress_1=mean, transverse_stress_2=mean, pressure=0.0)
+        if factor(even) == math.inf or factor(even) >= sniped_limit(even):
+            continue
+        compared += 1
+        assert 0.5 * factor(even) < factor(panel) < factor(even)
+        almost = replace(even, transverse_stress_1=mean + 1e-7, pressure=1e-9)
+        assert factor(almost) == pytest.approx(factor(even), rel=1e-6)
+        turned = replace(panel, transverse_stress_1=panel.transverse_stress_2, transverse_stress_2=panel.transverse_stress_1)
+        assert factor(turned) == pytest.approx(factor(panel), rel=1e-6)
+    assert compared >= 4
+
+
 def test_more_pressure_never_raises_the_factor():
     for stiffener in (('Flatbar', 280, 9, 0, 0), ('T-bar', 500, 10, 150, 14), ('Angle', 400, 10, 100, 14)):
         panel = s3(3200, 700, 20, stiffener, sx=100)
