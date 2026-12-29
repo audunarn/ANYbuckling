@@ -313,9 +313,13 @@ def test_failure_load_is_where_the_plate_just_carries_its_stresses():
 def test_pressure_without_axial_force_has_a_value(loads):
     '''The stress from the pressure is constant: the plate fails a little earlier, the panel is not refused.'''
     shape = (2200, 800, 17, ('L-bulb', 350, 14, 60, 38), 315)
-    with_side, other = (solve(replace(sniped(shape, **loads), pressure_side=side)) for side in ('plate', 'stiffener'))
-    assert with_side.valid and other.valid
-    assert other.ultimate_usage_factor <= with_side.ultimate_usage_factor <= 1.1 * other.ultimate_usage_factor
+    for convention in ('mechanical', 'puls'):
+        with_side, other = (
+            solve(replace(sniped(shape, **loads), pressure_side=side), sniped_stress_convention=convention)
+            for side in ('plate', 'stiffener')
+        )
+        assert with_side.valid and other.valid
+        assert other.ultimate_usage_factor <= with_side.ultimate_usage_factor <= 1.1 * other.ultimate_usage_factor
 
 
 def test_loads_scale_the_usage_factor_and_dimensions_do_not_change_it():
@@ -342,7 +346,6 @@ def test_usage_factor_does_not_jump(name, low, high, loads, convention):
     One known step: between 51.25 and 51.27 MPa of uneven transverse stress the plate fails on another
     load path, and the usage factor rises from 0.6613 to 0.6719.
     '''
-    allowed = 0.017 if (name, convention) == ('transverse_stress_2', 'mechanical') else 5e-3
     def usage(panel):
         return S.solve_s3_panel(panel, S.S3SolverConfig(sniped_stress_convention=convention)).ultimate_usage_factor
 
@@ -360,7 +363,8 @@ def test_usage_factor_does_not_jump(name, low, high, loads, convention):
                 b, fb = m, fm
             else:
                 a, fa = m, fm
-        assert abs(fb - fa) <= allowed * max(fa, fb), (name, a, fa, fb)
+        known = (name, convention) == ('transverse_stress_2', 'mechanical') and 51.2 < a < b < 51.3
+        assert abs(fb - fa) <= (0.017 if known else 5e-3) * max(fa, fb), (name, a, fa, fb)
 
 
 def test_more_load_never_lowers_the_usage_factor():

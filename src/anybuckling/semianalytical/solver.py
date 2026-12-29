@@ -7370,6 +7370,8 @@ class _LoadPath:
         self.pressure = runtime.pressure * self.size
         # The membrane forces of the imperfection alone cancel; what is left of them is
         # round-off.  Terms so small that the tolerance is below that cannot be balanced better.
+        # The floor is set for steps along the arc; at a fixed load, where the tolerance is
+        # larger, it accepts 1e-11 of the cancelling terms.
         self.smallest_magnitude = 0.0
         field = runtime.membrane
         if field is not None:
