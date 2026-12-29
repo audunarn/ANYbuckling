@@ -273,11 +273,12 @@ def test_transverse_compression_loads_the_flange_of_a_sniped_stiffener():
     '''The plate wants to become longer, the stiffener does not: the hinged strip bends and the flange is compressed.'''
     panel = s3(1800, 600, 24, ('T-bar', 200, 12, 110, 16), sx=-1, sy=200, end='Sniped')
     result = solve(panel, sniped_stress_convention='mechanical')
-    load = result.diagnostics['raw_capacity_factor']
+    path = result.diagnostics['stiffened_panel_path']  # the plate at the frame governs
+    load = path['raw_capacity_factor']
     sec_ = section(panel)
     flange = fibre_stresses(panel, load, -load * sec_.area * sec_.z, load * 200)[0]
     assert flange > 10
-    assert result.diagnostics['final_yield_utilization']['stiffener_induced'] >= flange / 355 * (1 - 1e-6)
+    assert path['final_yield_utilization']['stiffener_induced'] >= flange / 355 * (1 - 1e-6)
 
 
 # --- elastic factors -----------------------------------------------------------------------------------------------
