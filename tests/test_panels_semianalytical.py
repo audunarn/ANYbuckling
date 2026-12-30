@@ -194,6 +194,19 @@ def test_loads_that_are_the_same_but_for_round_off_are_solved_once(solves):
     assert len(solves.inputs) == number
 
 
+def test_a_result_does_not_depend_on_the_loads_before_it():
+    '''A stress that varies has a limit of its own for the length of the stiffener; 6e-5 Pa in 11 MPa is none.'''
+    made = panel(sides=(stiffener(StiffenerSection('T', 0.018, 0.006, 0.040, 0.008)),) * 2)
+    uniform, varying = PanelLoad(20e6, 11e6), PanelLoad(20e6, (11e6, 6e-5, 0))
+    alone, = check_panel(made, [varying], method=SEMI_ANALYTICAL)
+    assert [alone] * 2 == [replace(one, inputs=alone.inputs) for one in check_panel(made, [uniform, varying], method=SEMI_ANALYTICAL)]
+
+
+def test_a_pressure_below_the_least_one_is_none(solves):
+    check(panel(), PanelLoad(20e6, 11e6, pressure=(0, 1.5e-6, 0)))
+    assert {case.pressure for case in solves.inputs} == {0}
+
+
 def test_a_small_real_variation_is_still_solved(solves):
     check(panel(), PanelLoad((80e6, 1.0, 0), 10e6, 5e6))
     assert {case.axial_stress for case in solves.inputs} == {80 + 0.5e-6, 80 - 0.5e-6}

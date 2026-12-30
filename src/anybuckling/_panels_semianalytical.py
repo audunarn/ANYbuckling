@@ -74,21 +74,29 @@ def _in_words(reason, words):
     return words.get(reason.split(':')[0], reason.replace('-', ' '))
 
 
+def _rounded(**values):
+    return {name: float(f'{value:.12g}') if isinstance(value, float) else value for name, value in values.items()}
+
+
 def _solver_input(panel, item, along, support, spacing, x, y, shear, pressure, side):
-    '''The solver's input, in mm and N/mm2. x: the stress along the stiffener, or at both long edges of a plate without one.'''
+    '''
+    The solver's input, in mm and N/mm2. x: the stress along the stiffener, or at both long edges of a plate without one.
+
+    Rounded to 12 digits, so that inputs that differ by round-off are the same one and are solved once.
+    '''
     span = (panel.length if along else panel.width) * 1e3
     common = dict(length=span, plate_thickness=panel.thickness * 1e3, yield_stress_plate=panel.fy / 1e6, transverse_stress_1=y[0] / 1e6,
                   transverse_stress_2=y[1] / 1e6, shear_stress=shear / 1e6, pressure=pressure / 1e6, in_plane_support='Integrated',
                   elastic_modulus=panel.E / 1e6, poisson_ratio=panel.nu)
     if item is None:
-        return U3PanelInput(width=spacing * 1e3, axial_stress_1=x[0] / 1e6, axial_stress_2=x[1] / 1e6, **common)
+        return U3PanelInput(**_rounded(width=spacing * 1e3, axial_stress_1=x[0] / 1e6, axial_stress_2=x[1] / 1e6, **common))
     section = item.section
-    return S3PanelInput(stiffener_spacing=spacing * 1e3, stiffener_type=_KINDS[section.kind],
-                        stiffener_boundary='Cont' if support == 'Continuous' else 'Sniped', stiffener_height=section.hw * 1e3,
-                        web_thickness=section.tw * 1e3, flange_width=section.bf * 1e3, flange_thickness=section.tf * 1e3,
-                        yield_stress_stiffener=panel.fy / 1e6, axial_stress=x[0] / 1e6,
-                        # Continuous stiffeners are solved for both sides anyway.
-                        pressure_side='both' if support == 'Continuous' else 'plate' if side == 'plate side' else 'stiffener', **common)
+    return S3PanelInput(**_rounded(
+        stiffener_spacing=spacing * 1e3, stiffener_type=_KINDS[section.kind], stiffener_boundary='Cont' if support == 'Continuous' else 'Sniped',
+        stiffener_height=section.hw * 1e3, web_thickness=section.tw * 1e3, flange_width=section.bf * 1e3, flange_thickness=section.tf * 1e3,
+        yield_stress_stiffener=panel.fy / 1e6, axial_stress=x[0] / 1e6,
+        # Continuous stiffeners are solved for both sides anyway.
+        pressure_side='both' if support == 'Continuous' else 'plate' if side == 'plate side' else 'stiffener', **common))
 
 
 def refusals(panel):
@@ -112,15 +120,10 @@ def _without_round_off(load):
         return (value, *(change if abs(change) > least else 0.0 for change in changes))
 
     least = _ROUND_OFF * max(map(abs, (*load.sigma_x, *load.sigma_y, *load.tau_xy)))
-    most = sum(map(abs, load.pressure)) + load.pressure_spread
+    most = abs(load.pressure[0]) + (abs(load.pressure[1]) + abs(load.pressure[2])) / 2 + load.pressure_spread
     *pressure, spread = cleaned(_ROUND_OFF * most, *load.pressure, load.pressure_spread) if most > _NO_PRESSURE else (0.0,) * 4
     return replace(load, sigma_x=cleaned(least, *load.sigma_x), sigma_y=cleaned(least, *load.sigma_y), tau_xy=cleaned(least, *load.tau_xy),
                    pressure=tuple(pressure), pressure_spread=spread)
-
-
-def _key(solver_input):
-    '''The same for two inputs that differ by round-off only.'''
-    return tuple(float(f'{value:.12g}') if isinstance(value, float) else value for value in vars(solver_input).values())
 
 
 def _shifts(half, between):
@@ -188,13 +191,12 @@ def _usage_factor(solver_input, gamma_M, solved):
         cases.append((1.0, replace(solver_input, **lower)))
     found = []
     for factor, case in cases:
-        key = _key(case)
-        if key not in solved:
-            solved[key] = _solve(case)
-        uf, name, doubts = solved[key]
+        if case not in solved:
+            solved[case] = _solve(case)
+        uf, name, doubts = solved[case]
         found.append((uf * factor, name, doubts))
     if len(cases) > 1 and isinstance(solver_input, S3PanelInput):
-        tripping = _key(solver_input), gamma_M
+        tripping = solver_input, gamma_M
         if tripping not in solved:
             solved[tripping] = float(_design_tripping_usage(solver_input, _CONFIG, 1 / gamma_M))
         if not solved[tripping] >= 0:                           # also NaN
