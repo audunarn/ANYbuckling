@@ -3447,7 +3447,7 @@ class _Blocks:
     """
 
     __slots__ = ("groups", "blocks", "at", "flux")
-    __array_ufunc__ = None
+    __array_priority__ = 1000.0
 
     def __init__(self, groups: tuple[Any, ...], blocks: Sequence[np.ndarray], at: Any = None, flux: Any = None) -> None:
         self.groups, self.blocks, self.at, self.flux = groups, blocks, at, flux
