@@ -173,6 +173,7 @@ method. What it does not cover is refused: the other method is never used instea
   is the stresses divided by those the panel can carry, with the pressure as it
   is. It is infinite if the panel cannot carry the pressure alone.
 - It has its own limits for slender stiffeners instead of 9.1.
+- A panel with a free edge is refused, also a free short edge.
 - It takes one stress along the stiffener. Where a stress or the pressure varies
   over the panel, the highest and the lowest value are solved, in every combination.
 - The plate between the stiffeners under pressure is checked with clause 5 beside it.

@@ -75,7 +75,9 @@ def test_a_stiffened_panel_is_that_of_flatstru(made, ends, face_side):
 
 def test_a_plate_without_stiffeners_is_that_of_flatstru():
     result = check(panel(sides=('girder', 'plate')), PanelLoad((70e6, 0.0, -20e6), (15e6, 10e6, 0.0), 5e6, 0.02e6))
-    expected = flat(pressure=0.02, sigma_x1=80, sigma_x2=60, sigma_y1=10, sigma_y2=20, tau_xy=5)
+    # Both stresses vary, so that the sign of the shear counts: the worse one governs.
+    expected = max((flat(pressure=0.02, sigma_x1=80, sigma_x2=60, sigma_y1=10, sigma_y2=20, tau_xy=shear) for shear in (5, -5)),
+                   key=lambda one: one['ultimate UF'])
     assert result.checks['Plate: yield while it buckles'] == pytest.approx(expected['ultimate UF'], rel=1e-6)
     assert result.checks[PLATE_YIELD] == pytest.approx(expected['plate lateral pressure UF'], rel=1e-9)
 
@@ -98,6 +100,18 @@ def test_every_end_of_a_varying_load_is_solved(solves, along, load):
         (x, y1, y2, p) for x in (95, 65) for y1, y2 in ((9, 15), (5, 11)) for p in (0.023, 0.017)}
     assert {round(case.shear_stress, 9) for case in solves.inputs} == {6.5}
     assert {round(case.yield_stress_plate, 6) for case in solves.inputs} == {355, round(355 / 1.15, 6)}
+
+
+@pytest.mark.parametrize('uf, places', [(0.5, 4), (0.85, 9), (0.95, 4)])
+def test_a_panel_that_just_passes_is_solved_between_the_ends_too(solves, uf, places):
+    '''The result of the solver jumps: 7 % higher inside a panel than at its ends has been seen. gamma_M is in the usage factor.'''
+    solves.answer = lambda case: uf
+    result = check(panel(), PanelLoad((80e6, 20e6, 10e6), (10e6, 6e6, 4e6), 5e6))
+    assert len(solves.inputs) == places and result.passed == (uf < 0.9)
+    if places == 9:
+        solves.answer = lambda case: 0.9 if case.axial_stress == 80 and case.transverse_stress_1 == 7 else 0.85
+        result = check(panel(), PanelLoad((80e6, 20e6, 10e6), (10e6, 6e6, 4e6), 5e6))
+        assert result.uf == 0.9 * 1.15 and result.inputs['sigma_x1'] == 80e6 and not result.passed
 
 
 def test_the_highest_solve_governs_and_is_reported(solves):
@@ -159,12 +173,48 @@ def test_too_much_pressure_alone_is_no_resistance():
     assert result.status == 'calculated' and result.uf == math.inf and result.governing == route.PRESSURE_ALONE and not result.passed
 
 
-def test_a_load_that_never_collapses_has_the_highest_factor_as_bound(solves):
+def test_a_load_that_never_collapses_has_no_result(solves):
+    '''The solver leaves its range before it applies its own caps, so that the end of the range is no bound of the usage factor.'''
     solves.answer = lambda case: dict(valid=False, invalid_reason='no-collapse-within-load-range', diagnostics={'max_load_factor': 100.0})
     result = check(panel(), PanelLoad(1e3))
-    assert result.uf == 0.01 * 1.15 and result.governing == route.NO_COLLAPSE
-    solves.answer = lambda case: dict(valid=False, invalid_reason='no-collapse-within-load-range')
-    assert check(panel(), PanelLoad(1e3)).status == 'refused'
+    assert result.status == 'refused' and result.uf is None and 'did not fail' in result.refusals[0].text
+
+
+def test_the_sign_of_the_shear_counts_where_both_stresses_vary():
+    '''Mirrored, such a plate is another one: the shear with one sign passes and with the other it does not.'''
+    made = Panel(0.7, 0.7, 0.009, ('girder', 'girder'), ('plate', 'plate'), 210e9, 0.3, 355e6)
+    x, y = (65.1e6, 0, 173.6e6), (65.1e6, 173.6e6, 0)
+    one, other = (check(made, PanelLoad(x, y, shear)) for shear in (-54.25e6, 54.25e6))
+    assert one.uf == other.uf == pytest.approx(1.008414, abs=1e-5) and not one.passed
+    assert {one.inputs['tau_xy'], other.inputs['tau_xy']} == {-54.25e6}
+
+
+def test_one_sign_of_the_shear_is_enough_where_a_mirrored_panel_is_the_same(solves):
+    check(panel(sides=('plate', 'plate')), PanelLoad((50e6, 0, 20e6), 10e6, -5e6))
+    check(panel(), PanelLoad((50e6, 0, 20e6), (10e6, 5e6, 0), -5e6))
+    assert {round(case.shear_stress, 9) for case in solves.inputs} == {5}
+    solves.inputs.clear()
+    check(panel(sides=('plate', 'plate')), PanelLoad((50e6, 0, 20e6), (10e6, 5e6, 0), (-5e6, 2e6, 0)))
+    assert {round(case.shear_stress, 9) for case in solves.inputs} == {6, -6}
+
+
+@pytest.mark.parametrize('sides', [None, ('plate', 'plate')])
+@pytest.mark.parametrize('stress', [(0, 5e-324, 0), 5e-324, 1e-3, 0.0, (0, 1e-3, 1e-3)])
+def test_the_pressure_is_checked_whatever_is_left_of_the_stresses(sides, stress):
+    made = panel(sides=sides)
+    result = check(made, PanelLoad(sigma_x=stress, pressure=0.1e6))
+    assert result.status == 'calculated' and result.governing == PLATE_YIELD and 0.1 < result.uf < 1
+    assert not check(made, PanelLoad(sigma_x=stress, pressure=0.4e6)).passed
+
+
+@pytest.mark.parametrize('made', [panel(ends=('free', 'girder'), sides=('plate', 'plate')), panel(ends=('girder', 'free')),
+                                  panel(ends=('free', 'girder'), sides=(stiffener(continues=(False, True)), 'plate'))])
+def test_a_free_edge_is_not_covered(made):
+    assert panel_refusals(made) == ()
+    refused, = panel_refusals(made, SEMI_ANALYTICAL)
+    assert refused.code == 'free-edge'
+    result = check(made, PanelLoad(sigma_y=30e6))
+    assert result.status == 'refused' and result.uf is None
 
 
 def test_without_stress_in_the_plane_the_pressure_is_still_checked():

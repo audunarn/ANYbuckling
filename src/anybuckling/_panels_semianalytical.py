@@ -23,7 +23,6 @@ STATES = {
     'sniped-plate': 'Plate where the stiffener ends',
 }
 PRESSURE_ALONE = 'Panel: pressure alone'
-NO_COLLAPSE = 'Panel: far below its capacity'
 
 _KINDS = {'T': 'T-bar', 'L': 'Angle', 'L-bulb': 'L-bulb', 'FB': 'Flatbar'}
 _CONFIG = S3SolverConfig(include_solver_diagnostics=False)
@@ -32,8 +31,11 @@ _REASONS = {
     'slenderness': 'the plate, the web of the stiffener or the whole stiffener is too slender',
     'web-flange-ratio': 'the flange of the stiffener is too slender, or too narrow for its web',
     'non-convergence': 'the calculation did not converge',
+    'no-collapse-within-load-range': 'the panel did not fail within the range of loads that is calculated',
     'undetermined-buckling-factor': 'the elastic buckling stress could not be found',
 }
+#: No answer, though the method covers the panel.
+_FAILED = ('non-convergence', 'undetermined-buckling-factor', 'no-collapse-within-load-range', 'no valid number')
 _DOUBTS = {
     'very-slender-plate': 'the plate is very slender',
     'pressure-above-measured-range': 'the pressure is higher than in the comparisons with shell models',
@@ -44,6 +46,10 @@ _DOUBTS = {
 }
 #: What the solver itself calls far on the unsafe side: such a panel is not said to pass.
 _UNSAFE = ('stiffened-panel-wider-than-long', 'pressure-above-plastic-capacity-of-plate')
+
+
+#: A panel that passes with a higher usage factor is also solved between the ends of what varies: the result of the solver jumps.
+_CLOSE = 0.9
 
 
 class _NoResult(Exception):
@@ -77,7 +83,7 @@ def _solver_input(panel, item, along, support, spacing, x, y, shear, pressure, s
 
 def refusals(panel):
     '''What this method does not cover about the panel itself, whatever its loads are.'''
-    found = []
+    found = [Refusal('free-edge', 'not covered by the semi-analytical method: a free edge')] if 'free' in panel.ends + panel.sides else []
     for _made, item, along, support, spacing, _use in _models(panel, 1.0, '1.0'):
         solver_input = _solver_input(panel, item, along, support, spacing, (1e6, 1e6), (0.0, 0.0), 0.0, 0.0, '')
         reason = (validate_u3_input if item is None else validate_s3_input)(solver_input, _CONFIG)
@@ -90,26 +96,37 @@ def _not_covered(reason):
     return Refusal('outside-semi-analytical-method', f'not covered by the semi-analytical method: {_in_words(reason, _REASONS)}')
 
 
-def _ends(value, own, other):
-    '''The stresses at two opposite edges, as pairs, at both ends of its change along those edges.'''
+def _shifts(half, between):
+    return ((half, 0.0, -half) if between else (half, -half)) if half else (0.0,)
+
+
+def _ends(value, own, other, between):
+    '''The stresses at two opposite edges, as pairs, at both ends of its change along those edges (and between them).'''
     one, two = (value[0] + sign * value[own] / 2 for sign in (-1, 1))
-    half = abs(value[other]) / 2
-    return [(one + shift, two + shift) for shift in ((half, -half) if half else (0.0,))]
+    return [(one + shift, two + shift) for shift in _shifts(abs(value[other]) / 2, between)]
 
 
-def _loads(load, along, item):
+def _loads(load, along, item, between=False):
     '''((x at both sides), (y at both ends), shear, highest or lowest pressure, side) for every load to solve.'''
     x, y = (load.sigma_x, load.sigma_y) if along else (load.sigma_y, load.sigma_x)
     own, other = (1, 2) if along else (2, 1)            # index of the change along x and along y
-    shear = abs(load.tau_xy[0]) + (abs(load.tau_xy[1]) + abs(load.tau_xy[2])) / 2
+    most = abs(load.tau_xy[0]) + (abs(load.tau_xy[1]) + abs(load.tau_xy[2])) / 2
     if item is None:
-        x_pairs = _ends(x, other, own)
+        x_pairs = _ends(x, other, own, between)
     else:                                               # one stress along the stiffener: its highest and its lowest value
-        half = (abs(x[1]) + abs(x[2])) / 2
-        x_pairs = [(x[0] + shift,) * 2 for shift in ((half, -half) if half else (0.0,))]
+        x_pairs = [(x[0] + shift,) * 2 for shift in _shifts((abs(x[1]) + abs(x[2])) / 2, between)]
     pressures = [(pressure, side) for side, highest, lowest in _pressures(load, item is None or item.face == 'front')
                  for pressure in dict.fromkeys((highest, lowest))]
-    return [(x_pair, y_pair, shear, *acting) for x_pair in x_pairs for y_pair in _ends(y, own, other) for acting in pressures]
+    made = []
+    for x_pair in x_pairs:
+        for y_pair in _ends(y, own, other, between):
+            if not any(abs(value) >= _LEAST for value in (*x_pair, *y_pair, most)):
+                # No stress here that could be increased; with a very small compression the pressure is still checked.
+                x_pair, y_pair = (_LEAST * 1e3,) * 2, (0.0, 0.0)
+            # Seen in a mirror, the shear has the other sign. The panel is then the same one, unless both stresses vary from edge to edge.
+            shears = (most, -most) if most and x_pair[0] != x_pair[1] and y_pair[0] != y_pair[1] else (most,)
+            made += [(x_pair, y_pair, shear, *acting) for shear in shears for acting in pressures]
+    return made
 
 
 def _solve(solver_input):
@@ -126,10 +143,6 @@ def _solve(solver_input):
         raise _NoResult('no valid number')
     if solved.invalid_reason == 'pressure':
         return math.inf, PRESSURE_ALONE, ()
-    if solved.invalid_reason == 'no-collapse-within-load-range':
-        factor = solved.diagnostics.get('max_load_factor')
-        if isinstance(factor, (int, float)) and 0 < factor < math.inf:
-            return 1 / factor, NO_COLLAPSE, ()
     raise _NoResult(solved.invalid_reason or 'no reason given')
 
 
@@ -163,33 +176,30 @@ def _plate_pressure(made, x, y, shear, pressure):
 
 def check(panel, load, gamma_M, about, solved):
     kept, governing, uf, inputs, doubts = {}, '', -1.0, {}, {}
-    if not any((*load.sigma_x, *load.sigma_y, *load.tau_xy)):
-        # Without any stress in the plane there is no load to increase; with the least compression the pressure is still checked.
-        load = replace(load, sigma_x=_LEAST * 1e3)
-    for made, item, along, support, spacing, _use in _models(panel, gamma_M, '1.0'):
-        for x, y, shear, pressure, side in _loads(load, along, item):
-            solver_input = _solver_input(panel, item, along, support, spacing, x, y, shear, pressure, side)
-            if not any((*x, *y, shear)):                # this end of the load has no stress; the others have
-                continue
-            try:
-                value, name, own = _usage_factor(solver_input, gamma_M, solved)
-                plate = _plate_pressure(made, x, y, shear, pressure)
-            except _NoResult as error:
-                refusal = _not_covered(str(error))
-                return _refused('no-result' if str(error) in ('non-convergence', 'undetermined-buckling-factor', 'no valid number')
-                                else refusal.code, refusal.text, about)
-            except (ArithmeticError, ValueError) as error:
-                return _refused('no-result', f'the semi-analytical method gives no result for this load: {error}', about)
-            doubts.update(dict.fromkeys(own))
-            for name, value in ((name, value), *(((PLATE_YIELD, plate),) if pressure > 0 else ())):
-                if not value >= 0:                      # also NaN
-                    return _refused('no-valid-number', f"the check '{name}' gave no valid number", about)
-                kept[name] = max(value, kept.get(name, 0.0))
-                if value > uf:
-                    uf, governing = value, name
-                    inputs = dict(sigma_x1=x[0], sigma_x2=x[1], sigma_y1=y[0], sigma_y2=y[1], tau_xy=shear, pressure=pressure,
-                                  pressure_side=side if pressure else '', stiffener=item, stiffener_support=support,
-                                  span=panel.length if along else panel.width, spacing=spacing)
+    for between in (False, True):
+        if between and not _CLOSE < uf <= 1.0:
+            break
+        for made, item, along, support, spacing, _use in _models(panel, gamma_M, '1.0'):
+            for x, y, shear, pressure, side in _loads(load, along, item, between):
+                solver_input = _solver_input(panel, item, along, support, spacing, x, y, shear, pressure, side)
+                try:
+                    value, name, own = _usage_factor(solver_input, gamma_M, solved)
+                    plate = _plate_pressure(made, x, y, shear, pressure)
+                except _NoResult as error:
+                    refusal = _not_covered(str(error))
+                    return _refused('no-result' if str(error) in _FAILED else refusal.code, refusal.text, about)
+                except (ArithmeticError, ValueError) as error:
+                    return _refused('no-result', f'the semi-analytical method gives no result for this load: {error}', about)
+                doubts.update(dict.fromkeys(own))
+                for name, value in ((name, value), *(((PLATE_YIELD, plate),) if pressure > 0 else ())):
+                    if not value >= 0:                      # also NaN
+                        return _refused('no-valid-number', f"the check '{name}' gave no valid number", about)
+                    kept[name] = max(value, kept.get(name, 0.0))
+                    if value > uf:
+                        uf, governing = value, name
+                        inputs = dict(sigma_x1=x[0], sigma_x2=x[1], sigma_y1=y[0], sigma_y2=y[1], tau_xy=shear, pressure=pressure,
+                                      pressure_side=side if pressure else '', stiffener=item, stiffener_support=support,
+                                      span=panel.length if along else panel.width, spacing=spacing)
     unsafe = [doubt for doubt in doubts if doubt.split(':')[0] in _UNSAFE]
     if uf <= 1.0 and unsafe:
         return _refused('semi-analytical-not-safe-here', 'the semi-analytical method can be far on the unsafe side here: '

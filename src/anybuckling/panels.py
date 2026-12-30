@@ -52,10 +52,14 @@ Rules for DNV-RP-C201 that are not in the standard. All are on the safe side, ex
 Rules for the semi-analytical method (S3/U3, ultimate capacity):
 
 * The panel is refused for the same reasons, except that the solver's own limits for a slender stiffener are used and not those of 9.1.
-* Continuous or sniped, the spacing, the side of the pressure and the free short edge are as above. At a stiffener that ends, the panel
+* A panel with a free edge is refused, also a free short edge: the method has all edges held.
+* Continuous or sniped, the spacing and the side of the pressure are as above. At a stiffener that ends, the panel
   is solved with the wider spacing and with half of the panel on each side.
 * It takes one stress along the stiffener and a linear variation of the stress across it. Where a stress varies in another way, and
-  where the pressure varies, the highest and the lowest value are both solved, in every combination.
+  where the pressure varies, the highest and the lowest value are both solved, in every combination. The shear counts with its highest
+  value, and with both signs in a plate without stiffeners where both stresses vary from edge to edge.
+* The result of the solver jumps with the stresses, so that a place inside the panel can have a usage factor a few per cent higher than
+  the ends. A panel that passes with a usage factor above 0.9 is therefore also solved in the middle between the ends.
 * The usage factor is that of FlatStru: the higher of the usage factor times gamma_M and, with pressure, that with fy / gamma_M.
 * The plate between the stiffeners under pressure is not in the method: clause 5 of DNV-RP-C201 is checked beside it, as FlatStru does.
 * If the pressure alone is too much, the usage factor is infinite.
