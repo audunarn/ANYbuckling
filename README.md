@@ -174,13 +174,14 @@ method. What it does not cover is refused: the other method is never used instea
   is. It is infinite if the panel cannot carry the pressure alone.
 - It has its own limits for slender stiffeners instead of 9.1.
 - A panel with a free edge is refused, also a free short edge.
-- It takes one stress along the stiffener. Where a stress or the pressure varies
-  over the panel, the highest and the lowest value are solved, in every combination.
+- It takes one stress along the stiffener. Where a normal stress or the pressure varies
+  over the panel, the highest and the lowest value are solved, in every combination,
+  with the highest shear.
 - The plate between the stiffeners under pressure is checked with clause 5 beside it.
 - Low confidence of the solver gives a warning. Where the solver says that it can
   be far on the unsafe side, a panel that would pass is refused.
 - Its result jumps with the stresses (12 % has been seen). A panel that passes with
-  a usage factor above 0.9 is calculated at more places inside, and has a warning.
+  a usage factor above 0.85 is calculated at more places inside, and has a warning.
 - One load can take from less than a second to minutes.
 
 ### Cylinder (DNV-RP-C202)

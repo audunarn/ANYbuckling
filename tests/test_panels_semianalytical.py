@@ -102,18 +102,27 @@ def test_every_end_of_a_varying_load_is_solved(solves, along, load):
     assert {round(case.yield_stress_plate, 6) for case in solves.inputs} == {355, round(355 / 1.15, 6)}
 
 
-@pytest.mark.parametrize('uf, places', [(0.5, 4), (0.85, 25), (0.95, 4)])
+@pytest.mark.parametrize('uf, places', [(0.7, 4), (0.75, 25), (0.95, 4)])
 def test_a_panel_that_just_passes_is_solved_between_the_ends_too(solves, uf, places):
     '''The result of the solver jumps: 7 % higher inside a panel than at its ends has been seen. gamma_M is in the usage factor.'''
     solves.answer = lambda case: uf
     load = PanelLoad((80e6, 20e6, 10e6), (10e6, 6e6, 4e6), 5e6)
     result = check(panel(), load)
     assert len(solves.inputs) == places and result.passed == (uf < 0.9)
-    assert any('little to spare' in text for text in result.warnings) == (uf == 0.85)
+    assert any('little to spare' in text for text in result.warnings) == (uf == 0.75)
     if places == 25:
-        solves.answer = lambda case: 0.9 if case.axial_stress == 80 and case.transverse_stress_1 == 6 else 0.85
+        solves.answer = lambda case: 0.9 if case.axial_stress == 80 and case.transverse_stress_1 == 6 else 0.75
         result = check(panel(), load)
         assert result.uf == 0.9 * 1.15 and result.inputs['sigma_x1'] == 80e6 and not result.passed and not result.warnings
+
+
+def test_the_side_of_the_pressure_in_the_result(solves):
+    '''The method takes the worse side of a continuous stiffener itself, so that the result does not name one.'''
+    load = PanelLoad(80e6, pressure=-20e3)
+    assert check(panel(), load).inputs['pressure_side'] == 'both sides'
+    solves.answer = lambda case: 0.6 if case.stiffener_boundary == 'Sniped' else 0.5
+    result = check(panel(sides=(stiffener(continues=ENDS),) * 2), load)
+    assert result.inputs['stiffener_support'] == 'Sniped' and result.inputs['pressure_side'] == 'stiffener side'
 
 
 def test_a_place_inside_that_fails_is_found():
@@ -160,6 +169,34 @@ def test_a_stiffener_that_ends_is_solved_with_both_spacings(solves):
 def test_equal_solves_are_done_once(solves):
     check_panel(panel(), [LOAD, LOAD], method=SEMI_ANALYTICAL)
     assert len(solves.inputs) == len(set(solves.inputs)) == 2
+
+
+@pytest.mark.parametrize('sides', [None, ('plate', 'plate'), (stiffener(continues=ENDS), 'plate')])
+@pytest.mark.parametrize('pressure', [20e3, 0.0])
+def test_round_off_in_a_load_costs_no_solves(solves, sides, pressure):
+    '''Stresses and pressures of a finite element model that do not vary have changes in about the 16th digit.'''
+    made, tiny = panel(sides=sides), 1e-12
+    check(made, PanelLoad(80e6, 10e6, 5e6, pressure))
+    number = len(solves.inputs)
+    solves.inputs.clear()
+    result = check(made, PanelLoad((80e6, 1e-7, -1e-8), (10e6, -1e-7, 1e-7), (5e6, 1e-8, 0), (pressure, tiny, -tiny), tiny))
+    assert len(solves.inputs) == number and result.inputs['sigma_x1'] == result.inputs['sigma_x2'] == 80e6
+
+
+def test_loads_that_are_the_same_but_for_round_off_are_solved_once(solves):
+    one = PanelLoad((80e6, 20e6, 0), 10e6, 5e6, 20e3)
+    other = PanelLoad(*(tuple(value * (1 + 3e-16) for value in getattr(one, name)) for name in ('sigma_x', 'sigma_y', 'tau_xy', 'pressure')))
+    assert one != other
+    check_panel(panel(), [one], method=SEMI_ANALYTICAL)
+    number = len(solves.inputs)
+    solves.inputs.clear()
+    check_panel(panel(), [one, other], method=SEMI_ANALYTICAL)
+    assert len(solves.inputs) == number
+
+
+def test_a_small_real_variation_is_still_solved(solves):
+    check(panel(), PanelLoad((80e6, 1.0, 0), 10e6, 5e6))
+    assert {case.axial_stress for case in solves.inputs} == {80 + 0.5e-6, 80 - 0.5e-6}
 
 
 def test_each_method_has_its_own_limits_for_slender_stiffeners():

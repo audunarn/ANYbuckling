@@ -50,10 +50,16 @@ _DOUBTS = {
 _UNSAFE = ('stiffened-panel-wider-than-long', 'pressure-above-plastic-capacity-of-plate')
 
 
-#: A panel that passes with a higher usage factor is also solved between the ends of what varies: the result of the solver jumps.
-_CLOSE = 0.9
+#: A panel that passes with a higher usage factor is also solved between the ends of what varies: the result of the solver jumps, by up
+#: to 12 % in what has been seen.
+_CLOSE = 0.85
 _JUMPS = ('the panel passes with little to spare: the result of the semi-analytical method jumps with the stresses (12 % has been seen), so '
           'that slightly other stresses, or a place inside the panel that was not calculated, can give a usage factor above 1')
+
+
+#: Of the largest value: a smaller change of a stress or a pressure over the panel is round-off, and is not solved.
+_ROUND_OFF = 1e-12
+_NO_PRESSURE = 1e-6          # Pa
 
 
 class _NoResult(Exception):
@@ -98,6 +104,23 @@ def refusals(panel):
 
 def _not_covered(reason):
     return Refusal('outside-semi-analytical-method', f'not covered by the semi-analytical method: {_in_words(reason, _REASONS)}')
+
+
+def _without_round_off(load):
+    '''Loads from a finite element model have changes over the panel in about the 16th digit, which would double the solves.'''
+    def cleaned(least, value, *changes):
+        return (value, *(change if abs(change) > least else 0.0 for change in changes))
+
+    least = _ROUND_OFF * max(map(abs, (*load.sigma_x, *load.sigma_y, *load.tau_xy)))
+    most = sum(map(abs, load.pressure)) + load.pressure_spread
+    *pressure, spread = cleaned(_ROUND_OFF * most, *load.pressure, load.pressure_spread) if most > _NO_PRESSURE else (0.0,) * 4
+    return replace(load, sigma_x=cleaned(least, *load.sigma_x), sigma_y=cleaned(least, *load.sigma_y), tau_xy=cleaned(least, *load.tau_xy),
+                   pressure=tuple(pressure), pressure_spread=spread)
+
+
+def _key(solver_input):
+    '''The same for two inputs that differ by round-off only.'''
+    return tuple(float(f'{value:.12g}') if isinstance(value, float) else value for value in vars(solver_input).values())
 
 
 def _shifts(half, between):
@@ -165,12 +188,13 @@ def _usage_factor(solver_input, gamma_M, solved):
         cases.append((1.0, replace(solver_input, **lower)))
     found = []
     for factor, case in cases:
-        if case not in solved:
-            solved[case] = _solve(case)
-        uf, name, doubts = solved[case]
+        key = _key(case)
+        if key not in solved:
+            solved[key] = _solve(case)
+        uf, name, doubts = solved[key]
         found.append((uf * factor, name, doubts))
     if len(cases) > 1 and isinstance(solver_input, S3PanelInput):
-        tripping = solver_input, gamma_M
+        tripping = _key(solver_input), gamma_M
         if tripping not in solved:
             solved[tripping] = float(_design_tripping_usage(solver_input, _CONFIG, 1 / gamma_M))
         if not solved[tripping] >= 0:                           # also NaN
@@ -178,6 +202,11 @@ def _usage_factor(solver_input, gamma_M, solved):
         found.append((solved[tripping] * gamma_M, TRIPPING, ()))
     uf, name, _doubts = max(found, key=lambda one: one[0])
     return uf, name, [doubt for _uf, _name, doubts in found for doubt in doubts]
+
+
+def _side(item, support, side):
+    '''Where the pressure of the solve acts: the method takes the worse side of a continuous stiffener, whichever it is.'''
+    return '' if item is None else 'both sides' if support == 'Continuous' else side
 
 
 def _plate_pressure(made, x, y, shear, pressure):
@@ -189,6 +218,7 @@ def _plate_pressure(made, x, y, shear, pressure):
 
 def check(panel, load, gamma_M, about, solved):
     kept, governing, uf, inputs, doubts = {}, '', -1.0, {}, {}
+    load = _without_round_off(load)
     for between in (False, True):
         if between and not _CLOSE < uf <= 1.0:
             break
@@ -211,7 +241,7 @@ def check(panel, load, gamma_M, about, solved):
                     if value > uf:
                         uf, governing = value, name
                         inputs = dict(sigma_x1=x[0], sigma_x2=x[1], sigma_y1=y[0], sigma_y2=y[1], tau_xy=shear, pressure=pressure,
-                                      pressure_side=side if pressure and item is not None else '', stiffener=item, stiffener_support=support,
+                                      pressure_side=_side(item, support, side) if pressure else '', stiffener=item, stiffener_support=support,
                                       span=panel.length if along else panel.width, spacing=spacing)
     unsafe = [doubt for doubt in doubts if doubt.split(':')[0] in _UNSAFE]
     if uf <= 1.0 and unsafe:
