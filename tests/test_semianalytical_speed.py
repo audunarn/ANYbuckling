@@ -163,6 +163,29 @@ def test_a_panel_without_a_factor_of_the_energy_is_refused(monkeypatch, panel):
     assert (result.valid, result.invalid_reason) == (False, 'non-convergence')
 
 
+def test_an_energy_that_couples_reflection_classes_is_refused(monkeypatch):
+    '''Review 3.5: the views would leave the coupling out.'''
+    panel = S.U3PanelInput(1200.0, 600.0, 9.0, 355.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.0, 'Integrated')
+    config = S.S3SolverConfig(auto_mode_count=False, longitudinal_modes=(1, 2), transverse_modes=(1,))
+    S._MEMBRANE_FIELD_CACHE.clear()
+    classes = S._build_ritz_runtime(panel, S.build_u3_ritz_modes(panel, config, ()), config).membrane.harmonic_classes
+    one, two = 0, int(np.nonzero(classes != classes[0])[0][0])
+    build = S._membrane_energy_matrix
+
+    def coupled(*args, **kwargs):
+        energy = build(*args, **kwargs).copy()
+        energy[one, two] = energy[two, one] = 2.0 * math.sqrt(energy[one, one] * energy[two, two])
+        return energy
+
+    with monkeypatch.context() as patch:
+        patch.setattr(S, '_membrane_energy_matrix', coupled)
+        S._MEMBRANE_FIELD_CACHE.clear()
+        result = S.solve_u3_panel(panel, config)
+    S._MEMBRANE_FIELD_CACHE.clear()
+    assert (result.valid, result.invalid_reason) == (False, 'non-convergence')
+    assert S.solve_u3_panel(panel, config).valid
+
+
 def test_stresses_kept_with_the_field_cannot_be_changed():
     '''Review 1.8.'''
     run, _ = runtime(PANELS['slender'])
@@ -297,8 +320,9 @@ def perfect_plate(geometric, modes=((1, 1),)):
     every = S.build_u3_ritz_modes(panel, config, ())
     run = S._build_ritz_runtime(panel, [next(mode for mode in every if (mode.m, mode.n) == pair) for pair in modes], config)
     count = len(modes)
-    return S._LoadPath(replace(run, linear=np.eye(count), geometric=np.asarray(geometric if np.ndim(geometric) == 2 else np.diag(geometric)), imperfection=np.zeros(count),
-                               pressure=np.zeros(count)), config)
+    geometric = np.asarray(geometric if np.ndim(geometric) == 2 else np.diag(geometric))
+    none = np.zeros(count)
+    return S._LoadPath(replace(run, linear=np.eye(count), geometric=geometric, imperfection=none, pressure=none), config)
 
 
 def checked(path, start, end, direction=None):
@@ -332,6 +356,29 @@ def test_a_step_to_a_singular_stiffness_of_another_mode_is_refused():
     assert S._is_positive_definite(path.equations(np.zeros(3), 1.0)[1])
     assert checked(path, 0.9, 1.0, along) is None
     assert checked(path, 0.5, 0.6, along) is not None
+
+
+def test_a_path_ends_where_the_stiffness_of_other_modes_is_singular():
+    '''Review 3.4: the step was cut at the kink, a new end that nothing had checked. Numbers from before this change.'''
+    path = perfect_plate([[0.5, 0.0, 0.0], [0.0, 0.5, -0.5], [0.0, -0.5, 0.5]], ((1, 1), (2, 1), (4, 1)))
+    step = 32 / 335
+    path = S._LoadPath(path.runtime, replace(path.config, initial_load_step=step, max_load_step=step, load_step_growth=1.0),
+                       np.array([0.1, 0.0, 0.0]), 1.0)
+    reference = dict(elastic_factor=1.0, yield_factor=2.0, load_range=2.0)
+    result = S._follow_load_path(path, np.zeros(3), 0.0, lambda state, load: 0.0, 1.0, reference, 1.2)
+    assert result.kind == 'non-convergence'
+    assert result.load == pytest.approx(0.9999998178055037, rel=1e-9)
+
+
+def test_every_solution_looks_at_the_modes_that_it_leaves_out():
+    path = perfect_plate([0.5, 1.0], ((1, 1), (2, 1)))
+    zero, along = np.zeros(2), np.array([0.0, 0.0, 1.0])
+    _, tangent, gradient, _ = path.equations(zero, 1.0)
+    for direction in (None, along):
+        assert path.rate(path.state(zero, 1.0, tangent, gradient), direction) is None
+        with pytest.raises(np.linalg.LinAlgError):
+            S._Factor(tangent, gradient, direction)
+        assert path.solve(np.array([1e-3, 0.0]), 1.0, direction) is None
 
 
 def test_the_bound_of_one_problem_is_not_that_of_another_thread(monkeypatch):

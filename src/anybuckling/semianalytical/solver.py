@@ -3486,6 +3486,8 @@ class _Blocks:
     def __add__(self, other: Any) -> Any:
         return self._joined(other, 1.0)
 
+    __radd__ = __add__
+
     def __sub__(self, other: Any) -> Any:
         return self._joined(other, -1.0)
 
@@ -3499,7 +3501,6 @@ class _Blocks:
 
     def __truediv__(self, divisor: float) -> "_Blocks":
         return self * (1.0 / divisor)
-    __radd__ = __add__
 
 
 def _active_block(matrix: Any) -> tuple[Any, np.ndarray]:
@@ -3729,6 +3730,14 @@ class _NoEnergyFactor(np.linalg.LinAlgError):
     """No factor of the membrane energy, as when that of some deflection would be negative: the panel is refused."""
 
 
+def _check_energy_classes(field: MembraneField) -> None:
+    """Raise when the membrane energy couples harmonics of different reflection classes: the views leave that out."""
+
+    coupled = field.energy_sparse.tocoo()
+    if np.any(field.harmonic_classes[coupled.row] != field.harmonic_classes[coupled.col]):
+        raise np.linalg.LinAlgError("The membrane energy couples reflection classes")
+
+
 def _membrane_view(field: MembraneField, present: int, coupled: int = 0) -> _MembraneView:
     """Return the view for deflections with modes of the classes ``present``.
 
@@ -3746,6 +3755,7 @@ def _membrane_view(field: MembraneField, present: int, coupled: int = 0) -> _Mem
         view = field.views.get(same)
         if view is None:
             try:
+                _check_energy_classes(field)
                 view = field.views[same] = _MembraneView(field, same[0], classes[0])
             except np.linalg.LinAlgError as error:
                 raise _NoEnergyFactor(str(error)) from error
@@ -7982,6 +7992,7 @@ class _LoadPath:
         active, block = _active_block(state.tangent)
         gradient = state.load_gradient[active]
         try:
+            _check_other_blocks(state.tangent)
             if direction is None:
                 state.load_rate = _spread(active, np.append(np.linalg.solve(block, -gradient), 1.0), len(state.y))
                 return state.load_rate
@@ -8057,10 +8068,23 @@ def _spread(active: Any, values: np.ndarray, count: int) -> np.ndarray:
     return result
 
 
+def _check_other_blocks(tangent: Any) -> None:
+    """Raise when the tangent stiffness of the modes that are not active is singular to the last digit.
+
+    The equations are solved for the active modes, which do not show it.  The
+    whole matrix is singular then, and there is no solution.  Its sign is no
+    answer: a Cholesky factor can exist by round-off.
+    """
+
+    if isinstance(tangent, _Blocks) and any(dgetrf(block)[2] > 0 for block in tangent.blocks[1:]):
+        raise np.linalg.LinAlgError("Singular matrix")
+
+
 class _Factor:
-    """LU factor of the (bordered) tangent stiffness of the active modes."""
+    """LU factor of the (bordered) tangent stiffness of the active modes; the others are only checked."""
 
     def __init__(self, tangent: Any, load_gradient: np.ndarray, direction: np.ndarray | None) -> None:
+        _check_other_blocks(tangent)
         self.active, block = _active_block(tangent)
         self.count, self.bordered = len(load_gradient), direction is not None
         if direction is not None:
@@ -8178,16 +8202,6 @@ def _correction_is_small(tangent: Any, corrected: Any, factor: _Factor, stable: 
         except np.linalg.LinAlgError:
             return False
     return all(float(np.linalg.norm(part, 2)) <= PATH_STIFFNESS_CHANGE for part in parts)
-
-
-def _is_singular_apart(tangent: Any) -> bool:
-    """Return whether the tangent stiffness of the modes that the state does not have is singular to the last digit.
-
-    The equations of the active modes do not show it, and a Cholesky factor
-    can exist by round-off.
-    """
-
-    return isinstance(tangent, _Blocks) and any(dgetrf(block)[2] > 0 for block in tangent.blocks[1:])
 
 
 class _StepBound:
@@ -8342,7 +8356,7 @@ def _checked_segment(
     """
 
     end_rate = path.rate(end, direction)
-    if end_rate is None or (direction is None and end.negative) or _is_singular_apart(end.tangent):
+    if end_rate is None or (direction is None and end.negative):
         return None
     line = np.zeros(len(start.y) + 1)
     if direction is None:
@@ -8362,7 +8376,7 @@ def _checked_segment(
     if not first_size <= PATH_MIDPOINT_TOLERANCE * distance:
         return None
     between = path.state(middle[:-1], float(middle[-1]), tangent, load_gradient)
-    if (direction is None and between.negative) or _is_singular_apart(tangent):
+    if direction is None and between.negative:
         return None
     bound = _StepBound.of(path, segment, tangent)
     if bound is None or between.negative or not bound.correction_is_small(between, first):
