@@ -3666,28 +3666,25 @@ class _MembraneView:
             for group, modes in enumerate(self.groups):
                 own, factor = size[modes], self._factors[group]
                 harmonics, count = self.shapes[group]
-                flux = sparse.diags_array(np.tile(own, harmonics)) @ self._gradients[group] @ sparse.diags_array(last)
+                flux = sparse.diags(np.tile(own, harmonics)) @ self._gradients[group] @ sparse.diags(last)
                 if not isinstance(factor, np.ndarray):
-                    flux = sparse.kron(factor, sparse.eye_array(count), format="csr") @ flux
+                    flux = sparse.kron(factor, sparse.identity(count), format="csr") @ flux
                 pair = np.tril_indices(count)
                 # Entries beside the diagonal count twice.
                 weight = own[pair[0]] * own[pair[1]] * np.where(pair[0] == pair[1], 1.0, math.sqrt(2.0))
-                weights = sparse.diags_array(weight) @ self._weights[group]
-                weights = weights @ (sparse.diags_array(first) if isinstance(first, np.ndarray) else first.T)
-                square = abs(weights.T @ weights)
+                weights = sparse.diags(weight) @ self._weights[group]
+                weights = weights @ (sparse.diags(first) if isinstance(first, np.ndarray) else first.T)
+                square = abs(sparse.csr_matrix(weights.T @ weights))
                 found.append(((flux.T @ flux).toarray(), math.sqrt(float(square.sum(axis=0).max()))))
             self._norms = known = (np.array(size), found)
         return known[1]
 
 
-class _IndefiniteEnergy(np.linalg.LinAlgError):
-    """The membrane energy of some deflection would be negative: the panel is refused."""
-
-
 def _energy_factor(field: MembraneField, harmonics: np.ndarray) -> Any:
     """Return ``R`` with ``E = R^T R`` for some harmonics, the diagonal alone when it has no other entries.
 
-    Harmonics with different wave numbers along the length are orthogonal.
+    Harmonics with different wave numbers along the length are orthogonal, so
+    that each of these is a problem of its own (else all are taken together).
     Those with cosines and with sines across the width are each almost a
     complete set, so with many of them ``E`` is singular but for round-off:
     a negative eigenvalue of that size is taken as zero.
@@ -3695,12 +3692,15 @@ def _energy_factor(field: MembraneField, harmonics: np.ndarray) -> Any:
 
     diagonal = field.energy_matrix.diagonal()
     if not (diagonal >= 0.0).all():
-        raise _IndefiniteEnergy
+        raise np.linalg.LinAlgError("The membrane energy is indefinite")
     if field.energy_sparse.nnz == np.count_nonzero(diagonal):
         return np.sqrt(diagonal[harmonics])
     waves = field.p_counts[harmonics]
     order = np.argsort(waves, kind="stable")
     parts = np.split(order, np.nonzero(np.diff(waves[order]))[0] + 1)
+    coupled = field.energy_sparse.tocoo()
+    if np.any(field.p_counts[coupled.row] != field.p_counts[coupled.col]):
+        parts = [order]
     rows, columns, values = [], [], []
     for part in parts:
         # The cosines first: they are orthogonal among themselves, which leaves most of R zero.
@@ -3714,7 +3714,7 @@ def _energy_factor(field: MembraneField, harmonics: np.ndarray) -> Any:
         except np.linalg.LinAlgError:
             shares, vectors = np.linalg.eigh(matrix)
             if not shares[0] >= -1.0e-13 * len(own):
-                raise _IndefiniteEnergy from None
+                raise np.linalg.LinAlgError("The membrane energy is indefinite") from None
             factor = vectors * np.sqrt(np.maximum(shares, 0.0))
         factor = size[:, None] * factor
         row, column = np.nonzero(factor)
@@ -3723,6 +3723,10 @@ def _energy_factor(field: MembraneField, harmonics: np.ndarray) -> Any:
         values.append(factor[row, column])
     entries = (np.concatenate(values), (np.concatenate(rows), np.concatenate(columns)))
     return sparse.csr_matrix(entries, shape=(len(harmonics),) * 2)
+
+
+class _NoEnergyFactor(np.linalg.LinAlgError):
+    """No factor of the membrane energy, as when that of some deflection would be negative: the panel is refused."""
 
 
 def _membrane_view(field: MembraneField, present: int, coupled: int = 0) -> _MembraneView:
@@ -3741,7 +3745,10 @@ def _membrane_view(field: MembraneField, present: int, coupled: int = 0) -> _Mem
         same = (sum(1 << kind for kind in kinds), members, None)
         view = field.views.get(same)
         if view is None:
-            view = field.views[same] = _MembraneView(field, same[0], classes[0])
+            try:
+                view = field.views[same] = _MembraneView(field, same[0], classes[0])
+            except np.linalg.LinAlgError as error:
+                raise _NoEnergyFactor(str(error)) from error
         field.views[key] = view
     return view
 
@@ -8176,7 +8183,8 @@ def _correction_is_small(tangent: Any, corrected: Any, factor: _Factor, stable: 
 def _is_singular_apart(tangent: Any) -> bool:
     """Return whether the tangent stiffness of the modes that the state does not have is singular to the last digit.
 
-    The equations of the active modes do not show it.
+    The equations of the active modes do not show it, and a Cholesky factor
+    can exist by round-off.
     """
 
     return isinstance(tangent, _Blocks) and any(dgetrf(block)[2] > 0 for block in tangent.blocks[1:])
@@ -8334,7 +8342,7 @@ def _checked_segment(
     """
 
     end_rate = path.rate(end, direction)
-    if end_rate is None or (end.negative and (direction is None or _is_singular_apart(end.tangent))):
+    if end_rate is None or (direction is None and end.negative) or _is_singular_apart(end.tangent):
         return None
     line = np.zeros(len(start.y) + 1)
     if direction is None:
@@ -8354,7 +8362,7 @@ def _checked_segment(
     if not first_size <= PATH_MIDPOINT_TOLERANCE * distance:
         return None
     between = path.state(middle[:-1], float(middle[-1]), tangent, load_gradient)
-    if between.negative and (direction is None or _is_singular_apart(tangent)):
+    if (direction is None and between.negative) or _is_singular_apart(tangent):
         return None
     bound = _StepBound.of(path, segment, tangent)
     if bound is None or between.negative or not bound.correction_is_small(between, first):
@@ -11616,7 +11624,7 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
         result = _governing_imperfection(
             lambda imperfection, stop: _solve_s3_path(panel, path_config, shared, imperfection, stop), shared
         )
-    except _IndefiniteEnergy:
+    except _NoEnergyFactor:
         refused = _invalid_result("non-convergence", {"stage": "membrane-energy"})
         return _attach_reliability(refused, panel, config, "S3", solve_s3_panel, [])
     return _with_sniped_plate_limit(result, panel, config, shared) if sniped and result.valid else result
@@ -12303,7 +12311,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
         return _governing_imperfection(
             lambda imperfection, stop: _solve_u3_path(panel, config, shared, imperfection, stop), shared
         )
-    except _IndefiniteEnergy:
+    except _NoEnergyFactor:
         refused = _invalid_u3_result("non-convergence", {"stage": "membrane-energy"})
         return _attach_reliability(refused, panel, config, "U3", solve_u3_panel, [])
 

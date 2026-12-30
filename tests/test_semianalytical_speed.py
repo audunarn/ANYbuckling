@@ -113,17 +113,18 @@ def test_factor_of_the_membrane_energy():
         S._energy_factor(replace(field, energy_matrix=broken), harmonics)
 
 
+@pytest.mark.parametrize('waves', [(1, 1), (0, 2)])
 @pytest.mark.parametrize('energy', [np.diag([1.0, -1.0]), np.array([[0.0, 1.0], [1.0, 0.0]]), np.diag([1.0, math.nan])])
-def test_an_indefinite_energy_without_coupling_is_refused_too(energy):
-    '''Review 1.5.'''
+def test_an_indefinite_energy_without_coupling_is_refused_too(energy, waves):
+    '''Review 1.5, and 2.5: also a coupling between harmonics that should be orthogonal.'''
     field = replace(runtime(PANELS['slender'])[0].membrane, energy_matrix=energy, energy_sparse=S.sparse.csr_matrix(energy),
-                    p_counts=np.array([1, 1]), is_cos_cos=np.array([True, False]))
+                    p_counts=np.array(waves), is_cos_cos=np.array([True, False]))
     with pytest.raises(np.linalg.LinAlgError):
         S._energy_factor(field, np.arange(2))
 
 
 @pytest.mark.parametrize('panel', [PANELS['slender'], PANELS['sniped'],
-                                   S.U3PanelInput(1200.0, 600.0, 5.0, 355.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.0, 'Integrated')])
+                                   S.U3PanelInput(2400.0, 700.0, 5.0, 355.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.0, 'Integrated')])
 def test_a_panel_with_an_indefinite_energy_is_refused(monkeypatch, panel):
     '''Review 1.6: an invalid result, no exception.'''
     build = S.build_membrane_field
@@ -131,8 +132,12 @@ def test_a_panel_with_an_indefinite_energy_is_refused(monkeypatch, panel):
     def broken(*args, **kwargs):
         field = build(*args, **kwargs)
         energy = field.energy_matrix.copy()
-        one, two = np.argwhere(np.triu(energy, 1))[0]
-        energy[one, two] = energy[two, one] = 1.1 * math.sqrt(energy[one, one] * energy[two, two])
+        pairs = np.argwhere(np.triu(energy, 1))
+        if len(pairs):
+            one, two = pairs[0]
+            energy[one, two] = energy[two, one] = 1.1 * math.sqrt(energy[one, one] * energy[two, two])
+        else:                                                   # a plate without stiffeners has a diagonal one
+            energy[0, 0] *= -1
         return replace(field, energy_matrix=energy, energy_sparse=S.sparse.csr_matrix(energy))
 
     with monkeypatch.context() as patch:
@@ -141,6 +146,21 @@ def test_a_panel_with_an_indefinite_energy_is_refused(monkeypatch, panel):
         result = (S.solve_s3_panel if isinstance(panel, S.S3PanelInput) else S.solve_u3_panel)(panel)
     S._MEMBRANE_FIELD_CACHE.clear()
     assert (result.valid, result.invalid_reason, result.ultimate_usage_factor) == (False, 'non-convergence', None)
+
+
+@pytest.mark.parametrize('panel', [PANELS['slender'], S.U3PanelInput(1200.0, 600.0, 9.0, 355.0, 100.0, 100.0, 0.0, 0.0,
+                                                                    0.0, 0.0, 'Integrated')])
+def test_a_panel_without_a_factor_of_the_energy_is_refused(monkeypatch, panel):
+    '''Review 2.6: the eigenvalue problem behind the factor has no solution.'''
+    def fails(*args):
+        raise np.linalg.LinAlgError('Eigenvalues did not converge')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(S, '_energy_factor', fails)
+        S._MEMBRANE_FIELD_CACHE.clear()
+        result = (S.solve_s3_panel if isinstance(panel, S.S3PanelInput) else S.solve_u3_panel)(panel)
+    S._MEMBRANE_FIELD_CACHE.clear()
+    assert (result.valid, result.invalid_reason) == (False, 'non-convergence')
 
 
 def test_stresses_kept_with_the_field_cannot_be_changed():
@@ -272,12 +292,12 @@ def test_the_bound_of_the_bilinear_form_holds_and_is_not_loose_everywhere():
 
 
 def perfect_plate(geometric, modes=((1, 1),)):
-    '''Plate without imperfection with the scaled linear stiffness 1 and the scaled geometric stiffness given.'''
+    '''Plate without imperfection with the scaled linear stiffness 1 and the scaled geometric stiffness given, or its diagonal.'''
     panel, config = S.U3PanelInput(1200.0, 600.0, 9.0, 355.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.0, 'Integrated'), S.S3SolverConfig()
     every = S.build_u3_ritz_modes(panel, config, ())
     run = S._build_ritz_runtime(panel, [next(mode for mode in every if (mode.m, mode.n) == pair) for pair in modes], config)
     count = len(modes)
-    return S._LoadPath(replace(run, linear=np.eye(count), geometric=np.diag(geometric), imperfection=np.zeros(count),
+    return S._LoadPath(replace(run, linear=np.eye(count), geometric=np.asarray(geometric if np.ndim(geometric) == 2 else np.diag(geometric)), imperfection=np.zeros(count),
                                pressure=np.zeros(count)), config)
 
 
@@ -304,6 +324,12 @@ def test_a_step_to_a_singular_stiffness_of_another_mode_is_refused():
     '''Review 1.4: the second mode has no stiffness left at the load 1; the first one alone does not show it.'''
     path = perfect_plate([0.5, 1.0], ((1, 1), (2, 1)))
     along = np.array([0.0, 0.0, 1.0])
+    assert checked(path, 0.9, 1.0, along) is None
+    assert checked(path, 0.5, 0.6, along) is not None
+    # Review 2.4: a singular block of two modes that has a Cholesky factor by round-off.
+    path = perfect_plate([[0.5, 0.0, 0.0], [0.0, 0.5, -0.5], [0.0, -0.5, 0.5]], ((1, 1), (2, 1), (4, 1)))
+    along = np.array([0.0, 0.0, 0.0, 1.0])
+    assert S._is_positive_definite(path.equations(np.zeros(3), 1.0)[1])
     assert checked(path, 0.9, 1.0, along) is None
     assert checked(path, 0.5, 0.6, along) is not None
 
