@@ -3945,13 +3945,28 @@ def _assign_family_imperfections(
 # input.  And where two modes of equal parity tie (half-waves m and m + 2 in
 # long plates), a very small shear stress turns them into their sum and
 # difference.
-# The usage factor is the highest one over the extreme shapes only, not over
+# Plates without stiffeners also use shapes between the extreme ones
+# (``SHARES_BETWEEN``), and a load loss that a small change of the shape removes
+# does not count there (``LOAD_LOSS_SHAPE_CHANGE``).  For stiffened panels
+# the usage factor is the highest one over the extreme shapes only, not over
 # all permitted shapes: one between them can be much worse in long plates.
 # Example: a / b = sqrt(48), b / t = 80, sigma_x = 180, fy = 355: 0.979 for the
 # extreme shapes of 6, 7 and 8 half-waves, 1.514 (a limit point) for a mixture
 # of 58 % of the shape with 6 and 42 % of the one with 8.
 CRITICAL_MODE_MARGIN = 0.01
 CRITICAL_MODE_END = 1.05
+# Shares of two critical modes between the extreme mixtures, for plates without
+# stiffeners.  A path can change its buckled form within a small change of the
+# shares or the stresses, and the worst shape is then not an extreme one: the
+# usage factor jumped by 12 % in a plate of 3145 x 646 x 10.3 mm.
+SHARES_BETWEEN = (0.25, 0.5, 0.75)
+# A plate without stiffeners can have two stable buckled forms.  A shape that
+# leads almost exactly between them has a small load loss near the elastic
+# buckling load, after which the plate takes one of the two forms: this is no
+# failure.  The loss counts only when it also occurs with the shape moved by this
+# part towards another one, or away from it.  All such losses that were found
+# are gone with a change of 1 % to 3 %.
+LOAD_LOSS_SHAPE_CHANGE = 0.03
 # The critical mode gives the shape of the plate imperfection up to an elastic
 # factor of this many times the yield factor.  At higher factors buckling is
 # irrelevant (at yield it enlarges the imperfection by about 1 %) and the
@@ -3979,8 +3994,12 @@ def _plate_imperfection_shapes(
     modes: Sequence[RitzMode],
     family: str,
     amplitude: float,
+    between: Sequence[float] = (),
 ) -> list[np.ndarray]:
     """Return the plate imperfections to be solved, one entry per mode, the critical one first.
+
+    With shares ``between`` the mixtures of two critical modes with these
+    shares follow the extreme ones, as far as they are permitted.
 
     DNV-CG-0128 Sec.6: imperfections in the critical eigenmode, here scaled to
     the tolerance amplitude at the largest deflection.  Without shear a mode
@@ -4043,7 +4062,8 @@ def _plate_imperfection_shapes(
                 deflection = _deflection_grid(shape, m, n, 8)
                 shape = shape / float(deflection.flat[int(np.argmax(np.abs(deflection)))])
             selected.append((weight, shape))
-        mixtures = _mode_mixtures([weight for weight, _ in selected])
+        weights = [weight for weight, _ in selected]
+        mixtures = _mode_mixtures(weights) + _mixtures_between(weights, between)
         if any(len(terms) > 1 for terms in mixtures):
             grids = [_deflection_grid(shape, m, n, 32) for _, shape in selected]
             peaks = [float(np.abs(grid).max()) for grid in grids]
@@ -4138,6 +4158,22 @@ def _mode_mixtures(weights: Sequence[float]) -> list[tuple[tuple[int, float], ..
                         tuple((item, sign * value) for (item, value), sign in zip(shares, (*signs, 1.0)))
                     )
     return mixtures
+
+
+def _mixtures_between(weights: Sequence[float], shares: Sequence[float]) -> list[tuple[tuple[int, float], ...]]:
+    """Return the mixtures of two modes with the given shares that ``weights`` permit, as :func:`_mode_mixtures`.
+
+    Where a share reaches its limit the mixture is an extreme one, so that
+    none appears or vanishes by itself when the limits change.
+    """
+
+    return [
+        ((one, 1.0 - share), (other, sign * share))
+        for one, other in itertools.permutations(range(len(weights)), 2)
+        for share in shares
+        if share <= weights[other] and 1.0 - share <= weights[one]
+        for sign in (1.0, -1.0)
+    ]
 
 
 def _deflection_grid(shape: np.ndarray, m: np.ndarray, n: np.ndarray, points: int) -> np.ndarray:
@@ -12266,29 +12302,65 @@ def _imperfection_summary(
     largest = int(np.argmax(np.abs(imperfection)))
     return {
         "candidates": len(candidates),
-        "index": next(index for index, item in enumerate(candidates) if item is imperfection),
+        # None: a shape beside a candidate, see _without_load_loss_between_forms.
+        "index": next((index for index, item in enumerate(candidates) if item is imperfection), None),
         "largest_mode": modes[largest].label,
         "largest_amplitude": float(imperfection[largest]),
     }
 
 
-def _governing_imperfection(solve: Any, shared: Mapping[str, Any]) -> S3Result:
+def _without_load_loss_between_forms(result: S3Result, solve: Any, shared: Mapping[str, Any], shape: np.ndarray) -> S3Result:
+    """Return the result, or one beside it when its load loss vanishes with a small change of the shape.
+
+    See ``LOAD_LOSS_SHAPE_CHANGE``.  Of the two shapes beside it the one with
+    the lower capacity counts.  The loss stays when one of them has one too,
+    when one cannot be solved, and when there is no other shape to move to.
+    """
+
+    def lost(item: S3Result) -> bool:
+        return item.diagnostics["continuation_stability_loss"] is not None
+
+    if not result.valid or not lost(result):
+        return result
+    candidates = shared["candidates"]
+    distances = [min(float(np.abs(sign * other - shape).max()) for sign in (1.0, -1.0)) for other in candidates]
+    far = candidates[int(np.argmax(distances))]
+    if not max(distances) > LOAD_LOSS_SHAPE_CHANGE * float(np.abs(shape).max()):
+        return result
+    beside = []
+    for part in (LOAD_LOSS_SHAPE_CHANGE, -LOAD_LOSS_SHAPE_CHANGE):
+        found = solve((1.0 - part) * shape + part * far, None)
+        if not found.valid or lost(found):
+            return result
+        beside.append(found)
+    return max(beside, key=lambda item: item.ultimate_usage_factor)
+
+
+def _governing_imperfection(solve: Any, shared: Mapping[str, Any], two_forms: bool = False) -> S3Result:
     """Solve all plate imperfections and return the result with the lowest capacity.
+
+    With ``two_forms`` a load loss between two buckled forms does not count
+    (:func:`_without_load_loss_between_forms`).
 
     ``solve(imperfection, stop)`` follows one load path, for a further
     candidate only up to the lowest capacity so far.  When one candidate
     cannot be solved, the panel is refused.
     """
 
+    def checked(result: S3Result, shape: np.ndarray) -> S3Result:
+        return _without_load_loss_between_forms(result, solve, shared, shape) if two_forms else result
+
     governing = solve(None, None)
     if not governing.valid:
         return governing
+    governing = checked(governing, shared["candidates"][0])
     for imperfection in shared["candidates"][1:]:
         result = solve(imperfection, 1.0 / max(float(governing.ultimate_usage_factor), EPS))
         if result is None:
             continue
         if not result.valid:
             return result
+        result = checked(result, imperfection)
         if result.ultimate_usage_factor > governing.ultimate_usage_factor:
             governing = result
     return governing
@@ -12323,7 +12395,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
     shared: dict[str, Any] = {}
     try:
         return _governing_imperfection(
-            lambda imperfection, stop: _solve_u3_path(panel, config, shared, imperfection, stop), shared
+            lambda imperfection, stop: _solve_u3_path(panel, config, shared, imperfection, stop), shared, two_forms=True
         )
     except _NoEnergyFactor:
         refused = _invalid_u3_result("non-convergence", {"stage": "membrane-energy"})
@@ -12365,7 +12437,11 @@ def _solve_u3_path(
         bare = build_u3_ritz_modes(panel, config, ())
         shared["runtime"] = _build_ritz_runtime(panel, bare, config)
         shared["candidates"] = _plate_imperfection_shapes(
-            panel, bare, "plate", config.plate_imperfection_breadth_fraction * min(panel.length, panel.width)
+            panel,
+            bare,
+            "plate",
+            config.plate_imperfection_breadth_fraction * min(panel.length, panel.width),
+            SHARES_BETWEEN,
         )
         imperfection = shared["candidates"][0]
     runtime = _runtime_with_plate_imperfection(shared["runtime"], imperfection)
