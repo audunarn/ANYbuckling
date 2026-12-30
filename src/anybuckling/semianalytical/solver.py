@@ -7767,8 +7767,8 @@ class _LoadPath:
         on: equal keys give the same numbers to the last digit.
         """
 
-        field = self.runtime.membrane
-        if field is None or type(self) is not _LoadPath:
+        field = self.runtime.membrane if type(self) is _LoadPath else None
+        if field is None:
             return None
         key = hashlib.sha256()
         for value in (
