@@ -3941,18 +3941,19 @@ def _assign_family_imperfections(
 # used.  Between them its share in a mixed shape falls linearly from 1 to 0,
 # so that the usage factor does not jump when r crosses a limit.  Both values
 # are choices, not results of a derivation.  Two causes of a jump remain.  A
-# limit point counts as capacity, and one can appear at a small change of any
+# limit point can appear at a small change of any
 # input.  And where two modes of equal parity tie (half-waves m and m + 2 in
 # long plates), a very small shear stress turns them into their sum and
 # difference.
 # Plates without stiffeners also use shapes between the extreme ones
-# (``SHARES_BETWEEN``), and a load loss that a small change of the shape removes
-# does not count there (``LOAD_LOSS_SHAPE_CHANGE``).  For stiffened panels
-# the usage factor is the highest one over the extreme shapes only, not over
+# (``SHARES_BETWEEN``), and their load path goes on in another buckled form
+# after a limit point (``NEXT_FORM_LOAD_STEP``).  For stiffened panels a
+# limit point counts as capacity and the usage factor is the highest one over the extreme shapes only, not over
 # all permitted shapes: one between them can be much worse in long plates.
-# Example: a / b = sqrt(48), b / t = 80, sigma_x = 180, fy = 355: 0.979 for the
-# extreme shapes of 6, 7 and 8 half-waves, 1.514 (a limit point) for a mixture
-# of 58 % of the shape with 6 and 42 % of the one with 8.
+# Example of a limit point in a plate: a / b = sqrt(48), b / t = 80, sigma_x = 180,
+# fy = 355, a mixture of 58 % of the shape with 6 half-waves and 42 % of the
+# one with 8: 1.48 at the limit point, 0.94 on the path that goes on, and
+# 0.98 for the extreme shapes of 6, 7 and 8 half-waves.
 CRITICAL_MODE_MARGIN = 0.01
 CRITICAL_MODE_END = 1.05
 # Shares of two critical modes between the extreme mixtures, for plates without
@@ -3960,13 +3961,11 @@ CRITICAL_MODE_END = 1.05
 # shares or the stresses, and the worst shape is then not an extreme one: the
 # usage factor jumped by 12 % in a plate of 3145 x 646 x 10.3 mm.
 SHARES_BETWEEN = (0.25, 0.5, 0.75)
-# A plate without stiffeners can have two stable buckled forms.  A shape that
-# leads almost exactly between them has a small load loss near the elastic
-# buckling load, after which the plate takes one of the two forms: this is no
-# failure.  The loss counts only when it also occurs with the shape moved by this
-# part towards another one, or away from it.  All such losses that were found
-# are gone with a change of 1 % to 3 %.
-LOAD_LOSS_SHAPE_CHANGE = 0.03
+# A plate without stiffeners can have more than one stable buckled form.  With
+# a shape between them the path can lose its stability far below yield, and the
+# plate goes over into another form: this is no failure unless that form
+# yields.  The path continues there, at a load higher by this part.
+NEXT_FORM_LOAD_STEP = 1.0e-3
 # The critical mode gives the shape of the plate imperfection up to an elastic
 # factor of this many times the yield factor.  At higher factors buckling is
 # irrelevant (at yield it enlarges the imperfection by about 1 %) and the
@@ -8500,6 +8499,8 @@ class _PathResult:
     smallest: float | None = None
     largest: float | None = None
     stability: dict[str, Any] | None = None
+    # The loads at which the path went over into another buckled form.
+    changes: tuple[float, ...] = ()
 
 
 class _NotANumber(ArithmeticError):
@@ -8514,6 +8515,7 @@ def _follow_load_path(
     limit: float,
     reference: Mapping[str, Any],
     stop: float | None = None,
+    next_form: Any = None,
 ) -> _PathResult:
     """Follow the path from zero load to the first failure, see :func:`_followed_load_path`.
 
@@ -8531,7 +8533,7 @@ def _follow_load_path(
 
     if start_ratio >= 0.0:
         try:
-            return _followed_load_path(path, amplitudes, start_ratio, checked, limit, reference, stop)
+            return _followed_load_path(path, amplitudes, start_ratio, checked, limit, reference, stop, next_form)
         except (_NotANumber, np.linalg.LinAlgError):
             pass
     return _PathResult("non-convergence", 0.0, np.asarray(amplitudes, dtype=float))
@@ -8545,13 +8547,15 @@ def _followed_load_path(
     limit: float,
     reference: Mapping[str, Any],
     stop: float | None = None,
+    next_form: Any = None,
 ) -> _PathResult:
     """Follow the path from zero load to the first failure.
 
     ``yield_ratio(amplitudes, load)`` fails at ``limit``.  Steps are taken at
     constant load first and along the arc when such a step is not accepted
     (near a limit point or a change of the buckled shape).  Without failure
-    up to ``stop`` the kind is ``passed``.
+    up to ``stop`` the kind is ``passed``.  With ``next_form`` the path goes on
+    after a loss of stability, see :func:`_in_next_form`.
     """
 
     config = path.config
@@ -8691,6 +8695,14 @@ def _followed_load_path(
                         if located is not None:
                             return located
                         share = branch[0].load / critical.load - 1.0
+                    if branch is None and next_form is not None and not math.isfinite(share):
+                        branch = _in_next_form(path, critical, next_form)
+                        value = math.inf if branch is None else yield_ratio(path.amplitudes(branch[0]), branch[0].load)
+                        if value < limit:
+                            result.changes += (critical.load,)
+                        else:
+                            # No other form is found, or it yields at once: the plate has reached its capacity.
+                            branch = None
                     if branch is None:
                         result.kind, result.load = "stability", critical.load
                         if math.isfinite(share):
@@ -8895,6 +8907,22 @@ def _stable_branch(
             continue
         return state, 2.0 * size
     return None
+
+
+def _in_next_form(path: _LoadPath, critical: _PathState, next_form: Any) -> tuple[_PathState, None] | None:
+    """Return the stable state that the plate takes just above the load at which it lost its stability, or None.
+
+    ``next_form(amplitudes, load)`` returns its amplitudes, or None.
+    """
+
+    load = critical.load * (1.0 + NEXT_FORM_LOAD_STEP)
+    amplitudes = next_form(path.amplitudes(critical), load)
+    if amplitudes is None:
+        return None
+    y = np.asarray(amplitudes, dtype=float) / path.size
+    equations = path.equations(y, load)
+    state = path.state(y, load, equations[1], equations[2])
+    return None if state.negative else (state, None)
 
 
 def _branch_guess(critical: _PathState, end: _PathState) -> Any:
@@ -12302,65 +12330,29 @@ def _imperfection_summary(
     largest = int(np.argmax(np.abs(imperfection)))
     return {
         "candidates": len(candidates),
-        # None: a shape beside a candidate, see _without_load_loss_between_forms.
-        "index": next((index for index, item in enumerate(candidates) if item is imperfection), None),
+        "index": next(index for index, item in enumerate(candidates) if item is imperfection),
         "largest_mode": modes[largest].label,
         "largest_amplitude": float(imperfection[largest]),
     }
 
 
-def _without_load_loss_between_forms(result: S3Result, solve: Any, shared: Mapping[str, Any], shape: np.ndarray) -> S3Result:
-    """Return the result, or one beside it when its load loss vanishes with a small change of the shape.
-
-    See ``LOAD_LOSS_SHAPE_CHANGE``.  Of the two shapes beside it the one with
-    the lower capacity counts.  The loss stays when one of them has one too,
-    when one cannot be solved, and when there is no other shape to move to.
-    """
-
-    def lost(item: S3Result) -> bool:
-        return item.diagnostics["continuation_stability_loss"] is not None
-
-    if not result.valid or not lost(result):
-        return result
-    candidates = shared["candidates"]
-    distances = [min(float(np.abs(sign * other - shape).max()) for sign in (1.0, -1.0)) for other in candidates]
-    far = candidates[int(np.argmax(distances))]
-    if not max(distances) > LOAD_LOSS_SHAPE_CHANGE * float(np.abs(shape).max()):
-        return result
-    beside = []
-    for part in (LOAD_LOSS_SHAPE_CHANGE, -LOAD_LOSS_SHAPE_CHANGE):
-        found = solve((1.0 - part) * shape + part * far, None)
-        if not found.valid or lost(found):
-            return result
-        beside.append(found)
-    return max(beside, key=lambda item: item.ultimate_usage_factor)
-
-
-def _governing_imperfection(solve: Any, shared: Mapping[str, Any], two_forms: bool = False) -> S3Result:
+def _governing_imperfection(solve: Any, shared: Mapping[str, Any]) -> S3Result:
     """Solve all plate imperfections and return the result with the lowest capacity.
-
-    With ``two_forms`` a load loss between two buckled forms does not count
-    (:func:`_without_load_loss_between_forms`).
 
     ``solve(imperfection, stop)`` follows one load path, for a further
     candidate only up to the lowest capacity so far.  When one candidate
     cannot be solved, the panel is refused.
     """
 
-    def checked(result: S3Result, shape: np.ndarray) -> S3Result:
-        return _without_load_loss_between_forms(result, solve, shared, shape) if two_forms else result
-
     governing = solve(None, None)
     if not governing.valid:
         return governing
-    governing = checked(governing, shared["candidates"][0])
     for imperfection in shared["candidates"][1:]:
         result = solve(imperfection, 1.0 / max(float(governing.ultimate_usage_factor), EPS))
         if result is None:
             continue
         if not result.valid:
             return result
-        result = checked(result, imperfection)
         if result.ultimate_usage_factor > governing.ultimate_usage_factor:
             governing = result
     return governing
@@ -12395,7 +12387,7 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
     shared: dict[str, Any] = {}
     try:
         return _governing_imperfection(
-            lambda imperfection, stop: _solve_u3_path(panel, config, shared, imperfection, stop), shared, two_forms=True
+            lambda imperfection, stop: _solve_u3_path(panel, config, shared, imperfection, stop), shared
         )
     except _NoEnergyFactor:
         refused = _invalid_u3_result("non-convergence", {"stage": "membrane-energy"})
@@ -12518,6 +12510,10 @@ def _solve_u3_path(
     path_reference = _path_reference(panel, _optional_float(buckling_factor), config)
     elastic_buckling_usage = None if buckling_factor is None else 1.0 / max(buckling_factor, EPS)
 
+    def next_form(state: np.ndarray, load: float) -> list[float] | None:
+        found, stable, _ = _solve_stable_equilibrium(panel, modes, load, state.tolist(), config, runtime)
+        return found if stable else None
+
     followed = _follow_load_path(
         _LoadPath(runtime, config),
         amplitudes,
@@ -12526,6 +12522,7 @@ def _solve_u3_path(
         config.yield_utilization_limit,
         path_reference,
         stop,
+        next_form,
     )
     if followed.kind == "passed":
         return None
@@ -12607,6 +12604,7 @@ def _solve_u3_path(
         "panel_family": "U3",
         "collapse_state": collapse_state,
         "continuation_stability_loss": stability_loss,
+        "changes_of_buckled_form": list(followed.changes),
         "plate_imperfection": _imperfection_summary(modes, imperfection, shared["candidates"]),
         "capacity_factor": reported_ultimate_capacity_factor,
         "raw_capacity_factor": raw_ultimate_capacity_factor,
@@ -12633,6 +12631,7 @@ def _solve_u3_path(
         "panel_family": "U3",
         "collapse_state": collapse_state,
         "continuation_stability_loss": stability_loss,
+        "changes_of_buckled_form": list(followed.changes),
         "plate_imperfection": _imperfection_summary(modes, imperfection, shared["candidates"]),
         "capacity_factor": reported_ultimate_capacity_factor,
         "raw_capacity_factor": raw_ultimate_capacity_factor,
