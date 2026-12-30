@@ -382,7 +382,7 @@ def test_every_solution_looks_at_the_modes_that_it_leaves_out():
 
 
 @pytest.mark.parametrize('length, converged, iterations, first', [(600.0 * math.sqrt(2.0), False, 40, 0.0),
-                                                                  (1200.0, True, 5, None)])
+                                                                  (1200.0, True, 5, 2.4895579552682987)])
 def test_equilibrium_at_a_load_where_another_mode_has_no_stiffness(length, converged, iterations, first):
     '''Review 4.4: least squares with the whole matrix then. Numbers from before this change.'''
     panel = S.U3PanelInput(length, 600.0, 9.0, 355.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.01, 'Integrated')
@@ -392,7 +392,7 @@ def test_equilibrium_at_a_load_where_another_mode_has_no_stiffness(length, conve
     load = mode.linear_stiffness / mode.geometric_stiffness
     found = S.solve_equilibrium_amplitudes(panel, modes, load, [0.0] * 4, config)
     assert found[1:] == (converged, iterations)
-    assert first is None or found[0][0] == pytest.approx(first, abs=1e-9)
+    assert found[0][0] == pytest.approx(first, abs=1e-9)
 
 
 def test_the_bound_of_one_problem_is_not_that_of_another_thread(monkeypatch):
