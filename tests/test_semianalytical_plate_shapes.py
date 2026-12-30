@@ -121,6 +121,8 @@ def test_the_state_of_a_path_that_ends_right_after_the_change_of_form():
     assert found.load == pytest.approx(change * (1 + S.NEXT_FORM_LOAD_STEP), rel=1e-12)
     assert ratio(found.amplitudes, found.load) < 0.6
     assert S._is_stable_state(runtime, found.amplitudes, found.load)
+    # The amplitudes are the equilibrium at that load, not those before the change.
+    assert next_form(np.asarray(found.amplitudes), found.load) == pytest.approx(np.asarray(found.amplitudes), abs=1e-6)
 
 
 def test_a_stiffened_panel_keeps_the_load_loss_as_its_capacity(monkeypatch):
