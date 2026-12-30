@@ -1,5 +1,5 @@
 '''
-How a rectangular plate panel of a larger structure is checked with DNV-RP-C201 (prescriptive).
+How a rectangular plate panel of a larger structure is checked: with DNV-RP-C201 (prescriptive), or with the semi-analytical method.
 
 The caller says what the panel is and what holds each edge; this module decides which checks apply, with which end
 conditions, and what is refused. What is not covered is refused with a reason and without a usage factor.
@@ -15,7 +15,13 @@ Units are N, m and Pa in all input and output. COMPRESSION is positive, as in th
     result, = check_panel(panel, [PanelLoad(sigma_x=(80e6, 10e6, 0.0), sigma_y=5e6, pressure=0.018e6)])
     result.passed, result.uf, result.governing, result.clause
 
-Rules that are not in the standard. All are on the safe side, except that a free short edge is calculated as held:
+    check_panel(panel, loads, method=SEMI_ANALYTICAL)       # instead of RP_C201, the default
+
+A panel that the chosen method does not cover is refused; the other method is never used instead. The two usage factors are not the
+same number: that of DNV-RP-C201 is the value of its interaction formulas, that of the semi-analytical method is the stresses divided by
+those the panel can carry, with the pressure as it is.
+
+Rules for DNV-RP-C201 that are not in the standard. All are on the safe side, except that a free short edge is calculated as held:
 
 * A stiffener that does not go on past both ends of the panel is calculated as continuous and as sniped.
 * A free short edge is calculated as held. That is not safe where the structure really ends, so the result has a note.
@@ -42,6 +48,25 @@ Rules that are not in the standard. All are on the safe side, except that a free
 * A plate thicker than one fifth of its shorter side is refused, and so is a flange that does not fit in
   the panels beside it.
 * The highest usage factor of all these governs.
+
+Rules for the semi-analytical method (S3/U3, ultimate capacity):
+
+* The panel is refused for the same reasons, except that the solver's own limits for a slender stiffener are used and not those of 9.1.
+* A panel with a free edge is refused, also a free short edge: the method has all edges held.
+* Continuous or sniped, the spacing and the side of the pressure are as above. At a stiffener that ends, the panel
+  is solved with the wider spacing and with half of the panel on each side.
+* It takes one stress along the stiffener and a linear variation of the stress across it. Where a stress varies in another way, and
+  where the pressure varies, the highest and the lowest value are both solved, in every combination. The shear counts with its highest
+  value, and with both signs in a plate without stiffeners where both stresses vary from edge to edge.
+* The result of the solver jumps with the stresses, so that a place inside the panel can have a usage factor a few per cent higher than
+  the ends. A panel that passes with a usage factor above 0.85 is therefore also solved at the quarters between the ends of its stresses
+  (not of its pressure). This does not find every jump: the result has a warning.
+* The usage factor is that of FlatStru: the higher of the usage factor times gamma_M and, with pressure, that with fy / gamma_M.
+  Added to that, as for ANYstructure: tripping of the stiffener with gamma_M times the pressure.
+* The plate between the stiffeners under pressure is not in the method: clause 5 of DNV-RP-C201 is checked beside it, as FlatStru does.
+* If the pressure alone is too much, the usage factor is infinite.
+* Low confidence of the solver gives a warning. Where it says that the result can be far on the unsafe side, a panel that would pass is
+  refused.
 '''
 import math
 import numbers
@@ -50,11 +75,15 @@ from dataclasses import dataclass, field, replace
 
 from .api import FlatStru
 
-__all__ = ['CLAUSES', 'EDITION', 'EdgeStiffener', 'Panel', 'PanelCheck', 'PanelInputError', 'PanelLoad', 'Refusal',
-           'StiffenerSection', 'check_panel', 'check_panels', 'panel_refusals']
+__all__ = ['CLAUSES', 'EDITION', 'EdgeStiffener', 'METHODS', 'Panel', 'PanelCheck', 'PanelInputError', 'PanelLoad', 'RP_C201', 'Refusal',
+           'SEMI_ANALYTICAL', 'SEMI_ANALYTICAL_EDITION', 'StiffenerSection', 'check_panel', 'check_panels', 'panel_refusals']
 
 EDITION = 'DNV-RP-C201, October 2010'
-METHOD = 'DNV-RP-C201 - prescriptive'
+SEMI_ANALYTICAL_EDITION = 'ANYbuckling semi-analytical S3/U3, ultimate capacity'
+#: The methods, named as in FlatStru.
+RP_C201 = METHOD = 'DNV-RP-C201 - prescriptive'
+SEMI_ANALYTICAL = 'SemiAnalytical S3/U3'
+METHODS = (RP_C201, SEMI_ANALYTICAL)
 
 PLATE = 'Plate: buckling'
 PLATE_YIELD = 'Plate: lateral pressure and yield'
@@ -291,7 +320,8 @@ class PanelCheck:
     '''
     status is 'calculated' or 'refused'. A refused panel has no usage factor (uf is None) and has not passed.
 
-    checks holds the usage factor of each check (limit 1.0; infinite where no resistance is left), named as in CLAUSES.
+    checks holds the usage factor of each check (limit 1.0; infinite where no resistance is left), named as in CLAUSES. With the
+    semi-analytical method they are the ways in which the panel failed in the solves, and the plate under pressure.
     Where the shear force uses up the web, the interaction (7.7) has no resistance left: uf is infinite. The shear then
     governs, unless the plate alone has no resistance left either.
     What was not checked is in not_checked: passed does not speak for it.
@@ -309,6 +339,7 @@ class PanelCheck:
     readings: dict = field(default_factory=dict)
     edition: str = EDITION
     warnings: tuple = ()
+    method: str = RP_C201
 
     @property
     def passed(self):
@@ -319,8 +350,9 @@ class PanelCheck:
         return CLAUSES.get(self.governing, '')
 
 
-def panel_refusals(panel):
+def panel_refusals(panel, method=RP_C201):
     '''What is refused about the panel itself, whatever its loads are.'''
+    _choice(method, 'method', METHODS)
     if not isinstance(panel, Panel):
         raise PanelInputError(f'panel must be a Panel, not {panel!r}')
     refusals = []
@@ -343,20 +375,24 @@ def panel_refusals(panel):
             reach = item.section.bf / 2 if item.section.kind == 'T' else item.section.bf
             if item.section.bf > width * (1 + _CLOSE) or reach > item.other_width * (1 + _CLOSE):
                 refusals.append(Refusal('flange-wider-than-panel', 'a stiffener flange that does not fit in the panels beside it'))
-            for part, size, largest, equation in item.section.slenderness(panel.fy):
+            for part, size, largest, equation in item.section.slenderness(panel.fy) if method == RP_C201 else ():
                 if size > largest * (1 + _CLOSE):
                     refusals.append(Refusal('stiffener-too-slender', 'a stiffener too slender for the formulas (RP-C201 9.1): '
                                             f'{part} {size * 1e3:.4g} mm, largest {largest * 1e3:.4g} mm', f'9.1.1 ({equation})'))
+    if method == SEMI_ANALYTICAL and not refusals:
+        from ._panels_semianalytical import refusals as not_covered
+        refusals += not_covered(panel)
     return tuple(dict.fromkeys(refusals))
 
 
-def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
+def check_panel(panel, loads, *, method=RP_C201, gamma_M=1.15, torsional_buckling_beta='1.0'):
     '''
     A PanelCheck for each PanelLoad in loads.
 
-    torsional_buckling_beta: '1.0', or 'eq. 7.35 (stocky plates)', which sec. 7.5.2 allows for stocky plates only.
+    method: RP_C201 or SEMI_ANALYTICAL, which can take minutes for one load.
+    torsional_buckling_beta: '1.0', or 'eq. 7.35 (stocky plates)', which sec. 7.5.2 allows for stocky plates only. For RP_C201.
     '''
-    refusals = panel_refusals(panel)
+    refusals = panel_refusals(panel, method)
     loads = _several(loads, 'loads')
     if not all(isinstance(load, PanelLoad) for load in loads):
         raise PanelInputError('loads must be PanelLoad objects')
@@ -364,13 +400,20 @@ def check_panel(panel, loads, *, gamma_M=1.15, torsional_buckling_beta='1.0'):
     if gamma_M < 1:
         raise PanelInputError(f'gamma_M must be at least 1, not {gamma_M:g}')
     _choice(torsional_buckling_beta, 'torsional_buckling_beta', _BETAS)
+    if method != RP_C201 and torsional_buckling_beta != '1.0':
+        raise PanelInputError('torsional_buckling_beta is a choice in DNV-RP-C201 only')
+    named = {} if method == RP_C201 else dict(method=method, edition=SEMI_ANALYTICAL_EDITION)
     if refusals:
-        return tuple(PanelCheck('refused', refusals=refusals) for _load in loads)
+        return tuple(PanelCheck('refused', refusals=refusals, **named) for _load in loads)
     models = tuple(_models(panel, gamma_M, torsional_buckling_beta))
     notes = [BOTH_ENDS] if any(support == 'Sniped' for _made, _item, _along, support, _spacing, _use in models) else []
     if 'free' in panel.ends:
         notes.append(FREE_END)
     about = dict(notes=tuple(notes), not_checked=(GIRDER,) if 'girder' in panel.ends + panel.sides else ())
+    if method == SEMI_ANALYTICAL:
+        from ._panels_semianalytical import check
+        solved = {}
+        return tuple(check(panel, load, gamma_M, about, solved) for load in loads)
     results = []
     for load in loads:
         limits = []
@@ -653,8 +696,8 @@ def _check(panel, models, load, gamma_M, about, limits, close=False):
     return PanelCheck('calculated', uf, governing, kept, inputs=inputs, readings=readings, **about)
 
 
-def _refused(code, text, about):
-    return PanelCheck('refused', refusals=(Refusal(code, text),), **about)
+def _refused(code, text, about, **named):
+    return PanelCheck('refused', refusals=(Refusal(code, text),), **about, **named)
 
 
 def _named(results, support):
