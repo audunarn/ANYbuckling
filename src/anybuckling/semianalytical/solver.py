@@ -3430,6 +3430,23 @@ def _with_imperfection_offset(field: MembraneField, imperfection: Sequence[float
     return replace(field, imperfection_offset=offset, recent=[])
 
 
+def _remembered(store: "OrderedDict[Any, Any]", key: Any, count: int, make: Callable[[], Any]) -> Any:
+    """Return the value of ``key``, made when it is not there; the last ``count`` used are kept."""
+
+    value = store.get(key)
+    try:
+        if value is None:
+            store[key] = value = make()
+        else:
+            store.move_to_end(key)
+        while len(store) > count:
+            store.popitem(last=False)
+    except KeyError:
+        # Another thread took it out.
+        pass
+    return value
+
+
 def _class_bits(classes: np.ndarray) -> int:
     return int(np.bitwise_or.reduce(1 << np.asarray(classes, dtype=np.int64), initial=0))
 
@@ -3642,7 +3659,9 @@ class _MembraneView:
         ``size_i size_j sum_h (R^T f)_h C_hij`` has a norm of at most ``o |f|``.
         """
 
-        if self._norms is None or not np.array_equal(self._norms[0], size):
+        # Read once: another thread may put in those of another problem.
+        known = self._norms
+        if known is None or not np.array_equal(known[0], size):
             found, first, last = [], self._factors[0], size[self.active]
             for group, modes in enumerate(self.groups):
                 own, factor = size[modes], self._factors[group]
@@ -3657,8 +3676,12 @@ class _MembraneView:
                 weights = weights @ (sparse.diags_array(first) if isinstance(first, np.ndarray) else first.T)
                 square = abs(weights.T @ weights)
                 found.append(((flux.T @ flux).toarray(), math.sqrt(float(square.sum(axis=0).max()))))
-            self._norms = (np.array(size), found)
-        return self._norms[1]
+            self._norms = known = (np.array(size), found)
+        return known[1]
+
+
+class _IndefiniteEnergy(np.linalg.LinAlgError):
+    """The membrane energy of some deflection would be negative: the panel is refused."""
 
 
 def _energy_factor(field: MembraneField, harmonics: np.ndarray) -> Any:
@@ -3670,8 +3693,11 @@ def _energy_factor(field: MembraneField, harmonics: np.ndarray) -> Any:
     a negative eigenvalue of that size is taken as zero.
     """
 
-    if field.energy_sparse.nnz == len(field.p_counts):
-        return np.sqrt(field.energy_matrix.diagonal()[harmonics])
+    diagonal = field.energy_matrix.diagonal()
+    if not (diagonal >= 0.0).all():
+        raise _IndefiniteEnergy
+    if field.energy_sparse.nnz == np.count_nonzero(diagonal):
+        return np.sqrt(diagonal[harmonics])
     waves = field.p_counts[harmonics]
     order = np.argsort(waves, kind="stable")
     parts = np.split(order, np.nonzero(np.diff(waves[order]))[0] + 1)
@@ -3680,14 +3706,15 @@ def _energy_factor(field: MembraneField, harmonics: np.ndarray) -> Any:
         # The cosines first: they are orthogonal among themselves, which leaves most of R zero.
         part = part[np.argsort(~field.is_cos_cos[harmonics[part]], kind="stable")]
         own = harmonics[part]
-        size = np.sqrt(field.energy_matrix.diagonal()[own])
+        size = np.sqrt(diagonal[own])
+        size[size == 0.0] = 1.0
         matrix = field.energy_matrix[np.ix_(own, own)] / (size[:, None] * size[None, :])
         try:
             factor = np.linalg.cholesky(matrix)
         except np.linalg.LinAlgError:
             shares, vectors = np.linalg.eigh(matrix)
             if not shares[0] >= -1.0e-13 * len(own):
-                raise
+                raise _IndefiniteEnergy from None
             factor = vectors * np.sqrt(np.maximum(shares, 0.0))
         factor = size[:, None] * factor
         row, column = np.nonzero(factor)
@@ -3835,6 +3862,8 @@ def _membrane_stress_components(
         (x_cos @ (sigma_y[0] @ y_cos.T + sigma_y[1] @ y_sin.T)).ravel(),
         (x_sin @ (tau[0] @ y_sin.T - tau[1] @ y_cos.T)).ravel(),
     )
+    for stress in stresses:
+        stress.setflags(write=False)
     return stresses
 
 
@@ -7559,8 +7588,9 @@ PATH_SOFT_EIGENVALUE = 1.0
 # The Newton tolerance is relative to the largest term of all equations.  Steps along the arc are taken where one
 # direction is soft; it needs a smaller residual for the same accuracy.
 ARC_TOLERANCE_FACTOR = 1.0e-4
-# Margin for round-off in the bounds of a step, see :class:`_StepBound`.
+# Margin for round-off in the bounds of a step, see :class:`_StepBound`: of the bound, and of the terms that cancel.
 BOUND_ROUND_OFF = 1.0 + 1.0e-6
+CANCELLED_ROUND_OFF = 1.0e-10
 # Round-off of the membrane forces, relative to the terms that cancel.
 MEMBRANE_ROUND_OFF = 1.0e-15
 # Smallest arc length relative to the size of the state.
@@ -7764,7 +7794,9 @@ class _LoadPath:
         The equations do not have the yield stress, so that solves with two
         yield stresses, or with loads that differ outside the plate field, take
         many steps in common.  The key holds everything that the steps depend
-        on: equal keys give the same numbers to the last digit.
+        on: equal keys give the same numbers to the last digit.  Functions of
+        this module are not part of it: who replaces one of the path while the
+        program runs has to clear ``_MEMBRANE_FIELD_CACHE``.
         """
 
         field = self.runtime.membrane if type(self) is _LoadPath else None
@@ -7793,12 +7825,7 @@ class _LoadPath:
         )
         key.update(repr(settings).encode())
         # With the field, which has the mode shapes and the membrane stiffness.
-        problems = field.views.setdefault("steps", OrderedDict())
-        steps = problems.setdefault(key.digest(), {})
-        problems.move_to_end(key.digest())
-        while len(problems) > KNOWN_PATHS:
-            problems.popitem(last=False)
-        return steps
+        return _remembered(field.views.setdefault("steps", OrderedDict()), key.digest(), KNOWN_PATHS, dict)
 
     def _use(self, view: _MembraneView) -> None:
         """Take the symmetry of the deflection from ``view``."""
@@ -8146,6 +8173,15 @@ def _correction_is_small(tangent: Any, corrected: Any, factor: _Factor, stable: 
     return all(float(np.linalg.norm(part, 2)) <= PATH_STIFFNESS_CHANGE for part in parts)
 
 
+def _is_singular_apart(tangent: Any) -> bool:
+    """Return whether the tangent stiffness of the modes that the state does not have is singular to the last digit.
+
+    The equations of the active modes do not show it.
+    """
+
+    return isinstance(tangent, _Blocks) and any(dgetrf(block)[2] > 0 for block in tangent.blocks[1:])
+
+
 class _StepBound:
     """Bounds that show without a matrix product that the checks of a step hold.
 
@@ -8165,8 +8201,10 @@ class _StepBound:
     distance ``t``, is ``2 B(x, t r)``.  It differs from ``k D``, ``k`` the part of
     the step in ``t``, by ``2 B(x - h, t r) + 2 B(h, t r - k d)``, which is small and
     bounded as above.  A matrix that is positive definite after the bound is
-    subtracted from its diagonal is so with the exact derivative too.  When the
-    bound does not show it, the exact matrix decides.
+    subtracted from its diagonal is so with the exact derivative too.  A margin
+    for round-off is subtracted as well: a matrix that is singular to the last
+    digits is left to the exact one, as is every other that the bound does not
+    show to be positive definite.
     """
 
     def __init__(self, path: _LoadPath, segment: _Segment, tangent: _Blocks) -> None:
@@ -8179,6 +8217,14 @@ class _StepBound:
         self.stiffness_change = path._stiffness(end.load)[0] - path._stiffness(start.load)[0]
         self.changes = [b - a for a, b in zip(start.tangent.blocks, end.tangent.blocks)]
         self.norms = path.norms()
+        # Size of the terms that the exact matrix is the difference of: near zero its sign is that of their round-off.
+        load = max(abs(start.load), abs(end.load))
+        self.terms = [
+            max(float(np.abs(block).max()) for block in blocks) + 1.0 + load * geometric
+            for blocks, geometric in zip(
+                zip(start.tangent.blocks, end.tangent.blocks, tangent.blocks), path.geometric_norms
+            )
+        ]
 
     @staticmethod
     def of(path: Any, segment: _Segment, tangent: Any) -> "_StepBound | None":
@@ -8204,8 +8250,8 @@ class _StepBound:
         return [8.0 * a * b + weight * whole for a, b, (_, weight) in zip(u[1], v[1], self.norms)]
 
     def _holds(self, blocks: Iterable[np.ndarray], bounds: Iterable[float]) -> bool:
-        for block, bound in zip(blocks, bounds):
-            block.flat[:: len(block) + 1] -= BOUND_ROUND_OFF * bound
+        for block, bound, terms in zip(blocks, bounds, self.terms):
+            block.flat[:: len(block) + 1] -= BOUND_ROUND_OFF * bound + CANCELLED_ROUND_OFF * terms
             if not _is_positive_definite(block):
                 return False
         return True
@@ -8288,7 +8334,7 @@ def _checked_segment(
     """
 
     end_rate = path.rate(end, direction)
-    if end_rate is None or (direction is None and end.negative):
+    if end_rate is None or (end.negative and (direction is None or _is_singular_apart(end.tangent))):
         return None
     line = np.zeros(len(start.y) + 1)
     if direction is None:
@@ -8308,7 +8354,7 @@ def _checked_segment(
     if not first_size <= PATH_MIDPOINT_TOLERANCE * distance:
         return None
     between = path.state(middle[:-1], float(middle[-1]), tangent, load_gradient)
-    if direction is None and between.negative:
+    if between.negative and (direction is None or _is_singular_apart(tangent)):
         return None
     bound = _StepBound.of(path, segment, tangent)
     if bound is None or between.negative or not bound.correction_is_small(between, first):
@@ -8352,9 +8398,8 @@ def _step_from(
 
     known, key, view = path.known_steps, None, getattr(path, "view", None)
     if known is not None and state.near is None:
-        key = (view, path.reduced, state.y.tobytes(), state.load, load, length, direction is None)
-        if direction is not None:
-            key += (guess.tobytes(), direction.tobytes())
+        key = (view, path.reduced, state.y.tobytes(), state.load, guess.tobytes(), load, length)
+        key += (None if direction is None else direction.tobytes(),)
         if key in known:
             if known[key] is None:
                 return None
@@ -9394,10 +9439,17 @@ def _with_edge_bar(
     order (0, 0), with a uniform longitudinal stress.
     """
 
-    key = ("edge bar", length, plate_area, bar_area)
-    known = field.views.get(key)
-    if known is not None:
-        return replace(known, recent=[])
+    bars = field.views.setdefault("edge bars", OrderedDict())
+    key = (length, plate_area, bar_area)
+    known = _remembered(bars, key, _MEMBRANE_FIELD_CACHE_SIZE, lambda: _build_edge_bar(field, modes, *key))
+    return replace(known, recent=[])
+
+
+def _build_edge_bar(
+    field: MembraneField, modes: Sequence[RitzMode], length: float, plate_area: float, bar_area: float
+) -> MembraneField:
+    """See :func:`_with_edge_bar`."""
+
     harmonics, count, _ = field.coupling_shape
     shortening = np.asarray([0.125 * mode.kx**2 for mode in modes])
     rows = np.arange(count)
@@ -9408,7 +9460,7 @@ def _with_edge_bar(
     energy[:-1, :-1] = field.energy_matrix
     energy[-1, -1] = field.elastic_modulus * length * plate_area * share
     stress = -field.elastic_modulus * share
-    field.views[key] = result = replace(
+    return replace(
         field,
         imperfection_offset=np.zeros(harmonics + 1),
         energy_matrix=energy,
@@ -9427,7 +9479,6 @@ def _with_edge_bar(
         views={},
         recent=[],
     )
-    return result
 
 
 class _SnipedPlate:
@@ -11561,9 +11612,13 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
     sniped = panel.stiffener_boundary == "Sniped"
     # The convergence check compares complete results, with the limit of the plate.
     path_config = replace(config, check_mode_convergence=False) if sniped and config.check_mode_convergence else config
-    result = _governing_imperfection(
-        lambda imperfection, stop: _solve_s3_path(panel, path_config, shared, imperfection, stop), shared
-    )
+    try:
+        result = _governing_imperfection(
+            lambda imperfection, stop: _solve_s3_path(panel, path_config, shared, imperfection, stop), shared
+        )
+    except _IndefiniteEnergy:
+        refused = _invalid_result("non-convergence", {"stage": "membrane-energy"})
+        return _attach_reliability(refused, panel, config, "S3", solve_s3_panel, [])
     return _with_sniped_plate_limit(result, panel, config, shared) if sniped and result.valid else result
 
 
@@ -12244,9 +12299,13 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
 
     config = config or S3SolverConfig()
     shared: dict[str, Any] = {}
-    return _governing_imperfection(
-        lambda imperfection, stop: _solve_u3_path(panel, config, shared, imperfection, stop), shared
-    )
+    try:
+        return _governing_imperfection(
+            lambda imperfection, stop: _solve_u3_path(panel, config, shared, imperfection, stop), shared
+        )
+    except _IndefiniteEnergy:
+        refused = _invalid_u3_result("non-convergence", {"stage": "membrane-energy"})
+        return _attach_reliability(refused, panel, config, "U3", solve_u3_panel, [])
 
 
 def _solve_u3_path(

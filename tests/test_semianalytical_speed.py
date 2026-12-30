@@ -113,6 +113,44 @@ def test_factor_of_the_membrane_energy():
         S._energy_factor(replace(field, energy_matrix=broken), harmonics)
 
 
+@pytest.mark.parametrize('energy', [np.diag([1.0, -1.0]), np.array([[0.0, 1.0], [1.0, 0.0]]), np.diag([1.0, math.nan])])
+def test_an_indefinite_energy_without_coupling_is_refused_too(energy):
+    '''Review 1.5.'''
+    field = replace(runtime(PANELS['slender'])[0].membrane, energy_matrix=energy, energy_sparse=S.sparse.csr_matrix(energy),
+                    p_counts=np.array([1, 1]), is_cos_cos=np.array([True, False]))
+    with pytest.raises(np.linalg.LinAlgError):
+        S._energy_factor(field, np.arange(2))
+
+
+@pytest.mark.parametrize('panel', [PANELS['slender'], PANELS['sniped'],
+                                   S.U3PanelInput(1200.0, 600.0, 5.0, 355.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.0, 'Integrated')])
+def test_a_panel_with_an_indefinite_energy_is_refused(monkeypatch, panel):
+    '''Review 1.6: an invalid result, no exception.'''
+    build = S.build_membrane_field
+
+    def broken(*args, **kwargs):
+        field = build(*args, **kwargs)
+        energy = field.energy_matrix.copy()
+        one, two = np.argwhere(np.triu(energy, 1))[0]
+        energy[one, two] = energy[two, one] = 1.1 * math.sqrt(energy[one, one] * energy[two, two])
+        return replace(field, energy_matrix=energy, energy_sparse=S.sparse.csr_matrix(energy))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(S, 'build_membrane_field', broken)
+        S._MEMBRANE_FIELD_CACHE.clear()
+        result = (S.solve_s3_panel if isinstance(panel, S.S3PanelInput) else S.solve_u3_panel)(panel)
+    S._MEMBRANE_FIELD_CACHE.clear()
+    assert (result.valid, result.invalid_reason, result.ultimate_usage_factor) == (False, 'non-convergence', None)
+
+
+def test_stresses_kept_with_the_field_cannot_be_changed():
+    '''Review 1.8.'''
+    run, _ = runtime(PANELS['slender'])
+    for value in S._membrane_stress_components(run.membrane, S._membrane_amplitudes(run.membrane, run.imperfection + 1.0)):
+        with pytest.raises(ValueError):
+            value[0] = 1234.0
+
+
 def test_symmetry_is_widened_for_a_deflection_without_it():
     '''As beyond a bifurcation: a start with one class of modes, then a state with all of them.'''
     run, config = runtime(PANELS['no shear'])
@@ -201,7 +239,7 @@ def test_a_bound_never_accepts_what_the_exact_matrix_does_not(monkeypatch, name)
                 after = self.path.equations(state.y + step[:-1], state.load + step[-1])[1]
                 inverse_root = np.linalg.inv(np.linalg.cholesky(tangent))
                 part = np.linalg.eigvalsh(inverse_root @ (np.asarray(after) - tangent) @ inverse_root.T)
-                assert np.abs(part).max() <= S.PATH_STIFFNESS_CHANGE
+                assert np.abs(part).max() < S.PATH_STIFFNESS_CHANGE
         return small(self, state, correction)
 
     monkeypatch.setattr(S._StepBound, 'stays_stable', watched_rate)
@@ -233,9 +271,65 @@ def test_the_bound_of_the_bilinear_form_holds_and_is_not_loose_everywhere():
     assert closest > 0.25
 
 
+def perfect_plate(geometric, modes=((1, 1),)):
+    '''Plate without imperfection with the scaled linear stiffness 1 and the scaled geometric stiffness given.'''
+    panel, config = S.U3PanelInput(1200.0, 600.0, 9.0, 355.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.0, 'Integrated'), S.S3SolverConfig()
+    every = S.build_u3_ritz_modes(panel, config, ())
+    run = S._build_ritz_runtime(panel, [next(mode for mode in every if (mode.m, mode.n) == pair) for pair in modes], config)
+    count = len(modes)
+    return S._LoadPath(replace(run, linear=np.eye(count), geometric=np.diag(geometric), imperfection=np.zeros(count),
+                               pressure=np.zeros(count)), config)
+
+
+def checked(path, start, end, direction=None):
+    states = []
+    for load in (start, end):
+        _, tangent, gradient, _ = path.equations(np.zeros(len(path.size)), load)
+        states.append(path.state(np.zeros(len(path.size)), load, tangent, gradient))
+    return S._checked_segment(path, states[0], path.rate(states[0], None), states[1], direction, end - start)
+
+
+def test_a_bound_leaves_a_stiffness_that_vanishes_to_the_last_digit_to_the_exact_matrix(monkeypatch):
+    '''Review 1.1: from the middle the stiffness goes to 1 - (1.5 end - 0.5 start) = 0, whatever the round-off makes of it.'''
+    path, answers = perfect_plate([1.0]), []
+    for exact_only in (False, True):
+        if exact_only:
+            monkeypatch.setattr(S._StepBound, 'of', staticmethod(lambda *args: None))
+        answers.append([checked(path, start, (1 + 0.5 * start) / 1.5) is None for start in np.linspace(0.0, 0.6, 301)])
+    assert answers[0] == answers[1]
+    assert 0 < sum(answers[1]) < 301
+
+
+def test_a_step_to_a_singular_stiffness_of_another_mode_is_refused():
+    '''Review 1.4: the second mode has no stiffness left at the load 1; the first one alone does not show it.'''
+    path = perfect_plate([0.5, 1.0], ((1, 1), (2, 1)))
+    along = np.array([0.0, 0.0, 1.0])
+    assert checked(path, 0.9, 1.0, along) is None
+    assert checked(path, 0.5, 0.6, along) is not None
+
+
+def test_the_bound_of_one_problem_is_not_that_of_another_thread(monkeypatch):
+    '''Review 1.2: another path puts its own values into the shared view right after the comparison.'''
+    run, _ = runtime(PANELS['slender'])
+    size = 1 / np.sqrt(np.diagonal(run.linear))
+    view = S._runtime_view(run)
+    expected = view.norms(size)
+    equal, others = np.array_equal, [(2 * size, [(4 * q, 2 * o) for q, o in expected])]
+
+    def interrupted(*args):
+        answer = equal(*args)
+        if others:
+            view._norms = others.pop()
+        return answer
+
+    monkeypatch.setattr(np, 'array_equal', interrupted)
+    assert view.norms(size) is expected and not others
+
+
 def test_a_bound_that_is_not_a_number_is_a_no():
-    blocks = lambda: [np.eye(3), np.eye(2)]
-    hold = lambda *bounds: S._StepBound._holds(None, blocks(), bounds)
+    bound = S._StepBound.__new__(S._StepBound)
+    bound.terms = [1.0, 1.0]
+    hold = lambda *bounds: bound._holds([np.eye(3), np.eye(2)], bounds)
     assert hold(0.5, 0.5) and not hold(0.5, 1.5) and not hold(math.nan, 0.5) and not hold(0.5, math.inf)
 
 
@@ -307,6 +401,28 @@ def test_known_steps_do_not_pile_up():
     assert len(run.membrane.views['steps']) == S.KNOWN_PATHS
 
 
+def test_edge_bars_do_not_pile_up():
+    '''Review 1.7: a sniped panel with ever other stiffeners on the same plate.'''
+    panel = PANELS['slender']
+    run, _ = runtime(panel)
+    for k in range(20):
+        S._with_edge_bar(run.membrane, run.modes, panel.length, 5600.0, 1000.0 + k)
+    kept = [value for value in run.membrane.views.values() if isinstance(value, dict)] + [run.membrane.views]
+    assert sum(isinstance(value, S.MembraneField) for store in kept for value in store.values()) <= S._MEMBRANE_FIELD_CACHE_SIZE
+
+
+def test_a_known_step_belongs_to_one_start_of_the_iteration():
+    '''Review 1.3: a start value that is not a number is refused, also when the step was taken before with a good one.'''
+    run, config = runtime(PANELS['slender'])
+    path = S._LoadPath(run, config)
+    y, load, tangent, gradient = path.solve(np.zeros(len(path.size)), 0.0)
+    state = path.state(y, load, tangent, gradient)
+    rate = path.rate(state, None)
+    step = lambda guess: S._step_from(path, state, rate, guess, 0.1, None, 0.1)
+    assert step(y + 0.1 * rate[:-1]) and path.known_steps
+    assert step(np.full(len(y), math.nan)) is None
+
+
 def test_a_known_state_has_the_stiffness_of_the_solved_one():
     run, config = runtime(PANELS['uneven'])
     path = S._LoadPath(run, config)
@@ -319,67 +435,101 @@ def test_a_known_state_has_the_stiffness_of_the_solved_one():
     assert path.reduced and path.view is view
 
 
-# --- numbers before this change (95d7f7e) -------------------------------------------------------------------------
+# --- results before this change (95d7f7e) -------------------------------------------------------------------------
+
 BEFORE = [
-    # usage factors (ultimate, elastic), collapse state, confidence
-    (dict(length=3748, stiffener_spacing=697, plate_thickness=23.6, stiffener_type='L-bulb',
-          stiffener_boundary='Cont', stiffener_height=282, web_thickness=11.8, flange_width=31,
-          flange_thickness=19.0, yield_stress_plate=235, yield_stress_stiffener=235, axial_stress=-188,
-          pressure=0.094, pressure_side='plate'),
-     0.9240807224542268, None, 'major-yield', 'medium'),
-    # usage factors (ultimate, elastic), collapse state, confidence
-    (dict(length=1000.0, stiffener_spacing=700.0000000000002, plate_thickness=10.0, stiffener_type='T-bar',
-          stiffener_boundary='Cont', stiffener_height=200.0, web_thickness=8.0, flange_width=100.0,
-          flange_thickness=10.0, yield_stress_plate=308.69565217391306, yield_stress_stiffener=308.69565217391306,
-          axial_stress=126.45738577422394, transverse_stress_1=10.770370729269557,
-          transverse_stress_2=8.050154753920998, shear_stress=6.133465252595306, pressure=0.018099450000000003,
-          plate_corrosion_addition=2.0, web_corrosion_addition=2.0, flange_corrosion_addition=2.0,
-          pressure_side='plate'),
-     0.5563126452499073, 0.7622164733573955, 'major-yield', 'medium'),
-    # usage factors (ultimate, elastic), collapse state, confidence
-    (dict(length=625.0, stiffener_spacing=625.0, plate_thickness=6.0, stiffener_type='T-bar',
-          stiffener_boundary='Cont', stiffener_height=120.0, web_thickness=7.0, flange_width=25.0,
-          flange_thickness=7.0, yield_stress_plate=235.0, yield_stress_stiffener=235.0,
-          axial_stress=-11.16413449986487, transverse_stress_1=-1.4511795486626138,
+    (S.S3PanelInput, dict(length=3748, stiffener_spacing=697, plate_thickness=23.6, stiffener_type='L-bulb', stiffener_boundary='Cont',
+          stiffener_height=282, web_thickness=11.8, flange_width=31, flange_thickness=19.0, yield_stress_plate=235,
+          yield_stress_stiffener=235, axial_stress=-188, pressure=0.094, pressure_side='plate'),
+     dict(valid=True, reason=None, confidence='medium', reasons=['mode-convergence:not-run'], state='major-yield',
+          shape=1, limit='ultimate_capacity', downgrades=[], usage=(0.9240807224542268, 0.9240807224542268, None))),
+    (S.S3PanelInput, dict(length=1000.0, stiffener_spacing=700.0000000000002, plate_thickness=10.0, stiffener_type='T-bar',
+          stiffener_boundary='Cont', stiffener_height=200.0, web_thickness=8.0, flange_width=100.0, flange_thickness=10.0,
+          yield_stress_plate=308.69565217391306, yield_stress_stiffener=308.69565217391306,
+          axial_stress=126.45738577422394, transverse_stress_1=10.770370729269557, transverse_stress_2=8.050154753920998,
+          shear_stress=6.133465252595306, pressure=0.018099450000000003, plate_corrosion_addition=2.0,
+          web_corrosion_addition=2.0, flange_corrosion_addition=2.0, pressure_side='plate'),
+     dict(valid=True, reason=None, confidence='medium', reasons=['mode-convergence:not-run'], state='major-yield',
+          shape=0, limit='elastic_buckling_envelope', downgrades=[], usage=(0.5563126452499073, 0.7622164733573955,
+          0.7622164733573955))),
+    (S.S3PanelInput, dict(length=625.0, stiffener_spacing=625.0, plate_thickness=6.0, stiffener_type='T-bar', stiffener_boundary='Cont',
+          stiffener_height=120.0, web_thickness=7.0, flange_width=25.0, flange_thickness=7.0, yield_stress_plate=235.0,
+          yield_stress_stiffener=235.0, axial_stress=-11.16413449986487, transverse_stress_1=-1.4511795486626138,
           transverse_stress_2=-0.017091953123260114, shear_stress=2.7225124572808426, plate_corrosion_addition=2.0,
           web_corrosion_addition=2.0, flange_corrosion_addition=2.0, pressure_side='stiffener'),
-     0.05320882658297643, 0.022679246123371053, 'major-yield', 'medium'),
-    # usage factors (ultimate, elastic), collapse state, confidence
-    (dict(length=625.0, stiffener_spacing=625.0, plate_thickness=6.0, stiffener_type='T-bar',
-          stiffener_boundary='Sniped', stiffener_height=120.0, web_thickness=7.0, flange_width=25.0,
-          flange_thickness=7.0, yield_stress_plate=235.0, yield_stress_stiffener=235.0,
-          axial_stress=0.07721036080866621, transverse_stress_1=-0.2387521164656046,
+     dict(valid=True, reason=None, confidence='medium', reasons=['mode-convergence:not-run'], state='major-yield',
+          shape=0, limit='ultimate_capacity', downgrades=[], usage=(0.05320882658297643, 0.05320882658297643,
+          0.022679246123371053))),
+    (S.S3PanelInput, dict(length=625.0, stiffener_spacing=625.0, plate_thickness=6.0, stiffener_type='T-bar', stiffener_boundary='Sniped',
+          stiffener_height=120.0, web_thickness=7.0, flange_width=25.0, flange_thickness=7.0, yield_stress_plate=235.0,
+          yield_stress_stiffener=235.0, axial_stress=0.07721036080866621, transverse_stress_1=-0.2387521164656046,
           transverse_stress_2=1.9811233177559813, shear_stress=0.46781412725365734, pressure=0.014077350000000006,
-          plate_corrosion_addition=2.0, web_corrosion_addition=2.0, flange_corrosion_addition=2.0,
-          pressure_side='plate'),
-     0.015084098526990629, 0.020634341047119645, 'major-yield', 'medium'),
-    # usage factors (ultimate, elastic), collapse state, confidence
-    (dict(length=2777.777999999998, stiffener_spacing=625.0, plate_thickness=6.0, stiffener_type='T-bar',
-          stiffener_boundary='Cont', stiffener_height=120.0, web_thickness=7.0, flange_width=25.0,
-          flange_thickness=7.0, yield_stress_plate=235.0, yield_stress_stiffener=235.0,
-          axial_stress=-13.0145253441953, transverse_stress_1=-0.7471168316717226,
-          transverse_stress_2=1.9788307254202666e-09, shear_stress=2.677536166531261, pressure=0.014077349999999966,
-          plate_corrosion_addition=2.0, web_corrosion_addition=2.0, flange_corrosion_addition=2.0,
-          pressure_side='plate'),
-     0.06136988663087996, 0.03724496584816609, 'major-yield', 'medium'),
-    # usage factors (ultimate, elastic), collapse state, confidence
-    (dict(length=3000.0, stiffener_spacing=700.0000000000001, plate_thickness=10.0, stiffener_type='T-bar',
+          plate_corrosion_addition=2.0, web_corrosion_addition=2.0, flange_corrosion_addition=2.0, pressure_side='plate'),
+     dict(valid=True, reason=None, confidence='medium', reasons=['mode-convergence:not-run'], state='major-yield',
+          shape=0, limit='elastic_buckling_envelope', downgrades=[], usage=(0.015084098526990629, 0.020634341047119645,
+          0.020634341047119645))),
+    (S.S3PanelInput, dict(length=2777.777999999998, stiffener_spacing=625.0, plate_thickness=6.0, stiffener_type='T-bar',
+          stiffener_boundary='Cont', stiffener_height=120.0, web_thickness=7.0, flange_width=25.0, flange_thickness=7.0,
+          yield_stress_plate=235.0, yield_stress_stiffener=235.0, axial_stress=-13.0145253441953,
+          transverse_stress_1=-0.7471168316717226, transverse_stress_2=1.9788307254202666e-09,
+          shear_stress=2.677536166531261, pressure=0.014077349999999966, plate_corrosion_addition=2.0,
+          web_corrosion_addition=2.0, flange_corrosion_addition=2.0, pressure_side='plate'),
+     dict(valid=True, reason=None, confidence='medium', reasons=['mode-convergence:not-run'], state='major-yield',
+          shape=1, limit='ultimate_capacity', downgrades=[], usage=(0.06136988663087996, 0.06136988663087996,
+          0.03724496584816609))),
+    (S.S3PanelInput, dict(length=3000.0, stiffener_spacing=700.0000000000001, plate_thickness=10.0, stiffener_type='T-bar',
           stiffener_boundary='Sniped', stiffener_height=200.0, web_thickness=8.0, flange_width=100.0,
-          flange_thickness=10.0, yield_stress_plate=355.0, yield_stress_stiffener=355.0,
-          axial_stress=163.1817138988111, transverse_stress_1=15.951422671103346,
-          transverse_stress_2=18.168329155243207, shear_stress=8.770556266099033, pressure=0.01809945000000002,
-          plate_corrosion_addition=2.0, web_corrosion_addition=2.0, flange_corrosion_addition=2.0,
-          pressure_side='plate'),
-     1.120656282495002, 1.0742247773829547, 'sniped-plate', 'medium'),
+          flange_thickness=10.0, yield_stress_plate=355.0, yield_stress_stiffener=355.0, axial_stress=163.1817138988111,
+          transverse_stress_1=15.951422671103346, transverse_stress_2=18.168329155243207, shear_stress=8.770556266099033,
+          pressure=0.01809945000000002, plate_corrosion_addition=2.0, web_corrosion_addition=2.0,
+          flange_corrosion_addition=2.0, pressure_side='plate'),
+     dict(valid=True, reason=None, confidence='medium', reasons=['mode-convergence:not-run'], state='sniped-plate',
+          shape=1, limit='ultimate_capacity', downgrades=[], usage=(1.120656282495002, 1.120656282495002,
+          1.0742247773829547))),
+    (S.U3PanelInput, dict(length=2500.0, width=2000.0, plate_thickness=6.0, yield_stress_plate=235.0, axial_stress_1=-2.24457248716062,
+          axial_stress_2=2.2432043195201326, transverse_stress_1=0.35809420641681594,
+          transverse_stress_2=0.36901549632102765, shear_stress=0.409837057702487, rotational_support_1='SS',
+          rotational_support_2='SS', plate_corrosion_addition=2.0),
+     dict(valid=False, reason='slenderness', confidence='low', reasons=['invalid:slenderness'], state=None, shape=None,
+          limit=None, downgrades=None, usage=(None, None, None))),
+    (S.U3PanelInput, dict(length=2400.0, width=700.0, plate_thickness=9.0, yield_stress_plate=355.0, axial_stress_1=100.0,
+          axial_stress_2=100.0, transverse_stress_1=20.0, transverse_stress_2=20.0, shear_stress=30.0, pressure=0.02,
+          rotational_support_1='SS', rotational_support_2='SS'),
+     dict(valid=True, reason=None, confidence='medium', reasons=['mode-convergence:not-run'], state='first-yield',
+          shape=1, limit='elastic_buckling_envelope', downgrades=[], usage=(0.5932314542461773, 1.0159630038758236,
+          1.0159630038758236))),
+    (S.U3PanelInput, dict(length=1800.0, width=900.0, plate_thickness=12.0, yield_stress_plate=235.0, axial_stress_1=90.0,
+          axial_stress_2=20.0, rotational_support_1='SS', rotational_support_2='SS'),
+     dict(valid=True, reason=None, confidence='medium', reasons=['mode-convergence:not-run'], state='first-yield',
+          shape=0, limit='ultimate_capacity', downgrades=[], usage=(0.4904342436922665, 0.4904342436922665,
+          0.41382598678798105))),
+    (S.U3PanelInput, dict(length=800.0, width=2400.0, plate_thickness=10.0, yield_stress_plate=355.0, axial_stress_1=10.0,
+          axial_stress_2=10.0, transverse_stress_1=40.0, transverse_stress_2=25.0, shear_stress=15.0,
+          rotational_support_1='SS', rotational_support_2='SS'),
+     dict(valid=True, reason=None, confidence='medium', reasons=['mode-convergence:not-run'], state='first-yield',
+          shape=0, limit='elastic_buckling_envelope', downgrades=[], usage=(0.22346595840453345, 0.4393821305701437,
+          0.4393821305701437))),
+    (S.U3PanelInput, dict(length=9000.0, width=500.0, plate_thickness=2.0, yield_stress_plate=355.0, axial_stress_1=100.0,
+          axial_stress_2=100.0, rotational_support_1='SS', rotational_support_2='SS'),
+     dict(valid=False, reason='aspect ratio', confidence='low', reasons=['invalid:aspect ratio'], state=None, shape=None,
+          limit=None, downgrades=None, usage=(None, None, None))),
 ]
 
 
-@pytest.mark.parametrize('values, ultimate, elastic, state, confidence', BEFORE)
-def test_results_are_those_of_before(values, ultimate, elastic, state, confidence):
-    '''Panels of two barges and a finite element series: the usage factors of the solver before it was made faster.'''
-    none = dict(transverse_stress_1=0.0, transverse_stress_2=0.0, shear_stress=0.0, pressure=0.0,
-                in_plane_support='Integrated')
-    result = S.solve_s3_panel(S.S3PanelInput(**{**none, **values}))
-    assert result.ultimate_usage_factor == pytest.approx(ultimate, rel=1e-9)
-    assert result.elastic_buckling_usage_factor == (None if elastic is None else pytest.approx(elastic, rel=1e-9))
-    assert (result.diagnostics['collapse_state'], result.confidence) == (state, confidence)
+@pytest.mark.parametrize('kind, values, before', BEFORE)
+def test_results_are_those_of_before(kind, values, before):
+    '''Panels of two barges and a finite element series: numbers, governing shape and limit, warnings and refusal.'''
+    none = dict.fromkeys(('transverse_stress_1', 'transverse_stress_2', 'shear_stress', 'pressure'), 0.0)
+    if kind is S.U3PanelInput:
+        none['axial_stress_2'] = 0.0
+    panel = kind(**{**none, 'in_plane_support': 'Integrated', **values})
+    result = (S.solve_s3_panel if kind is S.S3PanelInput else S.solve_u3_panel)(panel)
+    found = result.diagnostics
+    for value, expected in zip((result.ultimate_usage_factor, result.buckling_usage_factor,
+                                result.elastic_buckling_usage_factor), before['usage']):
+        assert value == (None if expected is None else pytest.approx(expected, rel=1e-9))
+    assert dict(valid=result.valid, reason=result.invalid_reason, confidence=result.confidence,
+                reasons=list(result.confidence_reasons), state=found.get('collapse_state'),
+                shape=(found.get('plate_imperfection') or {}).get('index'),
+                limit=(found.get('buckling_strength') or {}).get('controlling_limit'),
+                downgrades=found.get('confidence_downgrades')) == {k: v for k, v in before.items() if k != 'usage'}
