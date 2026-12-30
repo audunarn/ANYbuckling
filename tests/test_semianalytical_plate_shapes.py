@@ -1,4 +1,6 @@
 '''Unstiffened plates: the usage factor does not jump with the choice of the initial deflection. Usage factors times 1.15.'''
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -44,7 +46,7 @@ LONG = S.U3PanelInput(800.0 * 48 ** 0.5, 800.0, 10.0, 355.0, 180.0, 180.0, 0.0, 
 SHAPES = S._plate_imperfection_shapes
 
 
-def of_a_mixture(share, monkeypatch, forms=None):
+def of_a_mixture(share, monkeypatch, forms=None, plate=LONG):
     '''The result with one initial deflection: share x 6 half-waves + (1 - share) x 8 half-waves.'''
     def shapes(panel, modes, family, amplitude, between=()):
         shape, place = np.zeros(len(modes)), {(mode.m, mode.n): index for index, mode in enumerate(modes)}
@@ -54,7 +56,7 @@ def of_a_mixture(share, monkeypatch, forms=None):
     monkeypatch.setattr(S, '_plate_imperfection_shapes', shapes)
     if forms is not None:
         monkeypatch.setattr(S, '_solve_stable_equilibrium', forms)
-    return S.solve_u3_panel(LONG, S.S3SolverConfig(include_solver_diagnostics=False))
+    return S.solve_u3_panel(plate, S.S3SolverConfig(include_solver_diagnostics=False))
 
 
 def test_the_usage_factor_does_not_jump_where_the_buckled_form_changes(monkeypatch):
@@ -85,6 +87,42 @@ def test_without_another_form_that_holds_the_load_loss_is_the_capacity(monkeypat
     assert result.diagnostics['changes_of_buckled_form'] == [] and result.confidence == 'low'
 
 
+def test_a_form_that_yields_at_once_is_no_way_on(monkeypatch):
+    '''Review: the next form is stable, but above the lower yield stress when the plate gets there. 0.98866 without the check of it.'''
+    result = of_a_mixture(0.67, monkeypatch, plate=replace(LONG, yield_stress_plate=323.05))
+    assert result.diagnostics['collapse_state'] == 'local-stability-loss' and not result.diagnostics['changes_of_buckled_form']
+    assert result.ultimate_usage_factor == pytest.approx(0.98965, abs=1e-4)
+    # With a little more strength the plate goes on.
+    result = of_a_mixture(0.67, monkeypatch, plate=replace(LONG, yield_stress_plate=330.0))
+    assert result.diagnostics['collapse_state'] == 'first-yield' and result.diagnostics['changes_of_buckled_form']
+
+
+def test_the_state_of_a_path_that_ends_right_after_the_change_of_form():
+    '''Review: its load and amplitudes were those before the change.'''
+    config = S.S3SolverConfig(include_solver_diagnostics=False)
+    bare = S.build_u3_ritz_modes(LONG, config, ())
+    place = {(mode.m, mode.n): index for index, mode in enumerate(bare)}
+    shape = np.zeros(len(bare))
+    shape[place[6, 1]], shape[place[8, 1]] = 0.58 * 4.0, 0.42 * 4.0
+    runtime = S._runtime_with_plate_imperfection(S._build_ritz_runtime(LONG, bare, config), shape)
+
+    def ratio(state, load):
+        return float(S.u3_yield_utilization(LONG, runtime.modes, state, load, config, runtime)['max'])
+
+    def next_form(state, load):
+        return S._solve_stable_equilibrium(LONG, runtime.modes, load, state.tolist(), config, runtime)[0]
+
+    def follow(stop):
+        return S._follow_load_path(S._LoadPath(runtime, config), [0.0] * len(bare), 0.0, ratio, config.yield_utilization_limit,
+                                   S._path_reference(LONG, None, config), stop, next_form)
+    change, = follow(None).changes
+    found = follow(change * (1 + 0.5 * S.NEXT_FORM_LOAD_STEP))
+    assert found.kind == 'passed' and found.changes == pytest.approx((change,), rel=1e-12)
+    assert found.load == pytest.approx(change * (1 + S.NEXT_FORM_LOAD_STEP), rel=1e-12)
+    assert ratio(found.amplitudes, found.load) < 0.6
+    assert S._is_stable_state(runtime, found.amplitudes, found.load)
+
+
 def test_a_stiffened_panel_keeps_the_load_loss_as_its_capacity(monkeypatch):
     '''Only the path of a plate without stiffeners gets another form to go on in.'''
     given, real = [], S._follow_load_path
@@ -103,3 +141,28 @@ def test_shapes_between_the_extreme_ones_are_solved():
     values = [usage(long_plate(more))[0] for more in (0.2, 0.3, 0.4, 0.8)]
     assert min(values) > 0.635
     assert np.abs(np.diff(values)).max() < 0.01
+
+
+def test_a_quarter_share_can_be_the_worst():
+    '''1.0055 with the extreme shapes and the half shares only, so that the plate was close to 1.'''
+    value, result = usage(plate(4357.894, 544.141, 13.396, (182.177, 182.177), (102.936, 102.936), 60.708, 0.005))
+    assert value == pytest.approx(1.15 * 0.8974, abs=1e-3)
+
+
+def test_the_shares_between_are_those_that_are_permitted():
+    assert S.SHARES_BETWEEN == (0.25, 0.5, 0.75)
+
+    def shares(*weights):
+        return sorted((first, one, second, other) for (first, one), (second, other) in S._mixtures_between(weights, S.SHARES_BETWEEN)
+                      if other > 0 and (one, first) > (other, second))
+    # Two full modes: 3/4 with 1/4 both ways, and halves.
+    assert shares(1.0, 1.0) == [(0, 0.75, 1, 0.25), (1, 0.5, 0, 0.5), (1, 0.75, 0, 0.25)]
+    assert shares(1.0, 0.75) == shares(1.0, 1.0)
+    assert shares(1.0, 0.7499) == [(0, 0.75, 1, 0.25), (1, 0.5, 0, 0.5)]
+    assert shares(1.0, 0.5) == shares(1.0, 0.7499) and shares(1.0, 0.4999) == [(0, 0.75, 1, 0.25)] == shares(1.0, 0.25)
+    assert shares(1.0, 0.2499) == [] == shares(1.0)
+    # Both signs, and shares that add up to 1.
+    mixtures = S._mixtures_between((1.0, 0.3), S.SHARES_BETWEEN)
+    assert {abs(terms[1][1]) + abs(terms[0][1]) for terms in mixtures} == {1.0}
+    assert {terms[0][1] * terms[1][1] > 0 for terms in mixtures} == {True, False}
+    assert not S._mixtures_between((1.0, 1.0), ())

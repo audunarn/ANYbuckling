@@ -7626,7 +7626,8 @@ def _is_positive_definite(matrix: np.ndarray | _Blocks) -> bool:
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Load path.  The equilibrium path is followed from the unloaded (pressure) state to the first of yield, limit point
-# (fold) and loss of stability at a bifurcation that is found.  Every step is checked at its two ends and half-way, see
+# (fold) and loss of stability at a bifurcation that is found.  The path of a plate without stiffeners goes on after
+# such a loss, in the next stable form, see :func:`_in_next_form`.  Every step is checked at its two ends and half-way, see
 # :func:`_checked_segment`; a pair of limit points close together between these points can still be passed unseen.
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -7648,8 +7649,9 @@ MEMBRANE_ROUND_OFF = 1.0e-15
 # Smallest arc length relative to the size of the state.
 PATH_MIN_ARC = 1.0e-7
 PATH_MAX_STEPS = 3000
-# Load paths whose steps are kept with a membrane field: a panel has up to 21 plate
-# imperfections, each with two yield stresses.  About 0.2 MB each for 300 modes.
+# Load paths whose steps are kept with a membrane field: a stiffened panel has up to 21 plate
+# imperfections, each with two yield stresses.  About 0.2 MB each for 300 modes.  A plate without
+# stiffeners can have more, and then some steps are taken again.
 KNOWN_PATHS = 48
 # A state counts as the bifurcation when its lowest eigenvalue is at most this part of that of the unloaded flat panel.
 CRITICAL_EIGENVALUE = 1.0e-5
@@ -8714,6 +8716,8 @@ def _followed_load_path(
                     result.steps += 1
                     state, arc = branch
                     ratio = value
+                    if next_form is not None:
+                        result.load, result.amplitudes = state.load, path.amplitudes(state)
                     continue
             elif segment.end.load > barrier:
                 segment = _segment_to_load(path, segment, barrier)
