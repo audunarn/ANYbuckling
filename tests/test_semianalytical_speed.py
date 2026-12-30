@@ -220,7 +220,7 @@ def test_the_bound_of_the_bilinear_form_holds_and_is_not_loose_everywhere():
     bound = S._StepBound.__new__(S._StepBound)
     bound.norms = path.norms()
     stiffness = lambda w: np.asarray(path.equations(w - path.offset, 0.0)[1])
-    singles = [np.eye(count)[k] for k in (*range(8), *r.choice(np.arange(8, count), 8, replace=False))]
+    singles = list(np.eye(count))
     pairs = [(u, u) for u in singles] + [(singles[k], singles[k + 1]) for k in range(15)]
     pairs += [(r.normal(size=count), r.normal(size=count)) for _ in range(4)] + [(singles[0], r.normal(size=count))]
     for u, v in pairs:
@@ -231,6 +231,12 @@ def test_the_bound_of_the_bilinear_form_holds_and_is_not_loose_everywhere():
         closest = max(closest, largest / limit)
     # 0.298 for the first mode.
     assert closest > 0.25
+
+
+def test_a_bound_that_is_not_a_number_is_a_no():
+    blocks = lambda: [np.eye(3), np.eye(2)]
+    hold = lambda *bounds: S._StepBound._holds(None, blocks(), bounds)
+    assert hold(0.5, 0.5) and not hold(0.5, 1.5) and not hold(math.nan, 0.5) and not hold(0.5, math.inf)
 
 
 def test_bounds_do_not_change_the_result(monkeypatch):
