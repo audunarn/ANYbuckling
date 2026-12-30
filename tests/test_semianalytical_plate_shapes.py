@@ -92,6 +92,8 @@ def test_a_form_that_yields_at_once_is_no_way_on(monkeypatch):
     result = of_a_mixture(0.67, monkeypatch, plate=replace(LONG, yield_stress_plate=323.05))
     assert result.diagnostics['collapse_state'] == 'local-stability-loss' and not result.diagnostics['changes_of_buckled_form']
     assert result.ultimate_usage_factor == pytest.approx(0.98965, abs=1e-4)
+    landing = result.diagnostics['continuation_stability_loss']['next_form']
+    assert landing['found'] and landing['yield_utilization'] >= 1
     # With a little more strength the plate goes on.
     result = of_a_mixture(0.67, monkeypatch, plate=replace(LONG, yield_stress_plate=330.0))
     assert result.diagnostics['collapse_state'] == 'first-yield' and result.diagnostics['changes_of_buckled_form']

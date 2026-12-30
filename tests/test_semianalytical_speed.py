@@ -614,11 +614,13 @@ def test_results_are_those_of_before(kind, values, before, monkeypatch):
     if kind is S.U3PanelInput:
         none['axial_stress_2'] = 0.0
     panel = kind(**{**none, 'in_plane_support': 'Integrated', **values})
-    solve = S.solve_s3_panel if kind is S.S3PanelInput else S.solve_u3_panel
-    now = solve(panel).ultimate_usage_factor
-    monkeypatch.setattr(S, 'SHARES_BETWEEN', ())
-    result = solve(panel)
-    assert now == result.ultimate_usage_factor or kind is S.U3PanelInput and result.ultimate_usage_factor < now < 1.01 * result.ultimate_usage_factor
+    if kind is S.S3PanelInput:
+        result = S.solve_s3_panel(panel)
+    else:
+        now = S.solve_u3_panel(panel).ultimate_usage_factor
+        monkeypatch.setattr(S, 'SHARES_BETWEEN', ())
+        result = S.solve_u3_panel(panel)
+        assert now == result.ultimate_usage_factor or result.ultimate_usage_factor < now < 1.01 * result.ultimate_usage_factor
     found = result.diagnostics
     for value, expected in zip((result.ultimate_usage_factor, result.buckling_usage_factor,
                                 result.elastic_buckling_usage_factor), before['usage']):

@@ -8697,6 +8697,7 @@ def _followed_load_path(
                         if located is not None:
                             return located
                         share = branch[0].load / critical.load - 1.0
+                    landing = None
                     if branch is None and next_form is not None and not math.isfinite(share):
                         branch = _in_next_form(path, critical, next_form)
                         value = math.inf if branch is None else yield_ratio(path.amplitudes(branch[0]), branch[0].load)
@@ -8704,6 +8705,7 @@ def _followed_load_path(
                             result.changes += (critical.load,)
                         else:
                             # No other form is found, or it yields at once: the plate has reached its capacity.
+                            landing = {"found": branch is not None, "yield_utilization": None if branch is None else value}
                             branch = None
                     if branch is None:
                         result.kind, result.load = "stability", critical.load
@@ -8712,6 +8714,8 @@ def _followed_load_path(
                             result.kind = "non-convergence"
                         result.amplitudes = path.amplitudes(critical)
                         result.stability = _stability_record(path, critical, state, kind)
+                        if landing is not None:
+                            result.stability["next_form"] = landing
                         return result
                     result.steps += 1
                     state, arc = branch
