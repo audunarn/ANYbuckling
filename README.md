@@ -12,7 +12,7 @@ and only depends on numpy and scipy.
 | Method | Standard | Entry point |
 |---|---|---|
 | Prescriptive flat-plate buckling | DNV-RP-C201 | `anybuckling.FlatStru` |
-| A plate panel of a larger structure: which checks apply, what is refused | DNV-RP-C201 | `anybuckling.panels` |
+| A plate panel of a larger structure: which checks apply, what is refused | DNV-RP-C201, or semi-analytical S3/U3 | `anybuckling.panels` |
 | Prescriptive cylinder / curved plate buckling | DNV-RP-C202 | `anybuckling.CylStru` |
 | Semi-analytical stiffened/unstiffened panel (S3/U3) | PULS-type ultimate capacity | `anybuckling.semianalytical` |
 | DNV PULS Excel runner (optional, licensed sheet required) | PULS | `anybuckling.puls.PULSpanel` |
@@ -134,7 +134,7 @@ to them. It is not given by optimising runs (`plate_buckling(optimizing=True)`).
   values. Flat-panel pressure is positive; choose the loaded side with
   `pressure_side`.
 
-### A panel of a larger structure (DNV-RP-C201)
+### A panel of a larger structure (DNV-RP-C201 or semi-analytical)
 
 `anybuckling.panels` decides how a panel is checked from what holds its edges: a
 plate, a girder, a stiffener or nothing. Units are N, m and Pa, and compression
@@ -164,6 +164,21 @@ print(result.passed, result.uf, result.governing, result.clause, result.notes)
 - The stress along a stiffener must not contain its own bending between its supports
   under the pressure; RP-C201 adds that moment itself.
 - `check_panels` takes many panels with their load cases.
+
+`check_panel(panel, loads, method=SEMI_ANALYTICAL)` uses the semi-analytical method
+instead; `RP_C201` is the default. `result.method` and `result.edition` name the
+method. What it does not cover is refused: the other method is never used instead.
+
+- The two usage factors are not the same number. That of the semi-analytical method
+  is the stresses divided by those the panel can carry, with the pressure as it
+  is. It is infinite if the panel cannot carry the pressure alone.
+- It has its own limits for slender stiffeners instead of 9.1.
+- It takes one stress along the stiffener. Where a stress or the pressure varies
+  over the panel, the highest and the lowest value are solved, in every combination.
+- The plate between the stiffeners under pressure is checked with clause 5 beside it.
+- Low confidence of the solver gives a warning. Where the solver says that it can
+  be far on the unsafe side, a panel that would pass is refused.
+- One load can take from less than a second to minutes.
 
 ### Cylinder (DNV-RP-C202)
 
