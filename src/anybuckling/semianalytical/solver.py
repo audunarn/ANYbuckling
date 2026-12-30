@@ -22,6 +22,7 @@ import argparse
 import csv
 import itertools
 import json
+import hashlib
 import math
 import random
 import statistics
@@ -7565,6 +7566,9 @@ MEMBRANE_ROUND_OFF = 1.0e-15
 # Smallest arc length relative to the size of the state.
 PATH_MIN_ARC = 1.0e-7
 PATH_MAX_STEPS = 3000
+# Load paths whose steps are kept with a membrane field: a panel has up to 21 plate
+# imperfections, each with two yield stresses.  About 0.2 MB each for 300 modes.
+KNOWN_PATHS = 48
 # A state counts as the bifurcation when its lowest eigenvalue is at most this part of that of the unloaded flat panel.
 CRITICAL_EIGENVALUE = 1.0e-5
 # A limit point is located within this relative distance in load.
@@ -7608,6 +7612,34 @@ class _PathState:
         """All eigenvalues, the lowest first, and their vectors."""
 
         return np.linalg.eigh(np.asarray(self.tangent))
+
+
+class _KnownState(_PathState):
+    """The end of a step that was taken before; its tangent stiffness is formed again when it is asked for."""
+
+    def __init__(self, path: "_LoadPath", y: np.ndarray, load: float, load_gradient: np.ndarray, load_rate: Any) -> None:
+        self.y, self.load, self.load_gradient, self.load_rate = y, load, load_gradient, load_rate
+        self.near = self.stiffness_load_rate = None
+        self._path, self._view, self._reduced = path, path.view, path.reduced
+
+    @cached_property
+    def negative(self) -> int:
+        # Only steps to stable states are kept.
+        return 0
+
+    @cached_property
+    def tangent(self) -> _Blocks:
+        path = self._path
+        view, reduced = path.view, path.reduced
+        try:
+            if view is not self._view:
+                path._use(self._view)
+            path.reduced = self._reduced
+            return path.equations(self.y, self.load)[1]
+        finally:
+            path.reduced = reduced
+            if view is not self._view:
+                path._use(view)
 
 
 @dataclass
@@ -7724,6 +7756,49 @@ class _LoadPath:
             force = 2.0 * self.size[active] * ((flux @ initial) @ flux)
             round_off = MEMBRANE_ROUND_OFF * float(np.abs(force).max())
             self.smallest_magnitude = round_off / (config.newton_tolerance * ARC_TOLERANCE_FACTOR)
+
+    @cached_property
+    def known_steps(self) -> dict[Any, Any] | None:
+        """Return the steps taken so far for the same equations, see :func:`_step_from`.
+
+        The equations do not have the yield stress, so that solves with two
+        yield stresses, or with loads that differ outside the plate field, take
+        many steps in common.  The key holds everything that the steps depend
+        on: equal keys give the same numbers to the last digit.
+        """
+
+        field = self.runtime.membrane
+        if field is None or type(self) is not _LoadPath:
+            return None
+        key = hashlib.sha256()
+        for value in (
+            self.linear,
+            self.geometric,
+            self.runtime.geometric,
+            self.runtime.imperfection,
+            self.runtime.pressure,
+            np.zeros(0) if self.slope is None else np.asarray(self.slope, dtype=float),
+        ):
+            key.update(repr(value.shape).encode())
+            key.update(np.ascontiguousarray(value).tobytes())
+        settings = (
+            self.kink,
+            self.config.newton_tolerance,
+            self.config.newton_max_iterations,
+            PATH_MIDPOINT_TOLERANCE,
+            PATH_STIFFNESS_CHANGE,
+            PATH_SOFT_EIGENVALUE,
+            ARC_TOLERANCE_FACTOR,
+            MEMBRANE_ROUND_OFF,
+        )
+        key.update(repr(settings).encode())
+        # With the field, which has the mode shapes and the membrane stiffness.
+        problems = field.views.setdefault("steps", OrderedDict())
+        steps = problems.setdefault(key.digest(), {})
+        problems.move_to_end(key.digest())
+        while len(problems) > KNOWN_PATHS:
+            problems.popitem(last=False)
+        return steps
 
     def _use(self, view: _MembraneView) -> None:
         """Take the symmetry of the deflection from ``view``."""
@@ -7868,12 +7943,13 @@ class _LoadPath:
     def rate(self, state: _PathState, direction: np.ndarray | None) -> np.ndarray | None:
         """Return the path tangent ``dx/ds`` with ``direction . dx/ds = 1`` (None: load as parameter)."""
 
+        if direction is None and state.load_rate is not None:
+            return state.load_rate
         active, block = _active_block(state.tangent)
         gradient = state.load_gradient[active]
         try:
             if direction is None:
-                if state.load_rate is None:
-                    state.load_rate = _spread(active, np.append(np.linalg.solve(block, -gradient), 1.0), len(state.y))
+                state.load_rate = _spread(active, np.append(np.linalg.solve(block, -gradient), 1.0), len(state.y))
                 return state.load_rate
             unit = np.zeros(len(gradient) + 1)
             unit[-1] = 1.0
@@ -8257,6 +8333,51 @@ def _checked_segment(
     return segment, between
 
 
+def _step_from(
+    path: _LoadPath,
+    state: _PathState,
+    rate: np.ndarray,
+    guess: np.ndarray,
+    load: float,
+    direction: np.ndarray | None,
+    length: float,
+) -> tuple[_Segment, bool] | None:
+    """Solve for the next state and check the step; None when it is not accepted.
+
+    Returned with the step is whether the stiffness is not positive definite
+    half-way.  A step that was taken before from the same state is not solved
+    again (:attr:`_LoadPath.known_steps`).  Kept are the vectors only, of steps
+    between stable states that do not change the symmetry of the deflection.
+    """
+
+    known, key, view = path.known_steps, None, getattr(path, "view", None)
+    if known is not None and state.near is None:
+        key = (view, path.reduced, state.y.tobytes(), state.load, load, length, direction is None)
+        if direction is not None:
+            key += (guess.tobytes(), direction.tobytes())
+        if key in known:
+            if known[key] is None:
+                return None
+            *end, end_rate, line = known[key]
+            return _Segment(state, _KnownState(path, *end), line, length, rate, end_rate), False
+    found = path.solve(guess, load, direction)
+    end = None if found is None else path.state(*found)
+    checked = None
+    if end is not None and (direction is None or end.negative <= 1):
+        checked = _checked_segment(path, state, rate, end, direction, length)
+    if key is not None and path.view is view:
+        if checked is None:
+            known[key] = None
+        elif not state.negative and not end.negative and not checked[1].negative:
+            end_rate = path.rate(end, None)
+            if end_rate is not None:
+                kept = (end.y, end.load, end.load_gradient, end_rate, checked[0].end_rate, checked[0].direction)
+                for value in (kept[0], *kept[2:]):
+                    value.setflags(write=False)
+                known[key] = kept
+    return None if checked is None else (checked[0], bool(checked[1].negative))
+
+
 def path_weight(path: _LoadPath, state: _PathState) -> float:
     """Return the weight of the load factor in the arc length (same size as the state)."""
 
@@ -8389,11 +8510,8 @@ def _followed_load_path(
             if barrier - target < 1.0e-6 * barrier:
                 target = barrier
             length = target - state.load
-            found = None if rate is None else path.solve(state.y + length * rate[:-1], target)
-            if found is not None:
-                checked = _checked_segment(
-                    path, state, rate, path.state(*found), None, length
-                )
+            if rate is not None:
+                checked = _step_from(path, state, rate, state.y + length * rate[:-1], target, None, length)
                 segment = None if checked is None else checked[0]
             if segment is None:
                 result.rejected += 1
@@ -8418,20 +8536,15 @@ def _followed_load_path(
             unit = rate / speed
             direction = metric * unit
             guess = np.append(state.y, state.load) + arc * unit
-            found = path.solve(guess[:-1], float(guess[-1]), direction)
-            checked = None
-            if found is not None:
-                end = path.state(*found)
-                if end.negative <= 1:
-                    checked = _checked_segment(path, state, unit, end, direction, arc)
+            checked = _step_from(path, state, unit, guess[:-1], float(guess[-1]), direction, arc)
             if checked is None:
                 result.rejected += 1
                 arc *= 0.5
                 continue
-            segment, between = checked
+            segment, soft_middle = checked
             shorter = 0.5 * arc
             top = segment.load_maximum()
-            if top is not None or segment.end.negative or between.negative:
+            if top is not None or segment.end.negative or soft_middle:
                 outcome = _critical_point(path, segment, top)
                 if outcome is None:
                     result.rejected += 1
