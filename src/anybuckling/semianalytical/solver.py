@@ -22,6 +22,7 @@ import argparse
 import csv
 import itertools
 import json
+import hashlib
 import math
 import random
 import statistics
@@ -36,7 +37,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, MutableMapping, N
 import numpy as np
 from scipy import sparse
 from scipy.linalg import cho_factor, cho_solve
-from scipy.linalg.lapack import dposv, dpotrf
+from scipy.linalg.lapack import dgetrf, dgetrs, dposv, dpotrf
 
 try:
     from numba import njit
@@ -579,6 +580,18 @@ class MembraneField:
     coupling_rows: Any
     coupling_flat_transposed: Any
     energy_sparse: Any
+    # Reflection classes of the modes and the harmonics, see :class:`_MembraneView`.
+    mode_classes: np.ndarray
+    harmonic_classes: np.ndarray
+    # Views, shared by all initial deflections, and the last amplitudes with their stresses, of this one.
+    views: dict[Any, Any] = field(default_factory=dict, repr=False, compare=False)
+    recent: list[Any] = field(default_factory=list, repr=False, compare=False)
+
+    @cached_property
+    def offset_classes(self) -> int:
+        """Return the classes of the harmonics that the initial deflection has, one bit each."""
+
+        return _present_classes(self.harmonic_classes, self.imperfection_offset)
 
     @property
     def coupling(self) -> np.ndarray:
@@ -632,6 +645,14 @@ class RitzRuntime:
     # (amplitudes, load factor, tangent) of the last converged Newton solution,
     # reused by the stability checks of the same state.
     converged_state: list[Any] = field(default_factory=list)
+
+    @cached_property
+    def geometric_classes(self) -> int:
+        """Return the differences of reflection class that the geometric stiffness couples, one bit each."""
+
+        classes = self.membrane.mode_classes
+        rows, columns = np.nonzero(self.geometric)
+        return _class_bits(classes[rows] ^ classes[columns])
 
 
 @dataclass
@@ -3390,6 +3411,9 @@ def build_membrane_field(
         coupling_rows=coupling_rows,
         coupling_flat_transposed=coupling_flat_transposed,
         energy_sparse=sparse.csr_matrix(energy_matrix),
+        # A mode without half-waves across the width is even there, as one with an odd number.
+        mode_classes=(m & 1) + 2 * np.where(n > 0, n & 1, 1),
+        harmonic_classes=(p_counts & 1) + 2 * np.where(is_cos_cos, q_counts & 1, (q_counts + 1) & 1),
     )
     return _with_imperfection_offset(field, imperfection)
 
@@ -3400,7 +3424,343 @@ def _with_imperfection_offset(field: MembraneField, imperfection: Sequence[float
     initial = np.asarray(imperfection, dtype=float)
     if initial.shape != (field.coupling_shape[1],):
         initial = np.zeros(field.coupling_shape[1], dtype=float)
-    return replace(field, imperfection_offset=_coupling_gradients(field, initial) @ initial)
+    view = _membrane_view(field, _present_classes(field.mode_classes, initial))
+    offset = np.zeros(field.coupling_shape[0])
+    offset[view.harmonics] = view.amplitudes(initial[view.active])
+    return replace(field, imperfection_offset=offset, recent=[])
+
+
+def _remembered(store: "OrderedDict[Any, Any]", key: Any, count: int, make: Callable[[], Any]) -> Any:
+    """Return the value of ``key``, made when it is not there; the last ``count`` used are kept."""
+
+    value = store.get(key)
+    try:
+        if value is None:
+            store[key] = value = make()
+        else:
+            store.move_to_end(key)
+        while len(store) > count:
+            store.popitem(last=False)
+    except KeyError:
+        # Another thread took it out.
+        pass
+    return value
+
+
+def _class_bits(classes: np.ndarray) -> int:
+    return int(np.bitwise_or.reduce(1 << np.asarray(classes, dtype=np.int64), initial=0))
+
+
+def _present_classes(classes: np.ndarray, values: np.ndarray) -> int:
+    """Return the classes of the entries that are not zero, one bit each."""
+
+    return _class_bits(classes[np.asarray(values) != 0.0])
+
+
+class _Blocks:
+    """A symmetric matrix over the modes that is zero between its groups of modes.
+
+    The modes of the present state are all in the first group.  ``flux`` is that
+    of :meth:`_MembraneView.state` at the state ``at``, to be used again.
+    """
+
+    __slots__ = ("groups", "blocks", "at", "flux")
+    __array_priority__ = 1000.0
+
+    def __init__(self, groups: tuple[Any, ...], blocks: Sequence[np.ndarray], at: Any = None, flux: Any = None) -> None:
+        self.groups, self.blocks, self.at, self.flux = groups, blocks, at, flux
+
+    def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+        if len(self.blocks) == 1:
+            return np.array(self.blocks[0], dtype=dtype)
+        matrix = np.zeros((sum(len(block) for block in self.blocks),) * 2, dtype=dtype or float)
+        for group, block in zip(self.groups, self.blocks):
+            matrix[np.ix_(group, group)] = block
+        return matrix
+
+    def _joined(self, other: Any, sign: float) -> Any:
+        if isinstance(other, _Blocks) and other.groups is self.groups:
+            return _Blocks(self.groups, [a + sign * b for a, b in zip(self.blocks, other.blocks)])
+        return np.asarray(self) + sign * np.asarray(other)
+
+    def __add__(self, other: Any) -> Any:
+        return self._joined(other, 1.0)
+
+    __radd__ = __add__
+
+    def __sub__(self, other: Any) -> Any:
+        return self._joined(other, -1.0)
+
+    def __rsub__(self, other: Any) -> Any:
+        return np.asarray(other) - np.asarray(self)
+
+    def __mul__(self, factor: float) -> "_Blocks":
+        return _Blocks(self.groups, [factor * block for block in self.blocks])
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, divisor: float) -> "_Blocks":
+        return self * (1.0 / divisor)
+
+
+def _active_block(matrix: Any) -> tuple[Any, np.ndarray]:
+    """Return the modes that the present state can have, and their part of the matrix."""
+
+    return (matrix.groups[0], matrix.blocks[0]) if isinstance(matrix, _Blocks) else (slice(None), matrix)
+
+
+class _MembraneView:
+    """The membrane field for deflections with some of the reflection symmetries.
+
+    Reflected at the middle of the length, or of the width, a mode keeps its
+    sign or changes it.  That gives four classes of modes, and the harmonics of
+    a product of two modes have the product (exclusive or) of their classes.
+    ``kinds`` are the classes that differ by one of those that the products of
+    two modes of the deflection have.  Harmonics of other kinds are zero, and
+    the tangent stiffness couples only modes whose classes differ by such a
+    kind: it falls apart into blocks (``groups``), the modes of the deflection
+    in the first one.  Nothing is left out: every term that is not formed is
+    exactly zero.
+
+    The energy matrix is ``E = R^T R``, so that ``g^T E g`` with the gradient
+    ``g_hi = sum_j C_hij w_j`` is formed as the product of the flux ``R g`` with
+    itself, which takes half the operations.
+    """
+
+    def __init__(self, field: MembraneField, kinds: int, first: int) -> None:
+        harmonics, count, _ = field.coupling_shape
+        member = np.array([bool(kinds >> kind & 1) for kind in range(4)])
+        self.kinds = kinds
+        cosets: list[list[int]] = []
+        for start in (first, 0, 1, 2, 3):
+            if not any(start in coset for coset in cosets):
+                cosets.append([kind for kind in range(4) if member[kind ^ start]])
+        self.members = sum(1 << kind for kind in cosets[0])
+        chosen = [np.nonzero(np.isin(field.mode_classes, coset))[0] for coset in cosets]
+        single = len(chosen[0]) == count
+        self.groups: tuple[Any, ...] = (
+            (slice(None),) if single else tuple(group for group in chosen if len(group))
+        )
+        self.active = self.groups[0]
+        self.outside = np.ones(count, dtype=bool)
+        self.outside[self.active] = False
+        rows = field.coupling_rows
+        harmonic, mode = np.divmod(np.repeat(np.arange(harmonics * count), np.diff(rows.indptr)), count)
+        other = rows.indices
+        flat = field.coupling_flat_transposed
+        pair_harmonic = flat.indices
+        pair = np.repeat(np.arange(count * count), np.diff(flat.indptr))
+        every = np.arange(harmonics)
+        self.shapes, self._gradients, self._weights, self._factors, self._expand = [], [], [], [], []
+        self._norms: tuple[np.ndarray, list[Any]] | None = None
+        for coset, group in zip((item for item, modes in zip(cosets, chosen) if len(modes)), self.groups):
+            modes = np.arange(count) if single else group
+            # Harmonics of the products of a mode of this group and one of the deflection.
+            kind = [item ^ cosets[0][0] for item in coset]
+            own = every if single and kinds == 15 else np.nonzero(np.isin(field.harmonic_classes, kind))[0]
+            self.shapes.append((len(own), len(modes)))
+            if not self._gradients:
+                self.harmonics = own
+                self.energy = field.energy_sparse if len(own) == harmonics else field.energy_sparse[own][:, own]
+            place, row, column = np.zeros(harmonics, dtype=np.int64), np.full(count, -1), np.full(count, -1)
+            place[own], row[modes] = np.arange(len(own)), np.arange(len(modes))
+            active = np.arange(count)[self.active]
+            column[active] = np.arange(len(active))
+            factor = _energy_factor(field, own)
+            kept = (row[mode] >= 0) & (column[other] >= 0)
+            places, values = place[harmonic[kept]], rows.data[kept]
+            if isinstance(factor, np.ndarray):
+                # The flux itself.
+                values = values * factor[places]
+            self._gradients.append(
+                _sorted_csr(
+                    places * len(modes) + row[mode[kept]],
+                    column[other[kept]],
+                    values,
+                    (len(own) * len(modes), len(active)),
+                )
+            )
+            place[:] = -1
+            place[self.harmonics] = np.arange(len(self.harmonics))
+            left, right = row[pair // count], row[pair % count]
+            # The result is symmetric: only its lower half.
+            kept = (left >= right) & (right >= 0) & (place[pair_harmonic] >= 0)
+            left, right = left[kept], right[kept]
+            self._weights.append(
+                _sorted_csr(
+                    left * (left + 1) // 2 + right,
+                    place[pair_harmonic[kept]],
+                    flat.data[kept],
+                    (len(modes) * (len(modes) + 1) // 2, len(self.harmonics)),
+                )
+            )
+            across = np.arange(len(modes))
+            low, high = np.minimum.outer(across, across), np.maximum.outer(across, across)
+            self._expand.append(high * (high + 1) // 2 + low)
+            self._factors.append(factor)
+
+    def _gradient(self, group: int, deflection: np.ndarray) -> np.ndarray:
+        """Return ``g`` of a group, or the flux when ``E`` is diagonal; ``deflection`` has the modes of the first group."""
+
+        return (self._gradients[group] @ deflection).reshape(self.shapes[group])
+
+    def flux(self, group: int, deflection: np.ndarray) -> np.ndarray:
+        """Return ``R g`` for the modes of a group."""
+
+        factor, gradient = self._factors[group], self._gradient(group, deflection)
+        return gradient if isinstance(factor, np.ndarray) else np.asarray(factor @ gradient)
+
+    def amplitudes(self, deflection: np.ndarray) -> np.ndarray:
+        """Return ``sum_ij C_hij w_i w_j`` for the harmonics that are not zero."""
+
+        result, factor = self._gradient(0, deflection) @ deflection, self._factors[0]
+        return result / factor if isinstance(factor, np.ndarray) else result
+
+    def forces(self, flux: np.ndarray) -> np.ndarray:
+        """Return ``R^T f``."""
+
+        factor = self._factors[0]
+        return factor * flux if isinstance(factor, np.ndarray) else factor.T @ flux
+
+    def weighted(self, group: int, forces: np.ndarray) -> np.ndarray:
+        """Return ``sum_h f_h C_hij`` for the modes of a group."""
+
+        return (self._weights[group] @ forces)[self._expand[group]]
+
+    def force(self, field: MembraneField, deflection: np.ndarray) -> np.ndarray:
+        """Return the force on the modes of the first group."""
+
+        gradient, offset = self._gradient(0, deflection), field.imperfection_offset[self.harmonics]
+        factor = self._factors[0]
+        if isinstance(factor, np.ndarray):
+            return 2.0 * ((gradient @ deflection - factor * offset) @ gradient)
+        return 2.0 * ((self.energy @ (gradient @ deflection - offset)) @ gradient)
+
+    def state(
+        self, field: MembraneField, deflection: np.ndarray
+    ) -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray]]:
+        """Return the force on the first group, and the tangent stiffness and the flux of every group."""
+
+        fluxes = [self.flux(group, deflection) for group in range(len(self.groups))]
+        factor, offset = self._factors[0], field.imperfection_offset[self.harmonics]
+        total = fluxes[0] @ deflection - (factor * offset if isinstance(factor, np.ndarray) else factor @ offset)
+        force, forces = 2.0 * (total @ fluxes[0]), self.forces(total)
+        tangents = []
+        for group, flux in enumerate(fluxes):
+            tangent = flux.T @ flux
+            tangent *= 4.0
+            tangent += 2.0 * self.weighted(group, forces)
+            tangents.append(tangent)
+        return force, tangents, fluxes
+
+    def norms(self, size: np.ndarray) -> list[tuple[np.ndarray, float]]:
+        """Return ``Q`` and ``o`` of every group for amplitudes ``w = size y``, see :class:`_StepBound`.
+
+        ``y^T Q y`` is the sum of the squares of ``R g size``.  The matrix
+        ``size_i size_j sum_h (R^T f)_h C_hij`` has a norm of at most ``o |f|``.
+        """
+
+        # Read once: another thread may put in those of another problem.
+        known = self._norms
+        if known is None or not np.array_equal(known[0], size):
+            found, first, last = [], self._factors[0], size[self.active]
+            for group, modes in enumerate(self.groups):
+                own, factor = size[modes], self._factors[group]
+                harmonics, count = self.shapes[group]
+                flux = sparse.diags(np.tile(own, harmonics)) @ self._gradients[group] @ sparse.diags(last)
+                if not isinstance(factor, np.ndarray):
+                    flux = sparse.kron(factor, sparse.identity(count), format="csr") @ flux
+                pair = np.tril_indices(count)
+                # Entries beside the diagonal count twice.
+                weight = own[pair[0]] * own[pair[1]] * np.where(pair[0] == pair[1], 1.0, math.sqrt(2.0))
+                weights = sparse.diags(weight) @ self._weights[group]
+                weights = weights @ (sparse.diags(first) if isinstance(first, np.ndarray) else first.T)
+                square = abs(sparse.csr_matrix(weights.T @ weights))
+                found.append(((flux.T @ flux).toarray(), math.sqrt(float(square.sum(axis=0).max()))))
+            self._norms = known = (np.array(size), found)
+        return known[1]
+
+
+def _energy_factor(field: MembraneField, harmonics: np.ndarray) -> Any:
+    """Return ``R`` with ``E = R^T R`` for some harmonics, the diagonal alone when it has no other entries.
+
+    Harmonics with different wave numbers along the length are orthogonal, so
+    that each of these is a problem of its own (else all are taken together).
+    Those with cosines and with sines across the width are each almost a
+    complete set, so with many of them ``E`` is singular but for round-off:
+    a negative eigenvalue of that size is taken as zero.
+    """
+
+    diagonal = field.energy_matrix.diagonal()
+    if not (diagonal >= 0.0).all():
+        raise np.linalg.LinAlgError("The membrane energy is indefinite")
+    if field.energy_sparse.nnz == np.count_nonzero(diagonal):
+        return np.sqrt(diagonal[harmonics])
+    waves = field.p_counts[harmonics]
+    order = np.argsort(waves, kind="stable")
+    parts = np.split(order, np.nonzero(np.diff(waves[order]))[0] + 1)
+    coupled = field.energy_sparse.tocoo()
+    if np.any(field.p_counts[coupled.row] != field.p_counts[coupled.col]):
+        parts = [order]
+    rows, columns, values = [], [], []
+    for part in parts:
+        # The cosines first: they are orthogonal among themselves, which leaves most of R zero.
+        part = part[np.argsort(~field.is_cos_cos[harmonics[part]], kind="stable")]
+        own = harmonics[part]
+        size = np.sqrt(diagonal[own])
+        size[size == 0.0] = 1.0
+        matrix = field.energy_matrix[np.ix_(own, own)] / (size[:, None] * size[None, :])
+        try:
+            factor = np.linalg.cholesky(matrix)
+        except np.linalg.LinAlgError:
+            shares, vectors = np.linalg.eigh(matrix)
+            if not shares[0] >= -1.0e-13 * len(own):
+                raise np.linalg.LinAlgError("The membrane energy is indefinite") from None
+            factor = vectors * np.sqrt(np.maximum(shares, 0.0))
+        factor = size[:, None] * factor
+        row, column = np.nonzero(factor)
+        rows.append(part[column])
+        columns.append(part[row])
+        values.append(factor[row, column])
+    entries = (np.concatenate(values), (np.concatenate(rows), np.concatenate(columns)))
+    return sparse.csr_matrix(entries, shape=(len(harmonics),) * 2)
+
+
+class _NoEnergyFactor(np.linalg.LinAlgError):
+    """No factor of the membrane energy, as when that of some deflection would be negative: the panel is refused."""
+
+
+def _check_energy_classes(field: MembraneField) -> None:
+    """Raise when the membrane energy couples harmonics of different reflection classes: the views leave that out."""
+
+    coupled = field.energy_sparse.tocoo()
+    if np.any(field.harmonic_classes[coupled.row] != field.harmonic_classes[coupled.col]):
+        raise np.linalg.LinAlgError("The membrane energy couples reflection classes")
+
+
+def _membrane_view(field: MembraneField, present: int, coupled: int = 0) -> _MembraneView:
+    """Return the view for deflections with modes of the classes ``present``.
+
+    ``coupled`` are further kinds that the view has to keep together.
+    """
+
+    key = (present, coupled)
+    view = field.views.get(key)
+    if view is None:
+        classes = [kind for kind in range(4) if present >> kind & 1] or [int(field.mode_classes[0])]
+        kinds = {0} | {a ^ b for a in classes for b in classes} | {kind for kind in range(4) if coupled >> kind & 1}
+        kinds |= {a ^ b for a in kinds for b in kinds}
+        members = min(classes[0] ^ kind for kind in kinds)
+        same = (sum(1 << kind for kind in kinds), members, None)
+        view = field.views.get(same)
+        if view is None:
+            try:
+                _check_energy_classes(field)
+                view = field.views[same] = _MembraneView(field, same[0], classes[0])
+            except np.linalg.LinAlgError as error:
+                raise _NoEnergyFactor(str(error)) from error
+        field.views[key] = view
+    return view
 
 
 def _sorted_csr(
@@ -3443,37 +3803,29 @@ def _max_von_mises_ratio_kernel(
 
 def _membrane_amplitudes(field: MembraneField, total_deflection: np.ndarray) -> np.ndarray:
     # sum_ij C_hij w_i w_j: (C w) contracts j, then w contracts i.
-    return _coupling_gradients(field, total_deflection) @ total_deflection - field.imperfection_offset
-
-
-def _membrane_tangent(
-    field: MembraneField,
-    total_deflection: np.ndarray,
-    amplitudes: np.ndarray,
-) -> np.ndarray:
-    gradients = _coupling_gradients(field, total_deflection)
-    weighted = _energy_product(field, amplitudes)
-    return 4.0 * gradients.T @ _energy_product(field, gradients) + 2.0 * _weighted_coupling(field, weighted)
+    recent = field.recent[0] if field.recent else None
+    if recent is not None and np.array_equal(recent[0], total_deflection):
+        return recent[1]
+    view = _membrane_view(field, _present_classes(field.mode_classes, total_deflection), field.offset_classes)
+    deflection = total_deflection[view.active]
+    amplitudes = -field.imperfection_offset
+    amplitudes[view.harmonics] += view.amplitudes(deflection)
+    amplitudes.setflags(write=False)
+    field.recent[:] = [(np.array(total_deflection), amplitudes, {})]
+    return amplitudes
 
 
 def _membrane_state_python(
     field: MembraneField,
     total_deflection: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return the membrane amplitudes, force and tangent from one set of contractions.
+    """Return the membrane amplitudes, force and tangent stiffness."""
 
-    Same arithmetic as :func:`_membrane_amplitudes` and
-    :func:`_membrane_tangent`, but ``C w`` and
-    ``sum_h (E a)_h C_h`` are formed once per Newton iteration instead of
-    two or three times.
-    """
-
-    gradients = _coupling_gradients(field, total_deflection)
-    amplitudes = gradients @ total_deflection - field.imperfection_offset
-    weighted_coupling = _weighted_coupling(field, _energy_product(field, amplitudes))
-    force = 2.0 * (weighted_coupling @ total_deflection)
-    tangent = 4.0 * gradients.T @ _energy_product(field, gradients) + 2.0 * weighted_coupling
-    return amplitudes, force, tangent
+    view = _membrane_view(field, _present_classes(field.mode_classes, total_deflection), field.offset_classes)
+    active_force, tangents, _ = view.state(field, total_deflection[view.active])
+    force = np.zeros(field.coupling_shape[1])
+    force[view.active] = active_force
+    return _membrane_amplitudes(field, total_deflection), force, np.asarray(_Blocks(view.groups, tangents))
 
 
 def _coupling_gradients(field: MembraneField, total_deflection: np.ndarray) -> np.ndarray:
@@ -3504,6 +3856,10 @@ def _membrane_stress_components(
     products, summed first over y and then over x.
     """
 
+    recent = field.recent[0] if field.recent else None
+    known = recent[2] if recent is not None and recent[1] is amplitudes else {}
+    if "stresses" in known:
+        return known["stresses"]
     x_cos, x_sin = field.x_shapes
     y_cos, y_sin = field.y_shapes
     p, q, cos_cos = field.p_counts, field.q_counts, field.is_cos_cos
@@ -3518,11 +3874,14 @@ def _membrane_stress_components(
     sigma_x = by_parity(field.sigma_x_factors)
     sigma_y = by_parity(field.sigma_y_factors)
     tau = by_parity(field.tau_factors)
-    return (
+    known["stresses"] = stresses = (
         (x_cos @ (sigma_x[0] @ y_cos.T + sigma_x[1] @ y_sin.T)).ravel(),
         (x_cos @ (sigma_y[0] @ y_cos.T + sigma_y[1] @ y_sin.T)).ravel(),
         (x_sin @ (tau[0] @ y_sin.T - tau[1] @ y_cos.T)).ravel(),
     )
+    for stress in stresses:
+        stress.setflags(write=False)
+    return stresses
 
 
 def _max_von_mises_ratio(
@@ -6826,6 +7185,22 @@ def _limit_newton_delta(amplitudes: np.ndarray, delta: np.ndarray, runtime: Ritz
     return np.clip(delta, -largest, largest)
 
 
+def _pairs(group: Any) -> Any:
+    """Return the index of the block of a group in a matrix over all modes."""
+
+    return (group, group) if isinstance(group, slice) else np.ix_(group, group)
+
+
+def _runtime_view(runtime: RitzRuntime, *deflections: np.ndarray) -> _MembraneView:
+    """Return the membrane view for the loads and the imperfection of a panel, and these deflections."""
+
+    classes = runtime.membrane.mode_classes
+    present = 0
+    for values in (runtime.pressure, runtime.imperfection, *deflections):
+        present |= _present_classes(classes, values)
+    return _membrane_view(runtime.membrane, present, runtime.geometric_classes)
+
+
 def _solve_equilibrium_amplitudes_python(
     panel: S3PanelInput | U3PanelInput,
     modes: Sequence[RitzMode],
@@ -6850,13 +7225,15 @@ def _solve_equilibrium_amplitudes_python(
     diagonal_stride = len(modes) + 1
     if np.max(np.abs(force)) <= EPS and np.max(np.abs(q)) <= EPS:
         return [0.0 for _ in modes], True, 0
+    if membrane is not None:
+        view = _runtime_view(runtime, q)
+        linear_blocks = [tangent_linear[_pairs(group)] for group in view.groups]
 
     for iteration in range(1, config.newton_max_iterations + 1):
         if membrane is not None:
-            total_deflection = q + imperfection
-            _, nonlinear_response, membrane_tangent = _membrane_state_python(
-                membrane, total_deflection
-            )
+            active_response, tangents, _ = view.state(membrane, (q + imperfection)[view.active])
+            nonlinear_response = np.zeros(len(q))
+            nonlinear_response[view.active] = active_response
         else:
             nonlinear_response = nonlinear * q**3
         linear_response = tangent_linear @ q
@@ -6866,22 +7243,28 @@ def _solve_equilibrium_amplitudes_python(
             float(np.max(np.abs(linear_response))),
             float(np.max(np.abs(nonlinear_response))),
         )
+        if membrane is not None:
+            tangent = _Blocks(view.groups, [a + b for a, b in zip(linear_blocks, tangents)])
         if float(np.max(np.abs(residual))) <= config.newton_tolerance * scale:
             if membrane is not None:
-                runtime.converged_state[:] = [q, load_factor, tangent_linear + membrane_tangent]
+                runtime.converged_state[:] = [q, load_factor, tangent]
             return q.tolist(), True, iteration
 
-        if membrane is not None:
-            tangent = tangent_linear + membrane_tangent
-        else:
+        if membrane is None:
             tangent = tangent_linear.copy()
             tangent.flat[::diagonal_stride] = (
                 tangent_linear_diagonal + 3.0 * nonlinear * q * q
             )
+        # The modes of the other groups have no force: they stay zero.
+        active, block = _active_block(tangent)
         try:
-            delta = np.linalg.solve(tangent, -residual)
+            _check_other_blocks(tangent)
+            step = np.linalg.solve(block, -residual[active])
         except np.linalg.LinAlgError:
-            delta = np.linalg.lstsq(tangent, -residual, rcond=None)[0]
+            # Of the whole matrix: what counts as zero depends on its largest singular value.
+            step = np.linalg.lstsq(np.asarray(tangent), -residual, rcond=None)[0][active]
+        delta = np.zeros(len(q))
+        delta[active] = step
         delta = _limit_newton_delta(q, delta, runtime)
         q += delta
         if not np.all(np.isfinite(q)):
@@ -7174,9 +7557,9 @@ def _continuation_tangent(
         return runtime.converged_state[2]
     tangent = runtime.linear - load_factor * runtime.geometric
     if runtime.membrane is not None:
-        total_deflection = q + runtime.imperfection
-        membrane_amplitudes = _membrane_amplitudes(runtime.membrane, total_deflection)
-        return tangent + _membrane_tangent(runtime.membrane, total_deflection, membrane_amplitudes)
+        view = _runtime_view(runtime, q)
+        blocks = view.state(runtime.membrane, (q + runtime.imperfection)[view.active])[1]
+        return _Blocks(view.groups, [tangent[_pairs(group)] + block for group, block in zip(view.groups, blocks)])
     tangent = tangent.copy()
     tangent.flat[:: len(q) + 1] += 3.0 * runtime.nonlinear * q * q
     return tangent
@@ -7189,10 +7572,15 @@ def _scaled_tangent(tangent: np.ndarray, runtime: RitzRuntime) -> np.ndarray:
     # uncoupled mode), so it can be interpolated between load steps.
     diagonal = np.abs(np.diagonal(runtime.linear))
     scale = 1.0 / np.sqrt(np.maximum(diagonal, EPS))
+    if isinstance(tangent, _Blocks):
+        parts = [scale[group] for group in tangent.groups]
+        return _Blocks(tangent.groups, [b * part[:, None] * part[None, :] for b, part in zip(tangent.blocks, parts)])
     return tangent * scale[:, None] * scale[None, :]
 
 
-def _is_positive_definite(matrix: np.ndarray) -> bool:
+def _is_positive_definite(matrix: np.ndarray | _Blocks) -> bool:
+    if isinstance(matrix, _Blocks):
+        return all(_is_positive_definite(block) for block in matrix.blocks)
     try:
         factor = np.linalg.cholesky(0.5 * (matrix + matrix.T))
     except np.linalg.LinAlgError:
@@ -7217,11 +7605,17 @@ PATH_SOFT_EIGENVALUE = 1.0
 # The Newton tolerance is relative to the largest term of all equations.  Steps along the arc are taken where one
 # direction is soft; it needs a smaller residual for the same accuracy.
 ARC_TOLERANCE_FACTOR = 1.0e-4
+# Margin for round-off in the bounds of a step, see :class:`_StepBound`: of the bound, and of the terms that cancel.
+BOUND_ROUND_OFF = 1.0 + 1.0e-6
+CANCELLED_ROUND_OFF = 1.0e-10
 # Round-off of the membrane forces, relative to the terms that cancel.
 MEMBRANE_ROUND_OFF = 1.0e-15
 # Smallest arc length relative to the size of the state.
 PATH_MIN_ARC = 1.0e-7
 PATH_MAX_STEPS = 3000
+# Load paths whose steps are kept with a membrane field: a panel has up to 21 plate
+# imperfections, each with two yield stresses.  About 0.2 MB each for 300 modes.
+KNOWN_PATHS = 48
 # A state counts as the bifurcation when its lowest eigenvalue is at most this part of that of the unloaded flat panel.
 CRITICAL_EIGENVALUE = 1.0e-5
 # A limit point is located within this relative distance in load.
@@ -7234,7 +7628,7 @@ class _PathState:
 
     y: np.ndarray
     load: float
-    tangent: np.ndarray
+    tangent: np.ndarray | _Blocks
     load_gradient: np.ndarray
     near: np.ndarray | None = None
     load_rate: np.ndarray | None = None
@@ -7248,7 +7642,7 @@ class _PathState:
 
     @cached_property
     def _lowest_pair(self) -> tuple[float, np.ndarray, int]:
-        return _lowest_eigenpair(self.tangent, self.near)
+        return _lowest_eigenpair(np.asarray(self.tangent), self.near)
 
     @property
     def lowest(self) -> float:
@@ -7264,7 +7658,35 @@ class _PathState:
     def spectrum(self) -> tuple[np.ndarray, np.ndarray]:
         """All eigenvalues, the lowest first, and their vectors."""
 
-        return np.linalg.eigh(self.tangent)
+        return np.linalg.eigh(np.asarray(self.tangent))
+
+
+class _KnownState(_PathState):
+    """The end of a step that was taken before; its tangent stiffness is formed again when it is asked for."""
+
+    def __init__(self, path: "_LoadPath", y: np.ndarray, load: float, load_gradient: np.ndarray, load_rate: Any) -> None:
+        self.y, self.load, self.load_gradient, self.load_rate = y, load, load_gradient, load_rate
+        self.near = self.stiffness_load_rate = None
+        self._path, self._view, self._reduced = path, path.view, path.reduced
+
+    @cached_property
+    def negative(self) -> int:
+        # Only steps to stable states are kept.
+        return 0
+
+    @cached_property
+    def tangent(self) -> _Blocks:
+        path = self._path
+        view, reduced = path.view, path.reduced
+        try:
+            if view is not self._view:
+                path._use(self._view)
+            path.reduced = self._reduced
+            return path.equations(self.y, self.load)[1]
+        finally:
+            path.reduced = reduced
+            if view is not self._view:
+                path._use(view)
 
 
 @dataclass
@@ -7373,13 +7795,69 @@ class _LoadPath:
         # The floor is set for steps along the arc; at a fixed load, where the tolerance is
         # larger, it accepts 1e-11 of the cancelling terms.
         self.smallest_magnitude = 0.0
-        field = runtime.membrane
-        if field is not None:
-            initial = np.asarray(runtime.imperfection, dtype=float)
-            gradients = _coupling_gradients(field, initial)
-            force = 2.0 * self.size * (_energy_product(field, gradients @ initial) @ gradients)
+        if runtime.membrane is not None:
+            self._use(_runtime_view(runtime))
+            active = self.view.active
+            initial = np.asarray(runtime.imperfection, dtype=float)[active]
+            flux = self.view.flux(0, initial)
+            force = 2.0 * self.size[active] * ((flux @ initial) @ flux)
             round_off = MEMBRANE_ROUND_OFF * float(np.abs(force).max())
             self.smallest_magnitude = round_off / (config.newton_tolerance * ARC_TOLERANCE_FACTOR)
+
+    @cached_property
+    def known_steps(self) -> dict[Any, Any] | None:
+        """Return the steps taken so far for the same equations, see :func:`_step_from`.
+
+        The equations do not have the yield stress, so that solves with two
+        yield stresses, or with loads that differ outside the plate field, take
+        many steps in common.  The key holds everything that the steps depend
+        on: equal keys give the same numbers to the last digit.  Functions of
+        this module are not part of it: who replaces one of the path while the
+        program runs has to clear ``_MEMBRANE_FIELD_CACHE``.
+        """
+
+        field = self.runtime.membrane if type(self) is _LoadPath else None
+        if field is None:
+            return None
+        key = hashlib.sha256()
+        for value in (
+            self.linear,
+            self.geometric,
+            self.runtime.geometric,
+            self.runtime.imperfection,
+            self.runtime.pressure,
+            np.zeros(0) if self.slope is None else np.asarray(self.slope, dtype=float),
+        ):
+            key.update(repr(value.shape).encode())
+            key.update(np.ascontiguousarray(value).tobytes())
+        settings = (
+            self.kink,
+            self.config.newton_tolerance,
+            self.config.newton_max_iterations,
+            PATH_MIDPOINT_TOLERANCE,
+            PATH_STIFFNESS_CHANGE,
+            PATH_SOFT_EIGENVALUE,
+            ARC_TOLERANCE_FACTOR,
+            MEMBRANE_ROUND_OFF,
+        )
+        key.update(repr(settings).encode())
+        # With the field, which has the mode shapes and the membrane stiffness.
+        return _remembered(field.views.setdefault("steps", OrderedDict()), key.digest(), KNOWN_PATHS, dict)
+
+    def _use(self, view: _MembraneView) -> None:
+        """Take the symmetry of the deflection from ``view``."""
+
+        self.view = view
+        sizes = [self.size[group] for group in view.groups]
+        self.scales = [size[:, None] * size[None, :] for size in sizes]
+        self.geometric_blocks = [self.geometric[_pairs(group)] for group in view.groups]
+        self.geometric_norms = [float(np.abs(block).sum(axis=0).max()) for block in self.geometric_blocks]
+
+    def _hold(self, *vectors: np.ndarray) -> None:
+        """Widen the symmetry when one of these has a mode without it, as beyond a bifurcation."""
+
+        if any(np.any(vector[self.view.outside]) for vector in vectors):
+            self._use(_runtime_view(self.runtime, *vectors, 1.0 * ~self.view.outside))
 
     def amplitudes(self, state: _PathState) -> np.ndarray:
         return state.y * self.size
@@ -7407,15 +7885,22 @@ class _LoadPath:
             force = self.size * self.runtime.nonlinear * q**3
             if with_tangent:
                 tangent = np.diag(3.0 * self.runtime.nonlinear * (q * self.size) ** 2)
-        elif with_tangent:
-            _, force, tangent = _membrane_state_python(field, (y + self.offset) * self.size)
-            force = force * self.size
-            tangent = tangent * self.size[:, None] * self.size[None, :]
         else:
-            total = (y + self.offset) * self.size
-            gradients = _coupling_gradients(field, total)
-            harmonics = gradients @ total - field.imperfection_offset
-            force = 2.0 * self.size * (_energy_product(field, harmonics) @ gradients)
+            self._hold(y)
+            view = self.view
+            total = ((y + self.offset) * self.size)[view.active]
+            if with_tangent:
+                active_force, blocks, flux = view.state(field, total)
+                for group, block, scale, geometric in zip(view.groups, blocks, self.scales, self.geometric_blocks):
+                    block *= scale
+                    block -= load * geometric
+                    block.flat[:: len(block) + 1] += stiffness[group]
+                tangent = _Blocks(view.groups, blocks, y.copy(), flux)
+            else:
+                active_force = view.force(field, total)
+            force = np.zeros(len(y))
+            force[view.active] = active_force
+            force *= self.size
         drive = self.geometric @ (y + self.offset)
         elastic = stiffness * y
         residual = elastic + force - load * drive - self.pressure
@@ -7426,7 +7911,7 @@ class _LoadPath:
             float(np.abs(self.pressure).max()),
             self.smallest_magnitude,
         )
-        if tangent is not None:
+        if tangent is not None and field is None:
             tangent = tangent - load * self.geometric
             tangent.flat[:: len(y) + 1] += stiffness
         return residual, tangent, stiffness_rate * y - drive, magnitude
@@ -7445,51 +7930,46 @@ class _LoadPath:
         ``polish`` more steps follow as long as they reduce the residual.
         """
 
-
         y = np.array(y, dtype=float)
         residual, tangent, load_gradient, magnitude = self.equations(y, load)
         current = True
         last = math.inf
-        inverse = None
+        factor = None
         tolerance = self.config.newton_tolerance * (1.0 if direction is None else ARC_TOLERANCE_FACTOR)
         for _ in range(self.config.newton_max_iterations):
             if not math.isfinite(magnitude):
                 return None
             if float(np.abs(residual).max()) <= tolerance * magnitude:
                 for _ in range(polish):
-                    if inverse is None:
+                    if factor is None:
                         try:
-                            inverse = np.linalg.inv(
-                                tangent if direction is None else _bordered(tangent, load_gradient, direction)
-                            )
+                            factor = _Factor(tangent, load_gradient, direction)
                         except np.linalg.LinAlgError:
                             break
-                    better = y - inverse[: len(y), : len(y)] @ residual
-                    change = 0.0 if direction is None else float(inverse[-1, :-1] @ residual)
-                    trial = self.equations(better, load - change, False)
+                    step, change = factor.correction(residual)
+                    better = y.copy()
+                    better[factor.active] += step
+                    trial = self.equations(better, load + change, False)
                     if not float(np.abs(trial[0]).max()) < float(np.abs(residual).max()):
                         break
-                    y, load, residual, load_gradient, current = better, load - change, trial[0], trial[2], False
+                    y, load, residual, load_gradient, current = better, load + change, trial[0], trial[2], False
                 if not current and with_tangent:
                     _, tangent, load_gradient, _ = self.equations(y, load)
                 return y, load, tangent, load_gradient
             try:
-                if inverse is None:
-                    inverse = np.linalg.inv(
-                        tangent if direction is None else _bordered(tangent, load_gradient, direction)
-                    )
+                if factor is None:
+                    factor = _Factor(tangent, load_gradient, direction)
             except np.linalg.LinAlgError:
                 return None
-            step = -(inverse[: len(y), : len(y)] @ residual)
+            step, change = factor.correction(residual)
             size = float(np.abs(step).max())
             if not math.isfinite(size) or size > 2.0 * last:
                 return None
-            if direction is not None:
-                load -= float(inverse[-1, :-1] @ residual)
-            y += step
+            load += change
+            y[factor.active] += step
             if size > 0.1 * last:
                 residual, tangent, load_gradient, magnitude = self.equations(y, load)
-                current, inverse = True, None
+                current, factor = True, None
             else:
                 residual, _, load_gradient, magnitude = self.equations(y, load, False)
                 current = False
@@ -7501,17 +7981,25 @@ class _LoadPath:
     ) -> _PathState:
         return _PathState(y, load, tangent, load_gradient, near)
 
+    def norms(self) -> list[tuple[np.ndarray, float]]:
+        return self.view.norms(self.size)
+
     def rate(self, state: _PathState, direction: np.ndarray | None) -> np.ndarray | None:
         """Return the path tangent ``dx/ds`` with ``direction . dx/ds = 1`` (None: load as parameter)."""
 
+        if direction is None and state.load_rate is not None:
+            return state.load_rate
+        active, block = _active_block(state.tangent)
+        gradient = state.load_gradient[active]
         try:
+            _check_other_blocks(state.tangent)
             if direction is None:
-                if state.load_rate is None:
-                    state.load_rate = np.append(np.linalg.solve(state.tangent, -state.load_gradient), 1.0)
+                state.load_rate = _spread(active, np.append(np.linalg.solve(block, -gradient), 1.0), len(state.y))
                 return state.load_rate
-            unit = np.zeros(len(state.y) + 1)
+            unit = np.zeros(len(gradient) + 1)
             unit[-1] = 1.0
-            return np.linalg.solve(_bordered(state.tangent, state.load_gradient, direction), unit)
+            matrix = _bordered(block, gradient, _gathered(active, direction))
+            return _spread(active, np.linalg.solve(matrix, unit), len(state.y))
         except np.linalg.LinAlgError:
             return None
 
@@ -7532,16 +8020,90 @@ class _LoadPath:
             q = state.y * self.size
             result = np.diag(6.0 * self.runtime.nonlinear * q * shape * self.size**2)
         else:
-            gradients = _coupling_gradients(field, (state.y + self.offset) * self.size)
-            shape_gradients = _coupling_gradients(field, shape)
-            product = 4.0 * shape_gradients.T @ _energy_product(field, gradients)
-            weighted = _energy_product(field, 2.0 * (gradients @ shape))
-            result = product + product.T + 2.0 * _weighted_coupling(field, weighted)
-            result *= self.size[:, None]
-            result *= self.size[None, :]
+            self._hold(state.y, shape)
+            view = self.view
+            tangent = state.tangent
+            flux = None
+            if isinstance(tangent, _Blocks) and tangent.groups is view.groups and np.array_equal(tangent.at, state.y):
+                flux = tangent.flux
+            shape = shape[view.active]
+            forces, blocks = None, []
+            for group, modes in enumerate(view.groups):
+                if flux is None:
+                    total = ((state.y + self.offset) * self.size)[view.active]
+                    own = view.flux(group, total)
+                else:
+                    own = flux[group]
+                change_flux = view.flux(group, shape)
+                if forces is None:
+                    # The first group has all harmonics that are not zero.
+                    forces = view.forces(2.0 * (own @ shape))
+                product = change_flux.T @ own
+                block = product + product.T
+                block *= 4.0
+                block += 2.0 * view.weighted(group, forces)
+                block *= self.scales[group]
+                block -= load_change * self.geometric_blocks[group]
+                block.flat[:: len(block) + 1] += load_change * stiffness_rate[modes]
+                blocks.append(block)
+            return _Blocks(view.groups, blocks)
         result -= load_change * self.geometric
         result.flat[:: len(shape) + 1] += load_change * stiffness_rate
         return result
+
+
+def _gathered(active: Any, values: np.ndarray) -> np.ndarray:
+    """Return the entries of the active modes, and the last one."""
+
+    return np.append(values[:-1][active], values[-1])
+
+
+def _spread(active: Any, values: np.ndarray, count: int) -> np.ndarray:
+    """Return a vector over ``count`` modes and the load, zero for the modes that are not active."""
+
+    if isinstance(active, slice):
+        return values
+    result = np.zeros(count + 1)
+    result[active], result[-1] = values[:-1], values[-1]
+    return result
+
+
+def _check_other_blocks(tangent: Any) -> None:
+    """Raise when the tangent stiffness of the modes that are not active is singular to the last digit.
+
+    The equations are solved for the active modes, which do not show it.  The
+    whole matrix is singular then, and there is no solution.  Its sign is no
+    answer: a Cholesky factor can exist by round-off.
+    """
+
+    if isinstance(tangent, _Blocks) and any(dgetrf(block)[2] > 0 for block in tangent.blocks[1:]):
+        raise np.linalg.LinAlgError("Singular matrix")
+
+
+class _Factor:
+    """LU factor of the (bordered) tangent stiffness of the active modes; the others are only checked."""
+
+    def __init__(self, tangent: Any, load_gradient: np.ndarray, direction: np.ndarray | None) -> None:
+        _check_other_blocks(tangent)
+        self.active, block = _active_block(tangent)
+        self.count, self.bordered = len(load_gradient), direction is not None
+        if direction is not None:
+            block = _bordered(block, load_gradient[self.active], _gathered(self.active, direction))
+        # The transpose of a C array needs no copy into another order.
+        self.factor, self.pivots, info = dgetrf(block.T)
+        if info != 0:
+            raise np.linalg.LinAlgError("Singular matrix")
+
+    def solve(self, load: np.ndarray) -> np.ndarray:
+        return dgetrs(self.factor, self.pivots, load, trans=1)[0]
+
+    def correction(self, residual: np.ndarray) -> tuple[np.ndarray, float]:
+        """Return the Newton step of the active modes and of the load."""
+
+        if not self.bordered:
+            return self.solve(-residual[self.active]), 0.0
+        step = self.solve(np.append(-residual[self.active], 0.0))
+        return step[:-1], float(step[-1])
 
 
 def _bordered(tangent: np.ndarray, load_gradient: np.ndarray, direction: np.ndarray) -> np.ndarray:
@@ -7602,29 +8164,159 @@ def _stays_stable(state: _PathState, rate: np.ndarray, distance: float) -> bool:
     straight line through it would reach zero without a loss of stability.
     """
 
-    if _is_positive_definite(state.tangent + distance * rate):
-        return True
-    values, vectors = np.linalg.eigh(state.tangent)
-    soft = ~(values >= PATH_SOFT_EIGENVALUE)
-    vectors = vectors[:, soft]
-    return _is_positive_definite(np.diag(values[soft]) + distance * vectors.T @ rate @ vectors)
+    tangent = state.tangent
+    if isinstance(tangent, _Blocks) and isinstance(rate, _Blocks) and tangent.groups is rate.groups:
+        parts = zip(tangent.blocks, rate.blocks)
+    else:
+        parts = iter([(np.asarray(tangent), np.asarray(rate))])
+    for block, change in parts:
+        if _is_positive_definite(block + distance * change):
+            continue
+        values, vectors = np.linalg.eigh(block)
+        soft = ~(values >= PATH_SOFT_EIGENVALUE)
+        vectors = vectors[:, soft]
+        if not _is_positive_definite(np.diag(values[soft]) + distance * vectors.T @ change @ vectors):
+            return False
+    return True
 
 
-def _correction_is_small(tangent: np.ndarray, corrected: np.ndarray, inverse: np.ndarray, stable: bool) -> bool:
+def _correction_is_small(tangent: Any, corrected: Any, factor: _Factor, stable: bool) -> bool:
     """Return whether a Newton correction changes the tangent stiffness by a small part of itself.
 
     ``tangent`` and ``corrected`` belong to the states before and after the
     correction.  Every direction counts for itself: a large regular
     displacement does not hide a small one.  Where the stiffness is not
-    positive definite the inverse of the bordered matrix takes its place.
+    positive definite the inverse of the bordered matrix takes its place;
+    ``factor`` has the active modes only, the load does not act on the others.
     """
 
     change = corrected - tangent
     if stable:
         limit = PATH_STIFFNESS_CHANGE * tangent
         return _is_positive_definite(limit - change) and _is_positive_definite(limit + change)
-    count = len(tangent)
-    return float(np.linalg.norm(inverse[:count, :count] @ change, 2)) <= PATH_STIFFNESS_CHANGE
+    active = _active_block(change)[1]
+    parts = [factor.solve(np.vstack([active, np.zeros((1, len(active)))]))[:-1]]
+    if isinstance(change, _Blocks):
+        try:
+            parts += [np.linalg.inv(block) @ other for block, other in zip(tangent.blocks[1:], change.blocks[1:])]
+        except np.linalg.LinAlgError:
+            return False
+    return all(float(np.linalg.norm(part, 2)) <= PATH_STIFFNESS_CHANGE for part in parts)
+
+
+class _StepBound:
+    """Bounds that show without a matrix product that the checks of a step hold.
+
+    The membrane part of the scaled tangent stiffness is a quadratic form of
+    the total deflection ``y``, ``B(y, y)``, with the symmetric bilinear
+
+        2 B(u, v) = 4 (f_u^T f_v + f_v^T f_u) + 4 C : R^T (f_u v),
+
+    ``f`` the flux.  For a group with ``Q`` and ``o`` (:meth:`_MembraneView.norms`)
+    and ``F(u) = sqrt(u^T Q u)``, the Frobenius norm of ``f_u``, no eigenvalue of
+    it is larger than ``8 F(u) F(v) + 4 o min(F0(u) |v|, F0(v) |u|)``, with
+    ``F0`` of the first group, which has all harmonics.
+
+    The change from one end of the step to the other is ``D = 2 B(h, d)`` and
+    the load terms, ``h`` the mean of the ends and ``d`` their difference.  It
+    is known.  The derivative at a state ``x`` in the direction ``r``, over the
+    distance ``t``, is ``2 B(x, t r)``.  It differs from ``k D``, ``k`` the part of
+    the step in ``t``, by ``2 B(x - h, t r) + 2 B(h, t r - k d)``, which is small and
+    bounded as above.  A matrix that is positive definite after the bound is
+    subtracted from its diagonal is so with the exact derivative too.  A margin
+    for round-off is subtracted as well: a matrix that is singular to the last
+    digits is left to the exact one, as is every other that the bound does not
+    show to be positive definite.
+    """
+
+    def __init__(self, path: _LoadPath, segment: _Segment, tangent: _Blocks) -> None:
+        self.path, self.segment, self.tangent = path, segment, tangent
+        active = self.active = path.view.active
+        start, end = segment.start, segment.end
+        self.middle = (0.5 * (start.y + end.y) + path.offset)[active]
+        self.change = (end.y - start.y)[active]
+        self.load_change = end.load - start.load
+        self.stiffness_change = path._stiffness(end.load)[0] - path._stiffness(start.load)[0]
+        self.changes = [b - a for a, b in zip(start.tangent.blocks, end.tangent.blocks)]
+        self.norms = path.norms()
+        # Size of the terms that the exact matrix is the difference of: near zero its sign is that of their round-off.
+        load = max(abs(start.load), abs(end.load))
+        self.terms = [
+            max(float(np.abs(block).max()) for block in blocks) + 1.0 + load * geometric
+            for blocks, geometric in zip(
+                zip(start.tangent.blocks, end.tangent.blocks, tangent.blocks), path.geometric_norms
+            )
+        ]
+
+    @staticmethod
+    def of(path: Any, segment: _Segment, tangent: Any) -> "_StepBound | None":
+        """Return the bounds, or None when the matrices do not have the same groups."""
+
+        view = getattr(path, "view", None)
+        matrices = (segment.start.tangent, segment.end.tangent, tangent)
+        if view is None or not all(isinstance(m, _Blocks) and m.groups is view.groups for m in matrices):
+            return None
+        return _StepBound(path, segment, tangent)
+
+    def _sizes(self, values: np.ndarray) -> tuple[float, list[float]]:
+        """Return ``|u|`` and ``F(u)`` of every group."""
+
+        return math.sqrt(float(values @ values)), [
+            math.sqrt(max(float(values @ (square @ values)), 0.0)) for square, _ in self.norms
+        ]
+
+    def _products(self, u: tuple[float, list[float]], v: tuple[float, list[float]]) -> list[float]:
+        """Return the bound of ``2 B(u, v)`` for every group."""
+
+        whole = 4.0 * min(u[1][0] * v[0], v[1][0] * u[0])
+        return [8.0 * a * b + weight * whole for a, b, (_, weight) in zip(u[1], v[1], self.norms)]
+
+    def _holds(self, blocks: Iterable[np.ndarray], bounds: Iterable[float]) -> bool:
+        for block, bound, terms in zip(blocks, bounds, self.terms):
+            block.flat[:: len(block) + 1] -= BOUND_ROUND_OFF * bound + CANCELLED_ROUND_OFF * terms
+            if not _is_positive_definite(block):
+                return False
+        return True
+
+    def stays_stable(self, state: _PathState, rate: np.ndarray, distance: float) -> bool:
+        """Return whether the bound shows what :func:`_stays_stable` asks for."""
+
+        path = self.path
+        part = distance / self.segment.length
+        step = abs(distance) * rate[:-1][self.active]
+        offset = (state.y + path.offset)[self.active] - self.middle
+        first = self._products(self._sizes(offset), self._sizes(step))
+        second = self._products(self._sizes(self.middle), self._sizes(step - abs(part) * self.change))
+        load = abs(abs(distance) * float(rate[-1]) - abs(part) * self.load_change)
+        stiffness = np.abs(
+            abs(distance) * float(rate[-1]) * path._stiffness(state.load)[1] - abs(part) * self.stiffness_change
+        ).max()
+        bounds = [a + b + load * c + float(stiffness) for a, b, c in zip(first, second, path.geometric_norms)]
+        return self._holds((a + part * b for a, b in zip(state.tangent.blocks, self.changes)), bounds)
+
+    def correction_is_small(self, state: _PathState, correction: np.ndarray) -> bool:
+        """Return whether the bound shows what :func:`_correction_is_small` asks for a stable state."""
+
+        path = self.path
+        step = self._sizes(correction[:-1][self.active])
+        first = self._products(self._sizes((state.y + path.offset)[self.active]), step)
+        second = self._products(step, step)
+        load = float(correction[-1])
+        stiffness = np.abs(path._stiffness(state.load + load)[0] - path._stiffness(state.load)[0]).max()
+        bounds = [
+            a + 0.5 * b + abs(load) * c + float(stiffness) for a, b, c in zip(first, second, path.geometric_norms)
+        ]
+        return self._holds((PATH_STIFFNESS_CHANGE * block for block in state.tangent.blocks), bounds)
+
+
+def _step_stays_stable(
+    path: _LoadPath, bound: _StepBound | None, state: _PathState, rate: np.ndarray, distance: float
+) -> bool:
+    """Return :func:`_stays_stable` for the derivative of the stiffness in the direction ``rate``."""
+
+    if bound is not None and bound.stays_stable(state, rate, distance):
+        return True
+    return _stays_stable(state, path.tangent_rate(state, rate), distance)
 
 
 def _checked_segment(
@@ -7673,10 +8365,10 @@ def _checked_segment(
     middle = segment.point(0.5 * length)
     residual, tangent, load_gradient, magnitude = path.equations(middle[:-1], float(middle[-1]))
     try:
-        inverse = np.linalg.inv(_bordered(tangent, load_gradient, segment.direction))
+        factor = _Factor(tangent, load_gradient, segment.direction)
     except np.linalg.LinAlgError:
         return None
-    first = inverse @ np.append(-residual, 0.0)
+    first = _spread(factor.active, np.append(*factor.correction(residual)), len(residual))
     weight = path_weight(path, end)
     chord = np.append(end.y - start.y, weight * (end.load - start.load))
     distance = math.sqrt(float(chord @ chord))
@@ -7686,22 +8378,71 @@ def _checked_segment(
     between = path.state(middle[:-1], float(middle[-1]), tangent, load_gradient)
     if direction is None and between.negative:
         return None
-    corrected = path.equations(middle[:-1] + first[:-1], float(middle[-1] + first[-1]))[1]
-    if not _correction_is_small(tangent, corrected, inverse, not between.negative):
-        return None
+    bound = _StepBound.of(path, segment, tangent)
+    if bound is None or between.negative or not bound.correction_is_small(between, first):
+        corrected = path.equations(middle[:-1] + first[:-1], float(middle[-1] + first[-1]))[1]
+        if not _correction_is_small(tangent, corrected, factor, not between.negative):
+            return None
     reach = length if direction is None else 0.5 * length
     if not start.negative and not between.negative:
-        if not _stays_stable(start, path.tangent_rate(start, start_rate), reach):
+        if not _step_stays_stable(path, bound, start, start_rate, reach):
             return None
-        middle_rate = path.tangent_rate(between, inverse[:, -1])
-        if not _stays_stable(between, middle_rate, -reach):
+        unit = np.zeros(len(factor.pivots))
+        unit[-1] = 1.0
+        # Kept with the state, as the derivative of the stiffness is needed in both directions.
+        between.load_rate = middle_rate = _spread(factor.active, factor.solve(unit), len(residual))
+        if not _step_stays_stable(path, bound, between, middle_rate, -reach):
             return None
         if not end.negative:
-            if not _stays_stable(between, middle_rate, reach):
+            if not _step_stays_stable(path, bound, between, middle_rate, reach):
                 return None
-            if not _stays_stable(end, path.tangent_rate(end, end_rate), -reach):
+            if not _step_stays_stable(path, bound, end, end_rate, -reach):
                 return None
     return segment, between
+
+
+def _step_from(
+    path: _LoadPath,
+    state: _PathState,
+    rate: np.ndarray,
+    guess: np.ndarray,
+    load: float,
+    direction: np.ndarray | None,
+    length: float,
+) -> tuple[_Segment, bool] | None:
+    """Solve for the next state and check the step; None when it is not accepted.
+
+    Returned with the step is whether the stiffness is not positive definite
+    half-way.  A step that was taken before from the same state is not solved
+    again (:attr:`_LoadPath.known_steps`).  Kept are the vectors only, of steps
+    between stable states that do not change the symmetry of the deflection.
+    """
+
+    known, key, view = path.known_steps, None, getattr(path, "view", None)
+    if known is not None and state.near is None:
+        key = (view, path.reduced, state.y.tobytes(), state.load, guess.tobytes(), load, length)
+        key += (None if direction is None else direction.tobytes(),)
+        if key in known:
+            if known[key] is None:
+                return None
+            *end, end_rate, line = known[key]
+            return _Segment(state, _KnownState(path, *end), line, length, rate, end_rate), False
+    found = path.solve(guess, load, direction)
+    end = None if found is None else path.state(*found)
+    checked = None
+    if end is not None and (direction is None or end.negative <= 1):
+        checked = _checked_segment(path, state, rate, end, direction, length)
+    if key is not None and path.view is view:
+        if checked is None:
+            known[key] = None
+        elif not state.negative and not end.negative and not checked[1].negative:
+            end_rate = path.rate(end, None)
+            if end_rate is not None:
+                kept = (end.y, end.load, end.load_gradient, end_rate, checked[0].end_rate, checked[0].direction)
+                for value in (kept[0], *kept[2:]):
+                    value.setflags(write=False)
+                known[key] = kept
+    return None if checked is None else (checked[0], bool(checked[1].negative))
 
 
 def path_weight(path: _LoadPath, state: _PathState) -> float:
@@ -7836,11 +8577,8 @@ def _followed_load_path(
             if barrier - target < 1.0e-6 * barrier:
                 target = barrier
             length = target - state.load
-            found = None if rate is None else path.solve(state.y + length * rate[:-1], target)
-            if found is not None:
-                checked = _checked_segment(
-                    path, state, rate, path.state(*found), None, length
-                )
+            if rate is not None:
+                checked = _step_from(path, state, rate, state.y + length * rate[:-1], target, None, length)
                 segment = None if checked is None else checked[0]
             if segment is None:
                 result.rejected += 1
@@ -7865,20 +8603,15 @@ def _followed_load_path(
             unit = rate / speed
             direction = metric * unit
             guess = np.append(state.y, state.load) + arc * unit
-            found = path.solve(guess[:-1], float(guess[-1]), direction)
-            checked = None
-            if found is not None:
-                end = path.state(*found)
-                if end.negative <= 1:
-                    checked = _checked_segment(path, state, unit, end, direction, arc)
+            checked = _step_from(path, state, unit, guess[:-1], float(guess[-1]), direction, arc)
             if checked is None:
                 result.rejected += 1
                 arc *= 0.5
                 continue
-            segment, between = checked
+            segment, soft_middle = checked
             shorter = 0.5 * arc
             top = segment.load_maximum()
-            if top is not None or segment.end.negative or between.negative:
+            if top is not None or segment.end.negative or soft_middle:
                 outcome = _critical_point(path, segment, top)
                 if outcome is None:
                     result.rejected += 1
@@ -8084,7 +8817,7 @@ def _stable_branch(
     v = vectors[:, 0]
     primary = -vectors[:, 1:] @ ((vectors[:, 1:].T @ critical.load_gradient) / values[1:])
     along = float(v @ critical.load_gradient)
-    fall = float(v @ path.tangent_rate(critical, np.append(primary, 1.0)) @ v)
+    fall = float(v @ np.asarray(path.tangent_rate(critical, np.append(primary, 1.0))) @ v)
     if not fall < 0.0:
         return None
     shape = v * path.size
@@ -8728,6 +9461,17 @@ def _with_edge_bar(
     order (0, 0), with a uniform longitudinal stress.
     """
 
+    bars = field.views.setdefault("edge bars", OrderedDict())
+    key = (length, plate_area, bar_area)
+    known = _remembered(bars, key, _MEMBRANE_FIELD_CACHE_SIZE, lambda: _build_edge_bar(field, modes, *key))
+    return replace(known, recent=[])
+
+
+def _build_edge_bar(
+    field: MembraneField, modes: Sequence[RitzMode], length: float, plate_area: float, bar_area: float
+) -> MembraneField:
+    """See :func:`_with_edge_bar`."""
+
     harmonics, count, _ = field.coupling_shape
     shortening = np.asarray([0.125 * mode.kx**2 for mode in modes])
     rows = np.arange(count)
@@ -8753,6 +9497,9 @@ def _with_edge_bar(
         coupling_shape=(harmonics + 1, count, count),
         coupling_rows=sparse.vstack([field.coupling_rows, coupling]).tocsr(),
         coupling_flat_transposed=sparse.hstack([field.coupling_flat_transposed, column]).tocsr(),
+        harmonic_classes=np.append(field.harmonic_classes, 0),
+        views={},
+        recent=[],
     )
 
 
@@ -9805,18 +10552,28 @@ def _plate_section_ratio(
     sigma_y = load_factor * first_y + second[1]
     tau = load_factor * panel.shear_stress + second[2]
     kx, ky = (np.asarray([getattr(mode, name) for mode in modes]) for name in ("kx", "ky"))
-    x = np.outer(field.grid_x_fractions * panel.length, kx)
-    y = np.outer(field.grid_y_fractions * panel.width, ky)
-    waves = np.sin(x) * np.sin(y)
+    m, n = (np.asarray([getattr(mode, name) for mode in modes]) for name in ("m", "n"))
+    # Sums over the modes at the stations, first over the waves along x and then along y.
+    stations = field.y_shapes[0].shape[0]
+    x_phase = math.pi * np.outer(field.grid_x_fractions[::stations], np.arange(int(m.max()) + 1))
+    y_phase = math.pi * np.outer(field.grid_y_fractions[:stations], np.arange(int(n.max()) + 1))
+
+    def summed(x_shapes: np.ndarray, values: np.ndarray, y_shapes: np.ndarray) -> np.ndarray:
+        table = np.zeros((x_shapes.shape[1], y_shapes.shape[1]))
+        np.add.at(table, (m, n), values)
+        return (x_shapes @ table @ y_shapes.T).ravel()
+
+    x_sines, y_sines = np.sin(x_phase), np.sin(y_phase)
     # Stress at the surface times 2 / 3: the moment over the one of the plastic section, times the yield stress.
     poisson = panel.poisson_ratio
     scale = panel.elastic_modulus * panel.plate_thickness / (3.0 * (1.0 - poisson**2))
-    across_x, across_y = waves @ (scale * added * kx**2), waves @ (scale * added * ky**2)
-    twist = (np.cos(x) * np.cos(y)) @ (-scale * added * kx * ky)
+    across_x = summed(x_sines, scale * added * kx**2, y_sines)
+    across_y = summed(x_sines, scale * added * ky**2, y_sines)
+    twist = summed(np.cos(x_phase), -scale * added * kx * ky, np.cos(y_phase))
     alone = sigma_x**2 - sigma_x * sigma_y + sigma_y**2 + 3.0 * tau**2
 
-    def largest(share: float) -> tuple[float, float]:
-        """Return the largest left side of the condition, times ``fy^2``, for ``n = share`` and its slope by ``n``."""
+    def squares(share: float) -> tuple[np.ndarray, ...]:
+        """Return the left side of the condition at the stations, times ``fy^2``, for ``n = share``, and its terms."""
 
         bending_x, bending_y = across_x + share * across_y, across_y + share * across_x
         torsion = (1.0 - share) * twist
@@ -9831,6 +10588,12 @@ def _plate_section_ratio(
             + bending_x**2 - bending_x * bending_y + bending_y**2 + 3.0 * torsion**2
             + np.abs(both) / math.sqrt(3.0)
         )
+        return square, bending_x, bending_y, torsion, both
+
+    def largest(share: float) -> tuple[float, float]:
+        """Return the largest left side of the condition, times ``fy^2``, for ``n = share`` and its slope by ``n``."""
+
+        square, bending_x, bending_y, torsion, both = squares(share)
         at = np.unravel_index(int(np.argmax(square)), square.shape)
         x_, y_, mx, my, mxy = (values[at] for values in (across_x, across_y, bending_x, bending_y, torsion))
         nx, ny, nxy = (np.broadcast_to(values, square.shape)[at] for values in (sigma_x, sigma_y, tau))
@@ -9844,6 +10607,14 @@ def _plate_section_ratio(
     # that of a state in equilibrium.
     least, slope = largest(poisson)
     low, high = (0.0, poisson) if slope > 0.0 else (poisson, 1.0)
+    # The left side is convex in n at every station too.  The largest one is nowhere in the range below its tangent
+    # here, so a station that stays below that at both ends of the range is never the largest and is left out (with
+    # a margin for round-off).  One that is not a number stays.
+    floor = min(least + slope * (low - poisson), least + slope * (high - poisson))
+    kept = ~(np.maximum(squares(low)[0], squares(high)[0]) < floor * (1.0 - 1.0e-9))
+    sigma_x, sigma_y, tau, alone, across_x, across_y, twist = (
+        values[kept] for values in (sigma_x, sigma_y, tau, alone, across_x, across_y, twist)
+    )
     for _ in range(MOMENT_SHARE_STEPS):
         if not least >= 0.0 or high - low <= 0.0:
             break
@@ -10863,9 +11634,13 @@ def solve_s3_panel(panel: S3PanelInput, config: S3SolverConfig | None = None) ->
     sniped = panel.stiffener_boundary == "Sniped"
     # The convergence check compares complete results, with the limit of the plate.
     path_config = replace(config, check_mode_convergence=False) if sniped and config.check_mode_convergence else config
-    result = _governing_imperfection(
-        lambda imperfection, stop: _solve_s3_path(panel, path_config, shared, imperfection, stop), shared
-    )
+    try:
+        result = _governing_imperfection(
+            lambda imperfection, stop: _solve_s3_path(panel, path_config, shared, imperfection, stop), shared
+        )
+    except _NoEnergyFactor:
+        refused = _invalid_result("non-convergence", {"stage": "membrane-energy"})
+        return _attach_reliability(refused, panel, config, "S3", solve_s3_panel, [])
     return _with_sniped_plate_limit(result, panel, config, shared) if sniped and result.valid else result
 
 
@@ -11546,9 +12321,13 @@ def solve_u3_panel(panel: U3PanelInput, config: S3SolverConfig | None = None) ->
 
     config = config or S3SolverConfig()
     shared: dict[str, Any] = {}
-    return _governing_imperfection(
-        lambda imperfection, stop: _solve_u3_path(panel, config, shared, imperfection, stop), shared
-    )
+    try:
+        return _governing_imperfection(
+            lambda imperfection, stop: _solve_u3_path(panel, config, shared, imperfection, stop), shared
+        )
+    except _NoEnergyFactor:
+        refused = _invalid_u3_result("non-convergence", {"stage": "membrane-energy"})
+        return _attach_reliability(refused, panel, config, "U3", solve_u3_panel, [])
 
 
 def _solve_u3_path(
