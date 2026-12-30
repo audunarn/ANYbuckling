@@ -871,7 +871,7 @@ def check_against_follower(panel, disturbance=1e-5, steps=(250,), **config):
             if isinstance(panel, S.U3PanelInput):
                 solver = S.S3SolverConfig(**config)
                 field = S._plate_membrane_field(panel, S.build_u3_ritz_modes(panel, solver, energy.q0), solver, None)
-                points = field.grid_x_fractions, field.grid_y_fractions
+                points = np.unique(field.grid_x_fractions), np.unique(field.grid_y_fractions)
                 yields = [reference_path.yield_load_through_changes_of_form(energy, panel, 1.02 * capacity, count, points)
                           for count in steps]
                 assert min((load for load in yields if load), default=math.inf) == pytest.approx(capacity, rel=1e-3), panel
