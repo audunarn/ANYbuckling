@@ -11,6 +11,7 @@ from .panels import (_LEAST, PLATE_YIELD, SEMI_ANALYTICAL, SEMI_ANALYTICAL_EDITI
                      _refused as _refused_by)
 from .semianalytical import (S3PanelInput, S3SolverConfig, U3PanelInput, solve_s3_panel, solve_u3_panel, validate_s3_input,
                              validate_u3_input)
+from .semianalytical.solver import _design_tripping_usage
 
 #: The names of the ways that a panel fails, from the solver's collapse_state.
 STATES = {
@@ -23,6 +24,7 @@ STATES = {
     'sniped-plate': 'Plate where the stiffener ends',
 }
 PRESSURE_ALONE = 'Panel: pressure alone'
+TRIPPING = 'Stiffener: tripping under pressure'
 
 _KINDS = {'T': 'T-bar', 'L': 'Angle', 'L-bulb': 'L-bulb', 'FB': 'Flatbar'}
 _CONFIG = S3SolverConfig(include_solver_diagnostics=False)
@@ -50,6 +52,8 @@ _UNSAFE = ('stiffened-panel-wider-than-long', 'pressure-above-plastic-capacity-o
 
 #: A panel that passes with a higher usage factor is also solved between the ends of what varies: the result of the solver jumps.
 _CLOSE = 0.9
+_JUMPS = ('the panel passes with little to spare: the result of the semi-analytical method jumps with the stresses (12 % has been seen), so '
+          'that slightly other stresses, or a place inside the panel that was not calculated, can give a usage factor above 1')
 
 
 class _NoResult(Exception):
@@ -97,7 +101,7 @@ def _not_covered(reason):
 
 
 def _shifts(half, between):
-    return ((half, 0.0, -half) if between else (half, -half)) if half else (0.0,)
+    return ((half, half / 2, 0.0, -half / 2, -half) if between else (half, -half)) if half else (0.0,)
 
 
 def _ends(value, own, other, between):
@@ -117,15 +121,15 @@ def _loads(load, along, item, between=False):
         x_pairs = [(x[0] + shift,) * 2 for shift in _shifts((abs(x[1]) + abs(x[2])) / 2, between)]
     pressures = [(pressure, side) for side, highest, lowest in _pressures(load, item is None or item.face == 'front')
                  for pressure in dict.fromkeys((highest, lowest))]
-    made = []
+    y_pairs, made = _ends(y, own, other, between), []
     for x_pair in x_pairs:
-        for y_pair in _ends(y, own, other, between):
-            if not any(abs(value) >= _LEAST for value in (*x_pair, *y_pair, most)):
-                # No stress here that could be increased; with a very small compression the pressure is still checked.
-                x_pair, y_pair = (_LEAST * 1e3,) * 2, (0.0, 0.0)
+        for y_pair in y_pairs:
+            # Without a stress that could be increased, a very small compression lets the pressure still be checked.
+            stressed = any(abs(value) >= _LEAST for value in (*x_pair, *y_pair, most))
+            x, y = (x_pair, y_pair) if stressed else ((_LEAST * 1e3,) * 2, (0.0, 0.0))
             # Seen in a mirror, the shear has the other sign. The panel is then the same one, unless both stresses vary from edge to edge.
-            shears = (most, -most) if most and x_pair[0] != x_pair[1] and y_pair[0] != y_pair[1] else (most,)
-            made += [(x_pair, y_pair, shear, *acting) for shear in shears for acting in pressures]
+            shears = (most, -most) if most and x[0] != x[1] and y[0] != y[1] else (most,)
+            made += [(x, y, shear, *acting) for shear in shears for acting in pressures]
     return made
 
 
@@ -149,6 +153,8 @@ def _solve(solver_input):
 def _usage_factor(solver_input, gamma_M, solved):
     '''
     As FlatStru: the usage factor times gamma_M; with pressure, which is held fixed, also that with the yield stress divided by gamma_M.
+    A lower yield stress does not make a stiffener trip earlier: as for ANYstructure, its tripping is checked with gamma_M times the pressure.
+    The solver compares that usage factor with 1 / gamma_M too.
 
     solved keeps every solve of the panel.
     '''
@@ -163,6 +169,13 @@ def _usage_factor(solver_input, gamma_M, solved):
             solved[case] = _solve(case)
         uf, name, doubts = solved[case]
         found.append((uf * factor, name, doubts))
+    if len(cases) > 1 and isinstance(solver_input, S3PanelInput):
+        tripping = solver_input, gamma_M
+        if tripping not in solved:
+            solved[tripping] = float(_design_tripping_usage(solver_input, _CONFIG, 1 / gamma_M))
+        if not solved[tripping] >= 0:                           # also NaN
+            raise _NoResult('no valid number')
+        found.append((solved[tripping] * gamma_M, TRIPPING, ()))
     uf, name, _doubts = max(found, key=lambda one: one[0])
     return uf, name, [doubt for _uf, _name, doubts in found for doubt in doubts]
 
@@ -198,7 +211,7 @@ def check(panel, load, gamma_M, about, solved):
                     if value > uf:
                         uf, governing = value, name
                         inputs = dict(sigma_x1=x[0], sigma_x2=x[1], sigma_y1=y[0], sigma_y2=y[1], tau_xy=shear, pressure=pressure,
-                                      pressure_side=side if pressure else '', stiffener=item, stiffener_support=support,
+                                      pressure_side=side if pressure and item is not None else '', stiffener=item, stiffener_support=support,
                                       span=panel.length if along else panel.width, spacing=spacing)
     unsafe = [doubt for doubt in doubts if doubt.split(':')[0] in _UNSAFE]
     if uf <= 1.0 and unsafe:
@@ -209,5 +222,7 @@ def check(panel, load, gamma_M, about, solved):
         readings['stresses at a stiffener that ends'] = 'as applied'
     warnings = ('low confidence in the semi-analytical result: '
                 + '; '.join(dict.fromkeys(_in_words(doubt, _DOUBTS) for doubt in doubts)),) if doubts else ()
+    if _CLOSE < uf <= 1.0:
+        warnings += (_JUMPS,)
     return PanelCheck('calculated', uf, governing, kept, inputs=inputs, readings=readings, warnings=warnings,
                       edition=SEMI_ANALYTICAL_EDITION, method=SEMI_ANALYTICAL, **about)

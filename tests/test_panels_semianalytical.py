@@ -102,16 +102,40 @@ def test_every_end_of_a_varying_load_is_solved(solves, along, load):
     assert {round(case.yield_stress_plate, 6) for case in solves.inputs} == {355, round(355 / 1.15, 6)}
 
 
-@pytest.mark.parametrize('uf, places', [(0.5, 4), (0.85, 9), (0.95, 4)])
+@pytest.mark.parametrize('uf, places', [(0.5, 4), (0.85, 25), (0.95, 4)])
 def test_a_panel_that_just_passes_is_solved_between_the_ends_too(solves, uf, places):
     '''The result of the solver jumps: 7 % higher inside a panel than at its ends has been seen. gamma_M is in the usage factor.'''
     solves.answer = lambda case: uf
-    result = check(panel(), PanelLoad((80e6, 20e6, 10e6), (10e6, 6e6, 4e6), 5e6))
+    load = PanelLoad((80e6, 20e6, 10e6), (10e6, 6e6, 4e6), 5e6)
+    result = check(panel(), load)
     assert len(solves.inputs) == places and result.passed == (uf < 0.9)
-    if places == 9:
-        solves.answer = lambda case: 0.9 if case.axial_stress == 80 and case.transverse_stress_1 == 7 else 0.85
-        result = check(panel(), PanelLoad((80e6, 20e6, 10e6), (10e6, 6e6, 4e6), 5e6))
-        assert result.uf == 0.9 * 1.15 and result.inputs['sigma_x1'] == 80e6 and not result.passed
+    assert any('little to spare' in text for text in result.warnings) == (uf == 0.85)
+    if places == 25:
+        solves.answer = lambda case: 0.9 if case.axial_stress == 80 and case.transverse_stress_1 == 6 else 0.85
+        result = check(panel(), load)
+        assert result.uf == 0.9 * 1.15 and result.inputs['sigma_x1'] == 80e6 and not result.passed and not result.warnings
+
+
+def test_a_place_inside_that_fails_is_found():
+    made = Panel(1.4, 0.7, 0.007, ('girder', 'girder'), ('plate', 'plate'), 210e9, 0.3, 355e6)
+    result = check(made, PanelLoad(127e6, (18.14e6, 0, 36.28e6), 27.21e6))
+    assert result.uf == pytest.approx(1.022491, abs=1e-5) and not result.passed
+
+
+@pytest.mark.parametrize('gamma_M, axial, uf', [(1.15, 112.86e6, 1.006027), (1.5, 75.56e6, 1.006000)])
+def test_tripping_with_the_pressure_times_gamma_M_counts(gamma_M, axial, uf):
+    '''A lower yield stress does not make the stiffener trip earlier, so that the check with fy / gamma_M is not enough.'''
+    made = Panel(3.0, 0.6, 0.018, ('girder', 'girder'), (stiffener(StiffenerSection('FB', 0.300, 0.008), 0.6),) * 2, 210e9, 0.3, 690e6)
+    result = check(made, PanelLoad(axial, pressure=50e3), gamma_M=gamma_M)
+    assert result.uf == pytest.approx(uf, abs=1e-5) and not result.passed and result.governing == route.TRIPPING
+
+
+def test_a_very_small_compression_stays_where_it_was_needed(solves):
+    solves.answer = lambda case: 0.8 if case.transverse_stress_1 < 0 else 0.1
+    made = Panel(0.7, 0.7, 0.009, ('girder', 'girder'), ('plate', 'plate'), 210e9, 0.3, 355e6)
+    result = check(made, PanelLoad(sigma_y=(-50e6, 0, 100e6), pressure=-20e3))
+    assert result.inputs['sigma_y1'] == -100e6 and result.inputs['sigma_x1'] == result.inputs['sigma_x2'] == 0
+    assert result.inputs['pressure_side'] == ''
 
 
 def test_the_highest_solve_governs_and_is_reported(solves):

@@ -59,8 +59,10 @@ Rules for the semi-analytical method (S3/U3, ultimate capacity):
   where the pressure varies, the highest and the lowest value are both solved, in every combination. The shear counts with its highest
   value, and with both signs in a plate without stiffeners where both stresses vary from edge to edge.
 * The result of the solver jumps with the stresses, so that a place inside the panel can have a usage factor a few per cent higher than
-  the ends. A panel that passes with a usage factor above 0.9 is therefore also solved in the middle between the ends.
+  the ends. A panel that passes with a usage factor above 0.9 is therefore also solved at the quarters between the ends of its stresses
+  (not of its pressure). This does not find every jump: the result has a warning.
 * The usage factor is that of FlatStru: the higher of the usage factor times gamma_M and, with pressure, that with fy / gamma_M.
+  Added to that, as for ANYstructure: tripping of the stiffener with gamma_M times the pressure.
 * The plate between the stiffeners under pressure is not in the method: clause 5 of DNV-RP-C201 is checked beside it, as FlatStru does.
 * If the pressure alone is too much, the usage factor is infinite.
 * Low confidence of the solver gives a warning. Where it says that the result can be far on the unsafe side, a panel that would pass is

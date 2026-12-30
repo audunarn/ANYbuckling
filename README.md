@@ -179,6 +179,8 @@ method. What it does not cover is refused: the other method is never used instea
 - The plate between the stiffeners under pressure is checked with clause 5 beside it.
 - Low confidence of the solver gives a warning. Where the solver says that it can
   be far on the unsafe side, a panel that would pass is refused.
+- Its result jumps with the stresses (12 % has been seen). A panel that passes with
+  a usage factor above 0.9 is calculated at more places inside, and has a warning.
 - One load can take from less than a second to minutes.
 
 ### Cylinder (DNV-RP-C202)
