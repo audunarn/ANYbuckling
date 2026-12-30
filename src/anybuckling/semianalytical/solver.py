@@ -7243,26 +7243,26 @@ def _solve_equilibrium_amplitudes_python(
             float(np.max(np.abs(linear_response))),
             float(np.max(np.abs(nonlinear_response))),
         )
+        if membrane is not None:
+            tangent = _Blocks(view.groups, [a + b for a, b in zip(linear_blocks, tangents)])
         if float(np.max(np.abs(residual))) <= config.newton_tolerance * scale:
             if membrane is not None:
-                tangent = _Blocks(view.groups, [a + b for a, b in zip(linear_blocks, tangents)])
                 runtime.converged_state[:] = [q, load_factor, tangent]
             return q.tolist(), True, iteration
 
-        active: Any = slice(None)
-        if membrane is not None:
-            # The modes of the other groups have no force: they stay zero.
-            active = view.active
-            tangent = linear_blocks[0] + tangents[0]
-        else:
+        if membrane is None:
             tangent = tangent_linear.copy()
             tangent.flat[::diagonal_stride] = (
                 tangent_linear_diagonal + 3.0 * nonlinear * q * q
             )
+        # The modes of the other groups have no force: they stay zero.
+        active, block = _active_block(tangent)
         try:
-            step = np.linalg.solve(tangent, -residual[active])
+            _check_other_blocks(tangent)
+            step = np.linalg.solve(block, -residual[active])
         except np.linalg.LinAlgError:
-            step = np.linalg.lstsq(tangent, -residual[active], rcond=None)[0]
+            # Of the whole matrix: what counts as zero depends on its largest singular value.
+            step = np.linalg.lstsq(np.asarray(tangent), -residual, rcond=None)[0][active]
         delta = np.zeros(len(q))
         delta[active] = step
         delta = _limit_newton_delta(q, delta, runtime)

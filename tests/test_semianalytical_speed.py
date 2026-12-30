@@ -381,6 +381,20 @@ def test_every_solution_looks_at_the_modes_that_it_leaves_out():
         assert path.solve(np.array([1e-3, 0.0]), 1.0, direction) is None
 
 
+@pytest.mark.parametrize('length, converged, iterations, first', [(600.0 * math.sqrt(2.0), False, 40, 0.0),
+                                                                  (1200.0, True, 5, None)])
+def test_equilibrium_at_a_load_where_another_mode_has_no_stiffness(length, converged, iterations, first):
+    '''Review 4.4: least squares with the whole matrix then. Numbers from before this change.'''
+    panel = S.U3PanelInput(length, 600.0, 9.0, 355.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.01, 'Integrated')
+    config = S.S3SolverConfig(auto_mode_count=False, longitudinal_modes=(1, 2), transverse_modes=(1, 2))
+    modes = S.build_u3_ritz_modes(panel, config, ())
+    mode = next(mode for mode in modes if (mode.m, mode.n) == (2, 1))
+    load = mode.linear_stiffness / mode.geometric_stiffness
+    found = S.solve_equilibrium_amplitudes(panel, modes, load, [0.0] * 4, config)
+    assert found[1:] == (converged, iterations)
+    assert first is None or found[0][0] == pytest.approx(first, abs=1e-9)
+
+
 def test_the_bound_of_one_problem_is_not_that_of_another_thread(monkeypatch):
     '''Review 1.2: another path puts its own values into the shared view right after the comparison.'''
     run, _ = runtime(PANELS['slender'])
