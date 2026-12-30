@@ -7,7 +7,7 @@ what varies over the panel is solved, and the highest usage factor counts. See t
 import math
 from dataclasses import replace
 
-from .panels import (_LEAST, PLATE_YIELD, SEMI_ANALYTICAL, SEMI_ANALYTICAL_EDITION, EdgeStiffener, PanelCheck, Refusal, _models, _pressures,
+from .panels import (_LEAST, PLATE_YIELD, SEMI_ANALYTICAL, SEMI_ANALYTICAL_EDITION, PanelCheck, Refusal, _models, _pressures,
                      _refused as _refused_by)
 from .semianalytical import (S3PanelInput, S3SolverConfig, U3PanelInput, solve_s3_panel, solve_u3_panel, validate_s3_input,
                              validate_u3_input)
@@ -75,7 +75,8 @@ def _in_words(reason, words):
 
 
 def _rounded(**values):
-    return {name: float(f'{value:.12g}') if isinstance(value, float) else value for name, value in values.items()}
+    # Poisson's ratio has no round-off of its own, and has a limit that it could be rounded to.
+    return {name: float(f'{value:.12g}') if isinstance(value, float) and name != 'poisson_ratio' else value for name, value in values.items()}
 
 
 def _solver_input(panel, item, along, support, spacing, x, y, shear, pressure, side):
@@ -176,13 +177,13 @@ def _solve(solver_input):
     raise _NoResult(solved.invalid_reason or 'no reason given')
 
 
-def _usage_factor(solver_input, gamma_M, solved):
+def _usage_factors(solver_input, gamma_M, solved):
     '''
     As FlatStru: the usage factor times gamma_M; with pressure, which is held fixed, also that with the yield stress divided by gamma_M.
     A lower yield stress does not make a stiffener trip earlier: as for ANYstructure, its tripping is checked with gamma_M times the pressure.
     The solver compares that usage factor with 1 / gamma_M too.
 
-    solved keeps every solve of the panel.
+    Returns (usage factor, name of the failure, doubts) of each. solved keeps every solve of the panel.
     '''
     cases = [(gamma_M, solver_input)]
     if solver_input.pressure > 0 and gamma_M != 1:
@@ -202,8 +203,7 @@ def _usage_factor(solver_input, gamma_M, solved):
         if not solved[tripping] >= 0:                           # also NaN
             raise _NoResult('no valid number')
         found.append((solved[tripping] * gamma_M, TRIPPING, ()))
-    uf, name, _doubts = max(found, key=lambda one: one[0])
-    return uf, name, [doubt for _uf, _name, doubts in found for doubt in doubts]
+    return found
 
 
 def _side(item, support, side):
@@ -219,24 +219,27 @@ def _plate_pressure(made, x, y, shear, pressure):
 
 
 def check(panel, load, gamma_M, about, solved):
-    kept, governing, uf, inputs, doubts = {}, '', -1.0, {}, {}
+    kept, governing, uf, inputs, doubts, ends = {}, '', -1.0, {}, {}, False
     load = _without_round_off(load)
     for between in (False, True):
         if between and not _CLOSE < uf <= 1.0:
             break
         for made, item, along, support, spacing, _use in _models(panel, gamma_M, '1.0'):
+            ends = ends or support == 'Sniped'
             for x, y, shear, pressure, side in _loads(load, along, item, between):
                 solver_input = _solver_input(panel, item, along, support, spacing, x, y, shear, pressure, side)
                 try:
-                    value, name, own = _usage_factor(solver_input, gamma_M, solved)
+                    found = _usage_factors(solver_input, gamma_M, solved)
                     plate = _plate_pressure(made, x, y, shear, pressure)
                 except _NoResult as error:
                     refusal = _not_covered(str(error))
                     return _refused('no-result' if str(error) in _FAILED else refusal.code, refusal.text, about)
                 except (ArithmeticError, ValueError) as error:
                     return _refused('no-result', f'the semi-analytical method gives no result for this load: {error}', about)
-                doubts.update(dict.fromkeys(own))
-                for name, value in ((name, value), *(((PLATE_YIELD, plate),) if pressure > 0 else ())):
+                if pressure > 0:
+                    found.append((plate, PLATE_YIELD, ()))
+                for value, name, own in found:
+                    doubts.update(dict.fromkeys(own))
                     if not value >= 0:                      # also NaN
                         return _refused('no-valid-number', f"the check '{name}' gave no valid number", about)
                     kept[name] = max(value, kept.get(name, 0.0))
@@ -250,7 +253,7 @@ def check(panel, load, gamma_M, about, solved):
         return _refused('semi-analytical-not-safe-here', 'the semi-analytical method can be far on the unsafe side here: '
                         + '; '.join(_in_words(doubt, _DOUBTS) for doubt in unsafe), about)
     readings = {'gamma_M': gamma_M, 'acceptance': 'ultimate capacity'}
-    if any(isinstance(edge, EdgeStiffener) for edge in panel.ends + panel.sides):
+    if ends:
         readings['stresses at a stiffener that ends'] = 'as applied'
     warnings = ('low confidence in the semi-analytical result: '
                 + '; '.join(dict.fromkeys(_in_words(doubt, _DOUBTS) for doubt in doubts)),) if doubts else ()

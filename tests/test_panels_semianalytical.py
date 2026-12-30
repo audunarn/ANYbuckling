@@ -207,6 +207,26 @@ def test_a_pressure_below_the_least_one_is_none(solves):
     assert {case.pressure for case in solves.inputs} == {0}
 
 
+def test_poisson_s_ratio_is_not_rounded(solves):
+    made = Panel(3, 0.7, 0.012, ('girder', 'girder'), ('girder', 'girder'), 210e9, 0.4999999999999, 355e6)
+    assert check(made).status == 'calculated' and solves.inputs[-1].poisson_ratio == 0.4999999999999
+
+
+def test_every_way_of_failure_that_was_found_is_in_the_checks(solves, monkeypatch):
+    '''Also those of a load for which another one gives a higher usage factor.'''
+    monkeypatch.setattr(route, '_design_tripping_usage', lambda *_: 0.9 / 1.15)
+    solves.answer = lambda case: dict(ultimate_usage_factor=0.5 if case.yield_stress_plate == 355 else 0.6, diagnostics={
+        'collapse_state': 'global-stability-loss' if case.yield_stress_plate == 355 else 'major-yield'})
+    result = check(panel(), PanelLoad(80e6, pressure=20e3))
+    assert {result.checks[route.STATES[state]] for state in ('global-stability-loss', 'major-yield')} == {0.5 * 1.15, 0.6}
+    assert result.governing == route.TRIPPING and result.uf == result.checks[route.TRIPPING] == pytest.approx(0.9)
+
+
+@pytest.mark.parametrize('sides, ends', [(None, False), ((stiffener(continues=ENDS),) * 2, True), (('plate', 'plate'), False)])
+def test_the_reading_for_a_stiffener_that_ends_is_there_only_if_one_ends(solves, sides, ends):
+    assert ('stresses at a stiffener that ends' in check(panel(sides=sides)).readings) == ends
+
+
 def test_a_small_real_variation_is_still_solved(solves):
     check(panel(), PanelLoad((80e6, 1.0, 0), 10e6, 5e6))
     assert {case.axial_stress for case in solves.inputs} == {80 + 0.5e-6, 80 - 0.5e-6}
