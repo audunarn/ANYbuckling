@@ -3941,17 +3941,31 @@ def _assign_family_imperfections(
 # used.  Between them its share in a mixed shape falls linearly from 1 to 0,
 # so that the usage factor does not jump when r crosses a limit.  Both values
 # are choices, not results of a derivation.  Two causes of a jump remain.  A
-# limit point counts as capacity, and one can appear at a small change of any
+# limit point can appear at a small change of any
 # input.  And where two modes of equal parity tie (half-waves m and m + 2 in
 # long plates), a very small shear stress turns them into their sum and
 # difference.
-# The usage factor is the highest one over the extreme shapes only, not over
+# Plates without stiffeners also use shapes between the extreme ones
+# (``SHARES_BETWEEN``), and their load path goes on in another buckled form
+# after a limit point (``NEXT_FORM_LOAD_STEP``).  For stiffened panels a
+# limit point counts as capacity and the usage factor is the highest one over the extreme shapes only, not over
 # all permitted shapes: one between them can be much worse in long plates.
-# Example: a / b = sqrt(48), b / t = 80, sigma_x = 180, fy = 355: 0.979 for the
-# extreme shapes of 6, 7 and 8 half-waves, 1.514 (a limit point) for a mixture
-# of 58 % of the shape with 6 and 42 % of the one with 8.
+# Example of a limit point in a plate: a / b = sqrt(48), b / t = 80, sigma_x = 180,
+# fy = 355, a mixture of 58 % of the shape with 6 half-waves and 42 % of the
+# one with 8: 1.48 at the limit point, 0.94 on the path that goes on, and
+# 0.98 for the extreme shapes of 6, 7 and 8 half-waves.
 CRITICAL_MODE_MARGIN = 0.01
 CRITICAL_MODE_END = 1.05
+# Shares of two critical modes between the extreme mixtures, for plates without
+# stiffeners.  A path can change its buckled form within a small change of the
+# shares or the stresses, and the worst shape is then not an extreme one: the
+# usage factor jumped by 12 % in a plate of 3145 x 646 x 10.3 mm.
+SHARES_BETWEEN = (0.25, 0.5, 0.75)
+# A plate without stiffeners can have more than one stable buckled form.  With
+# a shape between them the path can lose its stability far below yield, and the
+# plate goes over into another form: this is no failure unless that form
+# yields.  The path continues there, at a load higher by this part.
+NEXT_FORM_LOAD_STEP = 1.0e-3
 # The critical mode gives the shape of the plate imperfection up to an elastic
 # factor of this many times the yield factor.  At higher factors buckling is
 # irrelevant (at yield it enlarges the imperfection by about 1 %) and the
@@ -3979,8 +3993,12 @@ def _plate_imperfection_shapes(
     modes: Sequence[RitzMode],
     family: str,
     amplitude: float,
+    between: Sequence[float] = (),
 ) -> list[np.ndarray]:
     """Return the plate imperfections to be solved, one entry per mode, the critical one first.
+
+    With shares ``between`` the mixtures of two critical modes with these
+    shares follow the extreme ones, as far as they are permitted.
 
     DNV-CG-0128 Sec.6: imperfections in the critical eigenmode, here scaled to
     the tolerance amplitude at the largest deflection.  Without shear a mode
@@ -4043,7 +4061,8 @@ def _plate_imperfection_shapes(
                 deflection = _deflection_grid(shape, m, n, 8)
                 shape = shape / float(deflection.flat[int(np.argmax(np.abs(deflection)))])
             selected.append((weight, shape))
-        mixtures = _mode_mixtures([weight for weight, _ in selected])
+        weights = [weight for weight, _ in selected]
+        mixtures = _mode_mixtures(weights) + _mixtures_between(weights, between)
         if any(len(terms) > 1 for terms in mixtures):
             grids = [_deflection_grid(shape, m, n, 32) for _, shape in selected]
             peaks = [float(np.abs(grid).max()) for grid in grids]
@@ -4138,6 +4157,22 @@ def _mode_mixtures(weights: Sequence[float]) -> list[tuple[tuple[int, float], ..
                         tuple((item, sign * value) for (item, value), sign in zip(shares, (*signs, 1.0)))
                     )
     return mixtures
+
+
+def _mixtures_between(weights: Sequence[float], shares: Sequence[float]) -> list[tuple[tuple[int, float], ...]]:
+    """Return the mixtures of two modes with the given shares that ``weights`` permit, as :func:`_mode_mixtures`.
+
+    Where a share reaches its limit the mixture is an extreme one, so that
+    none appears or vanishes by itself when the limits change.
+    """
+
+    return [
+        ((one, 1.0 - share), (other, sign * share))
+        for one, other in itertools.permutations(range(len(weights)), 2)
+        for share in shares
+        if share <= weights[other] and 1.0 - share <= weights[one]
+        for sign in (1.0, -1.0)
+    ]
 
 
 def _deflection_grid(shape: np.ndarray, m: np.ndarray, n: np.ndarray, points: int) -> np.ndarray:
@@ -7591,7 +7626,8 @@ def _is_positive_definite(matrix: np.ndarray | _Blocks) -> bool:
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Load path.  The equilibrium path is followed from the unloaded (pressure) state to the first of yield, limit point
-# (fold) and loss of stability at a bifurcation that is found.  Every step is checked at its two ends and half-way, see
+# (fold) and loss of stability at a bifurcation that is found.  The path of a plate without stiffeners goes on after
+# such a loss, in the next stable form, see :func:`_in_next_form`.  Every step is checked at its two ends and half-way, see
 # :func:`_checked_segment`; a pair of limit points close together between these points can still be passed unseen.
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -7613,8 +7649,9 @@ MEMBRANE_ROUND_OFF = 1.0e-15
 # Smallest arc length relative to the size of the state.
 PATH_MIN_ARC = 1.0e-7
 PATH_MAX_STEPS = 3000
-# Load paths whose steps are kept with a membrane field: a panel has up to 21 plate
-# imperfections, each with two yield stresses.  About 0.2 MB each for 300 modes.
+# Load paths whose steps are kept with a membrane field: a stiffened panel has up to 21 plate
+# imperfections, each with two yield stresses.  About 0.2 MB each for 300 modes.  A plate without
+# stiffeners can have more, and then some steps are taken again.
 KNOWN_PATHS = 48
 # A state counts as the bifurcation when its lowest eigenvalue is at most this part of that of the unloaded flat panel.
 CRITICAL_EIGENVALUE = 1.0e-5
@@ -8464,6 +8501,8 @@ class _PathResult:
     smallest: float | None = None
     largest: float | None = None
     stability: dict[str, Any] | None = None
+    # The loads at which the path went over into another buckled form.
+    changes: tuple[float, ...] = ()
 
 
 class _NotANumber(ArithmeticError):
@@ -8478,6 +8517,7 @@ def _follow_load_path(
     limit: float,
     reference: Mapping[str, Any],
     stop: float | None = None,
+    next_form: Any = None,
 ) -> _PathResult:
     """Follow the path from zero load to the first failure, see :func:`_followed_load_path`.
 
@@ -8495,7 +8535,7 @@ def _follow_load_path(
 
     if start_ratio >= 0.0:
         try:
-            return _followed_load_path(path, amplitudes, start_ratio, checked, limit, reference, stop)
+            return _followed_load_path(path, amplitudes, start_ratio, checked, limit, reference, stop, next_form)
         except (_NotANumber, np.linalg.LinAlgError):
             pass
     return _PathResult("non-convergence", 0.0, np.asarray(amplitudes, dtype=float))
@@ -8509,13 +8549,15 @@ def _followed_load_path(
     limit: float,
     reference: Mapping[str, Any],
     stop: float | None = None,
+    next_form: Any = None,
 ) -> _PathResult:
     """Follow the path from zero load to the first failure.
 
     ``yield_ratio(amplitudes, load)`` fails at ``limit``.  Steps are taken at
     constant load first and along the arc when such a step is not accepted
     (near a limit point or a change of the buckled shape).  Without failure
-    up to ``stop`` the kind is ``passed``.
+    up to ``stop`` the kind is ``passed``.  With ``next_form`` the path goes on
+    after a loss of stability, see :func:`_in_next_form`.
     """
 
     config = path.config
@@ -8655,6 +8697,16 @@ def _followed_load_path(
                         if located is not None:
                             return located
                         share = branch[0].load / critical.load - 1.0
+                    landing = None
+                    if branch is None and next_form is not None and not math.isfinite(share):
+                        branch = _in_next_form(path, critical, next_form)
+                        value = math.inf if branch is None else yield_ratio(path.amplitudes(branch[0]), branch[0].load)
+                        if value < limit:
+                            result.changes += (critical.load,)
+                        else:
+                            # No other form is found, or it yields at once: the plate has reached its capacity.
+                            landing = {"found": branch is not None, "yield_utilization": None if branch is None else value}
+                            branch = None
                     if branch is None:
                         result.kind, result.load = "stability", critical.load
                         if math.isfinite(share):
@@ -8662,10 +8714,14 @@ def _followed_load_path(
                             result.kind = "non-convergence"
                         result.amplitudes = path.amplitudes(critical)
                         result.stability = _stability_record(path, critical, state, kind)
+                        if landing is not None:
+                            result.stability["next_form"] = landing
                         return result
                     result.steps += 1
                     state, arc = branch
                     ratio = value
+                    if next_form is not None:
+                        result.load, result.amplitudes = state.load, path.amplitudes(state)
                     continue
             elif segment.end.load > barrier:
                 segment = _segment_to_load(path, segment, barrier)
@@ -8859,6 +8915,22 @@ def _stable_branch(
             continue
         return state, 2.0 * size
     return None
+
+
+def _in_next_form(path: _LoadPath, critical: _PathState, next_form: Any) -> tuple[_PathState, None] | None:
+    """Return the stable state that the plate takes just above the load at which it lost its stability, or None.
+
+    ``next_form(amplitudes, load)`` returns its amplitudes, or None.
+    """
+
+    load = critical.load * (1.0 + NEXT_FORM_LOAD_STEP)
+    amplitudes = next_form(path.amplitudes(critical), load)
+    if amplitudes is None:
+        return None
+    y = np.asarray(amplitudes, dtype=float) / path.size
+    equations = path.equations(y, load)
+    state = path.state(y, load, equations[1], equations[2])
+    return None if state.negative else (state, None)
 
 
 def _branch_guess(critical: _PathState, end: _PathState) -> Any:
@@ -12365,7 +12437,11 @@ def _solve_u3_path(
         bare = build_u3_ritz_modes(panel, config, ())
         shared["runtime"] = _build_ritz_runtime(panel, bare, config)
         shared["candidates"] = _plate_imperfection_shapes(
-            panel, bare, "plate", config.plate_imperfection_breadth_fraction * min(panel.length, panel.width)
+            panel,
+            bare,
+            "plate",
+            config.plate_imperfection_breadth_fraction * min(panel.length, panel.width),
+            SHARES_BETWEEN,
         )
         imperfection = shared["candidates"][0]
     runtime = _runtime_with_plate_imperfection(shared["runtime"], imperfection)
@@ -12442,6 +12518,10 @@ def _solve_u3_path(
     path_reference = _path_reference(panel, _optional_float(buckling_factor), config)
     elastic_buckling_usage = None if buckling_factor is None else 1.0 / max(buckling_factor, EPS)
 
+    def next_form(state: np.ndarray, load: float) -> list[float] | None:
+        found, stable, _ = _solve_stable_equilibrium(panel, modes, load, state.tolist(), config, runtime)
+        return found if stable else None
+
     followed = _follow_load_path(
         _LoadPath(runtime, config),
         amplitudes,
@@ -12450,6 +12530,7 @@ def _solve_u3_path(
         config.yield_utilization_limit,
         path_reference,
         stop,
+        next_form,
     )
     if followed.kind == "passed":
         return None
@@ -12531,6 +12612,7 @@ def _solve_u3_path(
         "panel_family": "U3",
         "collapse_state": collapse_state,
         "continuation_stability_loss": stability_loss,
+        "changes_of_buckled_form": list(followed.changes),
         "plate_imperfection": _imperfection_summary(modes, imperfection, shared["candidates"]),
         "capacity_factor": reported_ultimate_capacity_factor,
         "raw_capacity_factor": raw_ultimate_capacity_factor,
@@ -12557,6 +12639,7 @@ def _solve_u3_path(
         "panel_family": "U3",
         "collapse_state": collapse_state,
         "continuation_stability_loss": stability_loss,
+        "changes_of_buckled_form": list(followed.changes),
         "plate_imperfection": _imperfection_summary(modes, imperfection, shared["candidates"]),
         "capacity_factor": reported_ultimate_capacity_factor,
         "raw_capacity_factor": raw_ultimate_capacity_factor,

@@ -204,15 +204,21 @@ def test_b1_stress_peak_is_found_between_the_configured_grid_points(panel):
     # 1.126 for the critical mode, see the next test; mixed with the second one (ratio below 1.05) the independent
     # reference_path.plate_yield_load gives 1.172.
     (u3(4000, 800, 6.667, sx=115, tau=69), 1.172),
-    # The imperfection against the pressure governs.  It yields at 1.218 after a jump at a limit point, which the load
-    # steps of that solution passed; the independent path follower finds the limit point at 1 / 1.27970.
-    (u3(2400, 800, 6.667, sx=170, p=0.0197), 1.2797),
+    # The imperfection against the pressure governs.  It yields at 1.218 after a jump at a limit point, see the next test.
+    # Until 2026-12-30 the limit point counted as the capacity (1.2797); owner: a plate without stiffeners fails when it yields.
+    (u3(2400, 800, 6.667, sx=170, p=0.0197), 1.218),
     (u3(800, 800, 6.667, sx=110, sy=110), 1.069),
     (u3(2400, 800, 4, sx=140), 1.171),
     (u3(4000, 800, 5.333, sy=340), 9.033),
 ])
 def test_b3_slender_plate_first_yield_matches_the_reference_solution(panel, reference):
     assert S.solve_u3_panel(panel).ultimate_usage_factor == pytest.approx(reference, rel=0.03)
+
+
+def test_b3_limit_point_before_the_yield_of_the_reference_solution(monkeypatch):
+    '''The independent path follower finds it at 1 / 1.27970: the capacity if the plate did not go over into another form.'''
+    monkeypatch.setattr(S, '_in_next_form', lambda *_: None)
+    assert S.solve_u3_panel(u3(2400, 800, 6.667, sx=170, p=0.0197)).ultimate_usage_factor == pytest.approx(1.2797, rel=0.03)
 
 
 def test_b3_critical_mode_alone_matches_the_reference_solution():
@@ -840,25 +846,61 @@ def slender_panels(count, seed):
             yield s3(min(3 * b, r.uniform(1500, 3000)), b, t, stf, end='Sniped' if i % 3 == 1 else 'Cont', **load)
 
 
-def check_against_follower(panel, **config):
-    '''No capacity beyond the first singular point of the independent path, and no stability loss without one.'''
+def check_against_follower(panel, disturbance=1e-5, steps=(250,), **config):
+    '''
+    No capacity beyond the first singular point of the independent path, and no stability loss without one.
+
+    A plate without stiffeners goes over into another form there and fails when it yields: then the independent path has its first
+    singular point at the first change of form, and the independent plate, which slides down to a state of lower energy, yields at
+    the capacity.  With the stresses at the points of the solver: they are few with the small bases here, see
+    test_capacity_after_a_change_of_form_with_dense_stresses for the usual ones.
+    '''
     lost = 0
     for result, energy in paths(panel, **config):
         capacity = result.diagnostics['yield_capacity_factor']
-        if result.diagnostics['continuation_stability_loss'] is None:
-            assert reference_path.first_singular_load(energy, 0.998 * capacity) is None, panel
+        loss = result.diagnostics['continuation_stability_loss']
+        changes = result.diagnostics.get('changes_of_buckled_form') or ()
+        assert not changes or isinstance(panel, S.U3PanelInput)
+        first = changes[0] if changes else capacity
+        if loss is None and not changes:
+            assert reference_path.first_singular_load(energy, 0.998 * capacity, disturbance=disturbance) is None, panel
         else:
             lost += 1
-            singular = reference_path.first_singular_load(energy, 1.02 * capacity)
-            assert singular == pytest.approx(capacity, rel=2e-3), panel
+            singular = reference_path.first_singular_load(energy, 1.02 * first, disturbance=disturbance)
+            assert singular == pytest.approx(first, rel=2e-3), panel
+            if isinstance(panel, S.U3PanelInput):
+                solver = S.S3SolverConfig(**config)
+                field = S._plate_membrane_field(panel, S.build_u3_ritz_modes(panel, solver, energy.q0), solver, None)
+                points = np.unique(field.grid_x_fractions), np.unique(field.grid_y_fractions)
+                yields = [reference_path.yield_load_through_changes_of_form(energy, panel, 1.02 * capacity, count, points)
+                          for count in steps]
+                assert min((load for load in yields if load), default=math.inf) == pytest.approx(capacity, rel=1e-3), panel
     return lost
 
 
+@pytest.mark.parametrize('load, second, changes', [
+    (dict(sx=170, p=0.0197), 170, True),
+    # Review: 3.8 % less with a dense grid when the basis is 4 x 3, and then with a change of form.
+    (dict(sx=170, sy=12, sy2=0, tau=33, p=0.0197), 140, False)])
+def test_capacity_after_a_change_of_form_with_dense_stresses(load, second, changes):
+    panel = replace(u3(2400, 800, 6.667, **load), axial_stress_2=second)
+    result, energy = max(paths(panel), key=lambda path: path[0].ultimate_usage_factor)
+    capacity = result.diagnostics['yield_capacity_factor']
+    assert bool(result.diagnostics['changes_of_buckled_form']) is changes and result.diagnostics['continuation_stability_loss'] is None
+    assert reference_path.yield_load_through_changes_of_form(energy, panel, 1.02 * capacity, 80) == pytest.approx(capacity, rel=1e-3)
+
+
 def test_s1_no_capacity_beyond_the_first_limit_point():
-    '''Small basis to keep the time short; the same check with the full basis for 330 panels is in the round 3 report.'''
+    '''
+    Small basis to keep the time short; the same check with the full basis for 330 panels is in the round 3 report.
+
+    Plates without stiffeners fail when they yield, also after a limit point (owner, 2026-12-30), see check_against_follower.
+    '''
     basis = dict(auto_mode_count=False, longitudinal_modes=(1, 2, 3, 4), transverse_modes=(1, 2, 3))
-    lost = sum(check_against_follower(panel, **basis) for panel in slender_panels(60, 7))
-    assert lost + check_against_follower(FOLDS[0][0], **basis) >= 1
+    lost = {S.S3PanelInput: check_against_follower(FOLDS[0][0], **basis), S.U3PanelInput: 0}
+    for panel in slender_panels(60, 7):
+        lost[type(panel)] += check_against_follower(panel, **basis)
+    assert min(lost.values()) >= 1
 
 
 def test_s2_pressure_does_not_hide_the_governing_imperfection_sign(monkeypatch):
@@ -894,9 +936,11 @@ def test_s3_tied_critical_modes_are_all_solved(scale):
     Gauss integration): 0.781170 and 1.077871.  S3 at sqrt(12): 0.883234 and 1.043631.'''
     plate = u3(800 * 2 ** .5, 800, 800 / 85, sx=180)
     assert solve(scale_size(plate, scale)).ultimate_usage_factor == pytest.approx(1.077871, rel=5e-4)
-    factors = [result.ultimate_usage_factor for result, _ in paths(scale_size(plate, scale))]
-    assert sorted(factors) == pytest.approx([0.781170, 1.077871], rel=5e-4)
-    assert solve(scale_size(plate, scale)).ultimate_usage_factor == max(factors)
+    single, mixed = [], []
+    for result, energy in paths(scale_size(plate, scale)):
+        (single if np.count_nonzero(np.abs(energy.q0) > 1e-9 * np.abs(energy.q0).max()) == 1 else mixed).append(result.ultimate_usage_factor)
+    assert sorted(single) == pytest.approx([0.781170, 1.077871], rel=5e-4)
+    assert len(mixed) == 3 and solve(scale_size(plate, scale)).ultimate_usage_factor == max(single + mixed)
     panel = s3(800 * 12 ** .5, 800, 800 / 90, ('T-bar', 350, 14, 180, 20), sx=180)
     assert solve(scale_size(panel, scale)).ultimate_usage_factor == pytest.approx(1.043631, rel=2e-3)
 
@@ -1572,27 +1616,23 @@ def test_u3_perfect_plates_do_not_depend_on_the_size_of_the_smallest_imperfectio
 
 def test_u3_perfect_plates_against_the_independent_follower():
     basis = dict(auto_mode_count=False, longitudinal_modes=(1, 2, 3, 4), transverse_modes=(1, 2, 3), **PERFECT)
-    lost = 0
-    for panel in slender_panels(24, 11):
-        for result, energy in paths(panel, **basis):
-            capacity = result.diagnostics['yield_capacity_factor']
-            loss = result.diagnostics['continuation_stability_loss']
-            # The disturbance is far below the imperfection of 1e-6 t.
-            singular = reference_path.first_singular_load(energy, (1.02 if loss else 0.998) * capacity, disturbance=1e-8)
-            assert singular is None if loss is None else singular == pytest.approx(capacity, rel=2e-3), panel
-            lost += loss is not None
-    assert lost >= 1
+    # The disturbance is far below the imperfection of 1e-6 t.  A flat plate has more than one form to go over into; the independent
+    # one takes another at some numbers of steps, which yields 5 % later.
+    assert sum(check_against_follower(panel, disturbance=1e-8, steps=(200, 300), **basis) for panel in slender_panels(24, 11)) >= 1
 
 
 @pytest.mark.parametrize('length, t, fy, sx, sy', [
     (1650.802969, 9.690188, 3000, 89.423915, -0.0),
     (1290.009714, 9.208943, 3000, 87.066615, 20.477167),
     (1600, 6.119851, 3000, 32.768337, -0.0)])
-def test_u3_secondary_bifurcation_of_an_imperfect_plate(length, t, fy, sx, sy):
+def test_u3_secondary_bifurcation_of_an_imperfect_plate(length, t, fy, sx, sy, monkeypatch):
     '''A yield stress so high that a second buckled shape joins the first one: unstable in the first two cases, where the path
-    ends, stable in the third, where it goes on to a limit point.  The located load must not depend on the steps.'''
+    ends, stable in the third, where it goes on to a limit point.  The located load must not depend on the steps.
+    Here the path does not go over into the next form, which the plate does at that load.'''
     panel = u3(length, 800, t, fy=fy, sx=sx, sy=sy)
     basis = dict(auto_mode_count=False, longitudinal_modes=(1, 2, 3, 4), transverse_modes=(1, 2, 3))
+    complete = [result.diagnostics for result, _ in paths(panel, **basis)]
+    monkeypatch.setattr(S, '_in_next_form', lambda *_: None)
     capacities = []
     for step in (0.5, 0.2, 0.075, 0.05, 0.025):
         for result, energy in paths(panel, initial_load_step=step, **basis):
@@ -1600,6 +1640,13 @@ def test_u3_secondary_bifurcation_of_an_imperfect_plate(length, t, fy, sx, sy):
             assert abs(loss['lowest_scaled_eigenvalue']) <= 1.1e-5
             capacities.append(result.diagnostics['yield_capacity_factor'])
     assert max(capacities) <= min(capacities) * (1 + 1e-6)
+    for found in complete:
+        if length == 1650.802969:                               # the next form yields at once: this load is the capacity
+            assert found['continuation_stability_loss']['next_form']['yield_utilization'] == pytest.approx(1.123, abs=1e-3)
+            assert found['yield_capacity_factor'] == pytest.approx(capacities[0], rel=1e-6)
+        else:                                                   # independent: yields at 10.7360 and 20.1196 after the change
+            assert found['changes_of_buckled_form'][0] == pytest.approx(capacities[0], rel=1e-6)
+            assert found['yield_capacity_factor'] == pytest.approx({1290.009714: 10.7360, 1600: 20.1196}[length], rel=1e-5)
     # A small disturbance lowers the load at an unstable bifurcation: here by less than 0.03 %.
     assert reference_path.first_singular_load(energy, 1.02 * capacities[0]) == pytest.approx(capacities[0], rel=3e-4)
 

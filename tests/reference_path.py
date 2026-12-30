@@ -273,3 +273,73 @@ def plate_yield_load(energy, panel, start):
         if abs(ratios[-1] - 1) < 1e-9:
             return load
     raise AssertionError('no yield load')
+
+
+def yield_load_through_changes_of_form(energy, panel, end, steps=250, points=None):
+    '''
+    Load factor at first membrane yield (von Mises) of a plate without stiffeners that keeps to a stable state while the load grows,
+    or None when it has not yielded at ``end``.
+
+    No path is followed: at every load the energy is minimised from the state at the load before, with steps that always lower it.
+    Where that state is lost the plate slides down to another one, as a plate under a dead load does.
+
+    Stresses at 60 points per half-wave of the shortest wave, or at the given parts of length and width.
+    '''
+    length, width = energy.size
+    px, qy, _ = energy.waves
+    if points is None:
+        points = [np.linspace(0, 1, 60 * int(waves.max()) + 1) for waves in (energy.m, energy.n)]
+    x, y = length * np.asarray(points[0]), width * np.asarray(points[1])
+    cx, sx, cy, sy = np.cos(np.outer(x, px)), np.sin(np.outer(x, px)), np.cos(np.outer(y, qy)), np.sin(np.outer(y, qy))
+    axial = panel.axial_stress_1 + (panel.axial_stress_2 - panel.axial_stress_1) * y[None, :] / width
+    transverse = panel.transverse_stress_1 + (panel.transverse_stress_2 - panel.transverse_stress_1) * x[:, None] / length
+    size = 1 / np.sqrt(energy.linear)
+    noise = np.random.default_rng(1).normal(size=len(size)) * 1e-7
+
+    def ratio(q, load):
+        a = energy.harmonics(q + energy.q0) * energy.airy  # tension positive
+        stress_x = -(cx * (a * qy ** 2)) @ cy.T - load * axial
+        stress_y = -(cx * (a * px ** 2)) @ cy.T - load * transverse
+        total = -(sx * (a * px * qy)) @ sy.T - load * panel.shear_stress
+        return np.sqrt(stress_x ** 2 - stress_x * stress_y + stress_y ** 2 + 3 * total ** 2).max() / panel.yield_stress_plate
+
+    def settle(q, load):
+        z = q / size
+        z = z + noise * np.linalg.norm(z + energy.q0 / size)    # not on top of a saddle
+        value = energy.energy(z * size, load)
+        for _ in range(2000):
+            gradient, hessian, _ = energy.derivatives(z * size, load)
+            gradient, hessian = gradient * size, hessian * size[:, None] * size
+            values, vectors = np.linalg.eigh(hessian)
+            step = -vectors @ ((vectors.T @ gradient) / np.maximum(np.abs(values), 1e-3))
+            step *= min(1.0, 0.05 * np.linalg.norm(z + energy.q0 / size) / np.linalg.norm(step))
+            if values[0] > 0 and np.linalg.norm(step) <= 1e-9 * np.linalg.norm(z + energy.q0 / size):
+                return z * size
+            while True:
+                lower = energy.energy((z + step) * size, load)
+                w = z * size + energy.q0                    # round-off is that of the terms, which cancel in a flat plate
+                if lower <= value + 1e-13 * (z @ z + load * np.abs(w) @ np.abs(energy.load) @ np.abs(w) + abs(value)):
+                    break
+                step = step / 2
+                assert np.linalg.norm(step) > 1e-14 * np.linalg.norm(z + energy.q0 / size), 'no lower energy'
+            z, value = z + step, lower
+        raise AssertionError('no stable state')
+
+    q, load, before = np.zeros(len(size)), 0.0, 0.0
+    for after in np.linspace(0, end, steps + 1)[1:]:
+        state = settle(q, after)
+        if ratio(state, after) >= 1:
+            before = load
+            break
+        q, load = state, after
+    else:
+        return None
+    # The state before stays the start, so that the same change of form is found again if it is in this step.
+    for _ in range(12):
+        middle = 0.5 * (before + after)
+        state = settle(q, middle)
+        if ratio(state, middle) >= 1:
+            after = middle
+        else:
+            q, before = state, middle
+    return after
