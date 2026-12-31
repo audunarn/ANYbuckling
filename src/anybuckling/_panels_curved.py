@@ -1,11 +1,12 @@
 '''
 A panel on a cylinder, checked as a flat one, for anybuckling.panels. See the top of panels.py for the rules.
 '''
+import itertools
 import math
 from dataclasses import replace
 
 from .api import CylStru
-from .panels import RP_C201, RP_C202_INFORMATION, SEMI_ANALYTICAL, EdgeStiffener, Refusal
+from .panels import RP_C201, RP_C202_INFORMATION, SEMI_ANALYTICAL, EdgeStiffener, PanelInputError, Refusal
 
 NOTE = ('a curved panel, checked as a flat one: the pressure is that towards the axis of the cylinder minus what the compression round the '
         'cylinder carries (stress x thickness / radius)')
@@ -16,7 +17,7 @@ _ADVICE = {
     (False, SEMI_ANALYTICAL): 'DNV-RP-C201 is recommended for a curved plate without stiffeners',
 }
 _LARGEST_BULGE = 1.0        # of the thickness: the most in the comparisons with shell models
-_LARGEST_RADIUS = 1000.0     # m, for DNV-RP-C202: as good as flat, and its calculation goes through every stiffener round the cylinder
+_MOST_STIFFENERS = 1e4      # round the cylinder: the calculation of DNV-RP-C202 goes through every one of them
 _CLOSE = 1e-9
 _ROUND_OFF = 1e-12
 
@@ -36,17 +37,30 @@ def refusals(panel):
                              f'({panel.thickness * 1e3:.4g} mm), is too curved to be checked as flat'))
     if any(isinstance(item, EdgeStiffener) for item in panel.ends):
         found.append(Refusal('stiffener-round-the-cylinder', 'a stiffener round the cylinder'))
+    for item in _stiffeners(panel):
+        if item.face != panel.cylinder.axis:
+            continue
+        # Webs that stand towards the axis come closer to each other.
+        section = item.section
+        part = 1 - (panel.thickness / 2 + section.hw + section.tf) / panel.cylinder.radius
+        reach = section.bf / 2 if section.kind == 'T' else section.bf
+        if part <= 0 or section.bf > panel.width * part * (1 + _CLOSE) or reach > item.other_width * part * (1 + _CLOSE):
+            found.append(Refusal('flange-wider-than-panel', 'a stiffener flange that does not fit in the panels beside it'))
     return found
 
 
 def as_flat(panel, load):
-    '''(the load with the pressure that the ring force does not carry, the mean pressure that it carries towards the front).'''
+    '''(the load with the pressure that the ring force does not carry, or None if it is out of range; the mean pressure that it carries,
+    towards the front of the plate).'''
     towards_axis = 1 if panel.cylinder.axis == 'front' else -1
     share = towards_axis * panel.thickness / panel.cylinder.radius
     carried = [share * value for value in load.sigma_y]
     least = _ROUND_OFF * max(map(abs, (*load.pressure, *carried)))
     left = tuple(0.0 if abs(value - ring) <= least else value - ring for value, ring in zip(load.pressure, carried))
-    return replace(load, pressure=left), carried[0]
+    try:
+        return replace(load, pressure=left), carried[0]
+    except PanelInputError:
+        return None, carried[0]
 
 
 def notes(panel, method):
@@ -54,27 +68,29 @@ def notes(panel, method):
     return [NOTE, advice] if advice else [NOTE]
 
 
-def _highest(value):
-    '''The highest compression anywhere in the panel.'''
-    return value[0] + (abs(value[1]) + abs(value[2])) / 2
+def _ends(value):
+    '''The highest and the lowest compression in the panel.'''
+    half = (abs(value[1]) + abs(value[2])) / 2
+    return dict.fromkeys((value[0] + half, value[0] - half))
 
 
 def rp_c202(panel, load, gamma_M):
     '''
-    The usage factor of DNV-RP-C202, 3.3 for the plate and 3.6 with stiffeners, or None where it gives none and for a radius above 1000 m.
+    The usage factor of DNV-RP-C202, 3.3 for the plate and 3.6 with stiffeners, or None where it gives none, and where more
+    than 10000 stiffeners would stand round the cylinder.
 
-    With the highest compression in each direction and the highest shear, wherever they are. The stress round the cylinder is that of the
+    The highest of the ends of the two stresses in every combination (tension in one direction adds to the equivalent stress of compression
+    in the other), with the highest shear. The stress round the cylinder is that of the
     load; the pressure is not given beside it, because the standard would add its ring stress to that.
     '''
-    if panel.cylinder.radius > _LARGEST_RADIUS:
-        return None
     values = []
     shear = abs(load.tau_xy[0]) + (abs(load.tau_xy[1]) + abs(load.tau_xy[2])) / 2
     for item in dict.fromkeys(_stiffeners(panel)) or (None,):
         spacing = max(panel.width, item.other_width) if item else panel.width
+        if item and 2 * math.pi * panel.cylinder.radius / spacing > _MOST_STIFFENERS:
+            return None
         shell = CylStru('Longitudinal Stiffened panel' if item else 'Unstiffened panel')
         shell.set_material(mat_yield=panel.fy / 1e6, emodule=panel.E / 1e6, material_factor=gamma_M, poisson=panel.nu)
-        shell.set_stresses(sasd=-_highest(load.sigma_x) / 1e6, shsd=-_highest(load.sigma_y) / 1e6, tTsd=shear / 1e6)
         shell.set_shell_geometry(radius=panel.cylinder.radius * 1e3, thickness=panel.thickness * 1e3,
                                  distance_between_rings=panel.length * 1e3, tot_length_of_shell=panel.length * 1e3)
         if item:
@@ -89,9 +105,10 @@ def rp_c202(panel, load, gamma_M):
         shell.set_uls_or_als('ULS')
         shell.set_shell_buckling_parmeters()
         try:
-            results = shell.get_buckling_results()
-            found = [results['Unstiffened shell'], *([results['Longitudinal stiffened shell']] if item else [])]
-            values += [float(value) for value in found]
+            for along, around in itertools.product(_ends(load.sigma_x), _ends(load.sigma_y)):
+                shell.set_stresses(sasd=-along / 1e6, shsd=-around / 1e6, tTsd=shear / 1e6)
+                results = shell.get_buckling_results()
+                values += [float(results[name]) for name in ('Unstiffened shell', *(['Longitudinal stiffened shell'] if item else []))]
         except (ArithmeticError, AssertionError, TypeError, ValueError):
             return None         # for information only: the check itself stands
     return max(values) if all(value >= 0 for value in values) else None

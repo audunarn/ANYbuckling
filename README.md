@@ -200,13 +200,14 @@ print(result.uf, result.information)        # information: the usage factor of D
   pressure acts from the outside.
 - The pressure that counts is the pressure towards the axis minus the compression round the cylinder
   times thickness / radius: the part that the ring force carries. The rest can push outwards.
+- Webs that stand towards the axis come closer to each other; flanges that do not fit there are refused.
 - A plate that bulges more than its thickness between its long sides is refused, and so is
   a stiffener round the cylinder.
 - With stiffeners the semi-analytical method is recommended, because DNV-RP-C201 was 29 to 87 % too
   strict in comparisons with shell models. Without stiffeners DNV-RP-C201 is recommended. The result says so.
 - The usage factor of DNV-RP-C202 is for information only. It has no bending of the stiffeners from
-  the pressure. It is None above a radius of 1000 m.
-- The shell as a whole, ring girders and columns are not checked; `not_checked` says so.
+  the pressure. It is None where RP-C202 gives nothing.
+- The shell as a whole, ring girders and columns are not checked; `not_checked` of a calculated panel says so.
 
 ### Cylinder (DNV-RP-C202)
 

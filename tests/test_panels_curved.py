@@ -146,8 +146,27 @@ def test_rp_c202_is_told_as_the_cylinder_check_gives_it(stiffened, value):
     assert result.information[RP_C202_INFORMATION] == pytest.approx(expected, rel=1e-9)
 
 
+def test_rp_c202_with_stiffeners_has_the_check_of_the_stiffened_panel():
+    '''3.6 governs with the 14 mm flat bar of the leg example: 0.753, against 0.570 for the plate.'''
+    bar = EdgeStiffener(StiffenerSection('FB', hw=0.300, tw=0.014), S, (True, True))
+    result = check(panel(sides=(bar, bar)), PanelLoad(97e6, 24.4e6))
+    assert result.information[RP_C202_INFORMATION] == pytest.approx(0.75266, abs=1e-4)
+
+
+@pytest.mark.parametrize('method', [RP_C201, SEMI_ANALYTICAL])
+@pytest.mark.parametrize('face', ['front', 'back'])
+def test_a_pressure_left_that_changes_sign_is_checked_on_both_sides(method, face):
+    '''Pressure from outside at one end and none at the other, under an even ring compression.'''
+    load = PanelLoad(60e6, 20e6, 0.0, (0.0733333333333333e6, 0.12e6, 0.0))
+    left = PanelLoad(60e6, 20e6, 0.0, (0.0, 0.12e6, 0.0))
+    curved = check(panel(face=face), load, method=method)
+    same(curved, check(panel(face=face, cylinder=None), left, method=method), 1e-9)
+    each = [check(panel(face=face, cylinder=None), PanelLoad(60e6, 20e6, 0.0, sign * 0.06e6), method=method).uf for sign in (1, -1)]
+    assert curved.uf >= max(each) * (1 - 1e-6)
+
+
 def test_rp_c202_takes_the_highest_compression_and_shear_in_the_panel():
-    varying = check(panel(), PanelLoad((90e6, -8e6, 6e6), (20e6, 4e6, -4.8e6), (-5e6, 2e6, -4e6)))
+    varying = check(panel(), PanelLoad((90e6, -8e6, 6e6), (20e6, 4e6, -4.8e6), (-5e6, 2e6, -4e6)))        # 83 to 97 and 15.6 to 24.4
     even = check(panel(), PanelLoad(97e6, 24.4e6, 8e6))
     assert varying.information[RP_C202_INFORMATION] == pytest.approx(even.information[RP_C202_INFORMATION], rel=1e-12)
 
@@ -158,10 +177,43 @@ def test_rp_c202_does_not_count():
     assert result.passed and result.information[RP_C202_INFORMATION] > 1 and result.warnings == ()
 
 
-def test_rp_c202_is_left_out_where_the_cylinder_is_as_good_as_flat():
+@pytest.mark.parametrize('changes', [dict(cylinder=Cylinder(1e12, 'front')),
+                                     dict(cylinder=Cylinder(1000.0, 'front'), width=1e-3, other_width=1e-3, thickness=1e-4)])
+def test_rp_c202_is_left_out_where_it_would_go_through_too_many_stiffeners(monkeypatch, changes):
     '''Its calculation goes through every stiffener round the cylinder, so it would never end.'''
-    told = [check(panel(cylinder=Cylinder(radius, 'front')), PanelLoad(60e6, 20e6)).information[RP_C202_INFORMATION] for radius in (1000.0, 1000.1)]
-    assert told[0] > 0 and told[1] is None
+    monkeypatch.setattr(_panels_curved.CylStru, 'get_buckling_results', lambda _self: pytest.fail('started'))
+    result = check(panel(**changes), PanelLoad(60e6, 1e3))
+    assert result.status == 'calculated' and result.information == {RP_C202_INFORMATION: None}
+
+
+def test_rp_c202_is_told_for_a_plate_of_any_radius():
+    result = check(panel(False, Cylinder(1e12, 'front')), PanelLoad(60e6, 20e6))
+    assert 0 < result.information[RP_C202_INFORMATION] < 1
+
+
+def test_rp_c202_counts_the_edge_in_tension_too():
+    '''Tension round the cylinder adds to the equivalent stress of the compression along it.'''
+    made = panel(False, thickness=0.050)
+    varying = check(made, PanelLoad(190e6, (0.0, 0.0, 380e6)))
+    ends = [check(made, PanelLoad(190e6, ring)).information[RP_C202_INFORMATION] for ring in (190e6, -190e6)]
+    assert ends[1] > 1 > ends[0]
+    assert varying.information[RP_C202_INFORMATION] == pytest.approx(ends[1], rel=1e-12)
+
+
+@pytest.mark.parametrize('axis, fits', [('front', False), ('back', True)])
+def test_flanges_towards_the_axis_have_less_room(axis, fits):
+    '''The webs are 0.5 m apart at the plate, but 0.33 m at flanges that are 0.38 m wide.'''
+    tee = EdgeStiffener(StiffenerSection('T', hw=0.300, tw=0.020, bf=0.380, tf=0.030), 0.5, (True, True))
+    made = panel(length=3.0, width=0.5, thickness=0.040, sides=(tee, tee), cylinder=Cylinder(1.0, axis))
+    assert [item.code for item in panel_refusals(made)] == ([] if fits else ['flange-wider-than-panel'])
+
+
+@pytest.mark.parametrize('method', [RP_C201, SEMI_ANALYTICAL])
+def test_a_load_out_of_range_does_not_stop_the_others(method):
+    ordinary = PanelLoad(60e6, 20e6, 0.0, 0.05e6)
+    first, refused, last = check_panel(panel(), [ordinary, PanelLoad(0.0, 20e6, 0.0, -1e12), ordinary], method=method)
+    assert first.uf == last.uf == check(panel(), ordinary, method=method).uf
+    assert refused.status == 'refused' and refused.uf is None and refused.method == method and refused.refusals[0].code == 'no-result'
 
 
 def test_a_panel_that_rp_c202_gives_nothing_for_is_still_checked(monkeypatch):

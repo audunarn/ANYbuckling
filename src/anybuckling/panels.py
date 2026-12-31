@@ -362,7 +362,8 @@ class PanelCheck:
     What was not checked is in not_checked: passed does not speak for it.
     warnings: the result stands, but close to it the standard gives a higher usage factor.
     inputs: the stresses, geometry and end condition that govern, in SI units; its 'stiffener' is the EdgeStiffener. For a curved panel
-    its pressure is what the ring force does not carry.
+    its pressure is what the ring force does not carry, without a sign as for a flat one, and readings holds the mean pressure that the
+    ring force carries, positive towards the front.
     information: usage factors of other standards, by name. They do not count; None where there is none.
     '''
     status: str
@@ -460,8 +461,9 @@ def check_panel(panel, loads, *, method=RP_C201, gamma_M=1.15, torsional_bucklin
     curved = _panels_curved()
     about = dict(notes=(*curved.notes(panel, method), *notes), not_checked=(*not_checked, curved.SHELL))
     flat = [curved.as_flat(panel, load) for load in loads]
-    results = _checked(panel, [load for load, _carried in flat], method, models, gamma_M, about)
-    return tuple(curved.finished(panel, load, carried, gamma_M, result) for load, (_flat, carried), result in zip(loads, flat, results))
+    results = iter(_checked(panel, [load for load, _carried in flat if load is not None], method, models, gamma_M, about))
+    return tuple(_refused('no-result', 'the pressure that the ring force does not carry is out of range', about, **named) if left is None else
+                 curved.finished(panel, load, carried, gamma_M, next(results)) for load, (left, carried) in zip(loads, flat))
 
 
 def _checked(panel, loads, method, models, gamma_M, about):
