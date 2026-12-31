@@ -178,7 +178,7 @@ def test_rp_c202_does_not_count():
 
 
 @pytest.mark.parametrize('changes', [dict(cylinder=Cylinder(1e12, 'front')),
-                                     dict(cylinder=Cylinder(1000.0, 'front'), width=1e-3, other_width=1e-3, thickness=1e-4)])
+                                     dict(cylinder=Cylinder(1000.0, 'back'), width=1e-3, other_width=1e-3, thickness=1e-4)])
 def test_rp_c202_is_left_out_where_it_would_go_through_too_many_stiffeners(monkeypatch, changes):
     '''Its calculation goes through every stiffener round the cylinder, so it would never end.'''
     monkeypatch.setattr(_panels_curved.CylStru, 'get_buckling_results', lambda _self: pytest.fail('started'))
@@ -206,6 +206,41 @@ def test_flanges_towards_the_axis_have_less_room(axis, fits):
     tee = EdgeStiffener(StiffenerSection('T', hw=0.300, tw=0.020, bf=0.380, tf=0.030), 0.5, (True, True))
     made = panel(length=3.0, width=0.5, thickness=0.040, sides=(tee, tee), cylinder=Cylinder(1.0, axis))
     assert [item.code for item in panel_refusals(made)] == ([] if fits else ['flange-wider-than-panel'])
+
+
+def section(kind, hw, tw, bf=0.0, tf=0.0):
+    return StiffenerSection(kind, hw=hw, tw=tw, bf=bf, tf=tf)
+
+
+@pytest.mark.parametrize('one, two, radius, width, thickness, fits', [
+    (section('L', .3, .02, .31, .05), section('T', .3, .02, .25, .05), 1.0, 0.5, 0.040, False),       # 310 + 125 mm in 315 mm
+    (section('L-bulb', .3, .02, .31, .05), section('T', .3, .02, .25, .05), 1.0, 0.5, 0.040, False),
+    (section('T', .3, .02, .38, .03), section('T', .3, .02, .20, .03), 1.0, 0.5, 0.040, True),        # 190 + 100 mm in 325 mm
+    (section('L', .3, .02, .20, .03), section('L', .3, .02, .20, .03), 1.0, 0.5, 0.040, True),        # both point the same way
+    (section('FB', .4, .022), section('FB', .4, .022), 0.45, 0.24, 0.030, False),                     # 22 mm in 19 mm
+    (section('FB', .2, .022), section('FB', .4, .022), 0.45, 0.24, 0.030, True),                      # the lower one ends before they meet
+    (section('FB', .44, .022), section('FB', .1, .022), 0.45, 0.24, 0.030, False),                    # goes on past the axis
+])
+def test_two_stiffeners_towards_the_axis_have_room_for_both(one, two, radius, width, thickness, fits):
+    for sides in ((one, two), (two, one)):
+        items = tuple(EdgeStiffener(item, 1.1 * width, (True, True)) for item in sides)
+        for axis in ('front', 'back'):
+            found = [item.code for item in panel_refusals(panel(length=3.0, width=width, thickness=thickness, sides=items,
+                                                                cylinder=Cylinder(radius, axis)), SEMI_ANALYTICAL)]
+            assert ('flange-wider-than-panel' in found) == (axis == 'front' and not fits)
+
+
+def test_rp_c202_is_also_calculated_between_the_ends():
+    '''The highest value is where the axial stress is 10 MPa, and it varies from 5 to 25.'''
+    bar = EdgeStiffener(section('FB', .18, .012), 0.55, (True, True))
+    made = panel(length=2.4, width=0.55, thickness=0.018, sides=(bar, bar), cylinder=Cylinder(8.0, 'front'))
+    varying, inside = (check(made, PanelLoad(along, 72e6)).information[RP_C202_INFORMATION] for along in ((15e6, 20e6, 0.0), 10e6))
+    assert varying >= inside > 1
+
+
+def test_a_radius_beyond_all_numbers_only_loses_the_information():
+    result = check(panel(False, Cylinder(1e306, 'front')), PanelLoad(60e6, 20e6))
+    assert result.status == 'calculated' and result.information == {RP_C202_INFORMATION: None}
 
 
 @pytest.mark.parametrize('method', [RP_C201, SEMI_ANALYTICAL])
