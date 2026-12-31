@@ -184,6 +184,31 @@ method. What it does not cover is refused: the other method is never used instea
   a usage factor above 0.85 is calculated at more places inside, and has a warning.
 - One load can take from less than a second to minutes.
 
+A panel on a cylinder is checked as a flat one with the chosen method. Its length is along the axis,
+its width is the arc:
+
+```python
+from anybuckling.panels import Cylinder
+
+curved = Panel(length=4.0, width=0.785, thickness=0.022, ends=('girder', 'girder'), sides=('plate', 'plate'),
+               E=210e9, nu=0.3, fy=355e6, cylinder=Cylinder(radius=6.0, axis='front'))
+result, = check_panel(curved, [PanelLoad(sigma_x=97e6, sigma_y=24e6, pressure=0.161e6)])
+print(result.uf, result.information)        # information: the usage factor of DNV-RP-C202
+```
+
+- `axis` is the side of the plate that the axis of the cylinder is on. With `'front'` a positive
+  pressure acts from the outside.
+- The pressure that counts is the pressure towards the axis minus the compression round the cylinder
+  times thickness / radius: the part that the ring force carries. The rest can push outwards.
+- Webs that stand towards the axis come closer to each other; flanges that do not fit there are refused.
+- A plate that bulges more than its thickness between its long sides is refused, and so is
+  a stiffener round the cylinder.
+- With stiffeners the semi-analytical method is recommended, because DNV-RP-C201 was 29 to 87 % too
+  strict in comparisons with shell models. Without stiffeners DNV-RP-C201 is recommended. The result says so.
+- The usage factor of DNV-RP-C202 is for information only. It has no bending of the stiffeners from
+  the pressure. It is None where RP-C202 gives nothing.
+- The shell as a whole, ring girders and columns are not checked; `not_checked` of a calculated panel says so.
+
 ### Cylinder (DNV-RP-C202)
 
 ```python
