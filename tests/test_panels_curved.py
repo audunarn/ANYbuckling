@@ -353,6 +353,10 @@ def warned(made, load, **options):
     PanelLoad(100e6, 20e6, 20e6, 0.164e6),                      # the least part round the cylinder in the comparisons above 1.05
     PanelLoad(20e6, 100e6),
     PanelLoad((-10e6, 40e6, 0.0), (5e6, 0.0, 20e6)),            # compression in a part of the panel only
+    PanelLoad((0.0, 0.0, -160e6), (10e6, 0.0, 60e6)),           # both only between the sides: 80 to -80 and -20 to 40 MPa
+    PanelLoad((0.0, 160e6, 0.0), (10e6, -60e6, 0.0)),           # the same between the ends
+    PanelLoad(100e6, 5e6),
+    PanelLoad(5e6, 100e6),
 ])
 def test_a_plate_with_compression_both_ways_has_a_warning_for_dnv_rp_c201(load):
     plate = panel(False, sides=('plate', 'plate'), ends=('plate', 'plate'))
@@ -369,6 +373,11 @@ def test_a_plate_with_compression_both_ways_has_a_warning_for_dnv_rp_c201(load):
     PanelLoad(1e6, 60e6),
     PanelLoad(100e6, -45e6, 40e6, -0.1e6),
     PanelLoad(-100e6, 45e6, 0.0, 0.1e6),
+    PanelLoad(100e6, 4.99e6),
+    PanelLoad(4.99e6, 100e6),
+    PanelLoad((0.0, 0.0, -160e6), (-5e6, 0.0, 30e6)),           # each at its own side: 80 to -80 and -20 to 10 MPa
+    PanelLoad((0.0, -160e6, 0.0), (-5e6, 30e6, 0.0)),           # each at its own end
+    PanelLoad((50e6, 0.0, 100e6), 1e6),                         # next to nothing round the cylinder, also where the other is as low
     PanelLoad(0.0, 0.0, 100e6),
     PanelLoad(),
 ])

@@ -17,9 +17,9 @@ _ADVICE = {
     (False, SEMI_ANALYTICAL): 'DNV-RP-C201 is recommended for a curved plate without stiffeners',
 }
 _OPTIMISTIC = ('compression both along the axis and round the cylinder: DNV-RP-C201 allowed up to 16 % more load than shell models of curved '
-               'plates without stiffeners carried, and up to 22 % more where the plate is as long as it is wide (without material factor), so it '
-               'can be too optimistic here')
-_BOTH_WAYS = 0.05           # the least part of the larger compression that counts as compression in the other direction
+               'plates without stiffeners carried, and up to 22 % more where the plate is as long as it is wide (without material factor, and '
+               'where the plate continues past its edges), so it can be too optimistic here')
+_BOTH_WAYS = 0.05           # of the highest compression in the panel: less than this does not count as compression
 _LARGEST_BULGE = 1.0        # of the thickness: the most in the comparisons with shell models
 _MOST_STIFFENERS = 1e4      # round the cylinder: the calculation of DNV-RP-C202 goes through every one of them
 _CLOSE = 1e-9
@@ -125,9 +125,28 @@ def _values(value):
 
 
 def _compressed_both_ways(load):
-    '''Whether the highest compression along the axis and the highest round the cylinder, wherever they are, are both of some size.'''
-    least, most = sorted(max(_values(value)) for value in (load.sigma_x, load.sigma_y))
-    return least > 0 and least >= _BOTH_WAYS * most
+    '''
+    Whether there is a place in the panel with compression of some size both along the axis and round the cylinder.
+
+    Both vary linearly, so each is large enough on one side of a straight line: if there is such a place, there is one at an edge too.
+    '''
+    corners = [[mean + along * u + across * v for mean, along, across in (load.sigma_x, load.sigma_y)]
+               for u, v in ((-.5, -.5), (.5, -.5), (.5, .5), (-.5, .5))]
+    least = _BOTH_WAYS * max(map(max, corners))
+    if least <= 0:
+        return False
+    for start, end in zip(corners, corners[1:] + corners[:1]):
+        first, last = 0.0, 1.0          # the part of the edge where both are large enough
+        for one, two in zip(start, end):
+            if max(one, two) < least:
+                last = -1.0
+            elif one < least:
+                first = max(first, (least - one) / (two - one))
+            elif two < least:
+                last = min(last, (one - least) / (one - two))
+        if first <= last:
+            return True
+    return False
 
 
 def rp_c202(panel, load, gamma_M):
