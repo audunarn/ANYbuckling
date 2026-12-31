@@ -208,8 +208,8 @@ print(result.uf, result.information)        # information: the usage factor of D
 - Without stiffeners, and with compression both along the axis and round the cylinder, DNV-RP-C201 allowed
   up to 16 % more load than the shell models carried, and up to 22 % more for a plate as long as it is wide
   (without material factor). In those models the plate continues past its edges with the same load; where it
-  does not, the difference can be larger. The result has a warning if both compressions are at least 5 % of
-  the highest one at the same place in the panel; the usage factor is not changed.
+  does not, the difference can be larger. The result has a warning if at one place in the panel both
+  compressions are at least 5 % of the highest compression anywhere in the panel; the usage factor is not changed.
 - The usage factor of DNV-RP-C202 is for information only. It has no bending of the stiffeners from
   the pressure. It is None where RP-C202 gives nothing.
 - The shell as a whole, ring girders and columns are not checked; `not_checked` of a calculated panel says so.
