@@ -269,6 +269,28 @@ def parts(item, thickness):
     return [(thickness / 2, top, item.tw / 2), *([(top, top + item.tf, item.bf / 2)] if item.tf else [])]
 
 
+@pytest.mark.parametrize('flange, fits', [(0.425, True), (0.435, False)])
+def test_a_flange_may_reach_the_line_at_the_far_side_of_the_next_plate(flange, fits):
+    '''0.700 m from the axis that line is 0.2165 m away along the flange: 0.700 tan(0.3).'''
+    sides = (EdgeStiffener(section('T', .265, .02, flange, .02), 0.30, (True, True)), EdgeStiffener(section('FB', .2, .02), 0.45, (True, True)))
+    made = panel(length=3.0, width=0.45, thickness=0.030, sides=sides, cylinder=Cylinder(1.0, 'front'))
+    assert [item.code for item in panel_refusals(made, SEMI_ANALYTICAL)] == ([] if fits else ['flange-wider-than-panel'])
+
+
+def test_a_flange_wider_than_the_panel_is_refused_as_in_a_flat_one():
+    sides = tuple(EdgeStiffener(section('T', web, .015, flange, .02), 0.5, (True, True)) for web, flange in ((.13, .44), (.32, .36)))
+    for cylinder in (None, Cylinder(1.0, 'front')):
+        made = panel(length=3.0, width=0.4, thickness=0.036, sides=sides, cylinder=cylinder)
+        assert 'flange-wider-than-panel' in [item.code for item in panel_refusals(made, SEMI_ANALYTICAL)]
+
+
+@pytest.mark.parametrize('radius', [1e9, 1e17, 1e300])
+def test_stiffeners_have_the_room_of_a_flat_panel_on_a_huge_cylinder(radius):
+    assert not panel_refusals(panel(cylinder=Cylinder(radius, 'front')))
+    wide = tuple(EdgeStiffener(section('T', .3, .02, flange, .02), 0.9, (True, True)) for flange in (.78, .80))
+    assert _panels_curved._collide(panel(cylinder=Cylinder(radius, 'front')), *(item.section for item in wide))
+
+
 def test_rp_c202_is_also_calculated_between_the_ends():
     '''The highest value is where the axial stress is 10 MPa, and it varies from 5 to 25.'''
     bar = EdgeStiffener(section('FB', .18, .012), 0.55, (True, True))

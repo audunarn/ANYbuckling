@@ -35,7 +35,8 @@ def _rectangles(panel, section, turn, points):
             sorted((-points * section.tw / 2, points * (section.bf - section.tw / 2)))
         parts.append((top, top + section.tf, *sides))
     cos, sin, radius = math.cos(turn), math.sin(turn), panel.cylinder.radius
-    return [[((radius - depth) * cos - side * sin, (radius - depth) * sin + side * cos) for depth, side in
+    down, across = 2 * radius * math.sin(turn / 2) ** 2, radius * sin       # from the first web to this one, along the plate
+    return [[(-down - depth * cos - side * sin, across - depth * sin + side * cos) for depth, side in
              ((low, left), (high, left), (high, right), (low, right))] for low, high, left, right in parts]
 
 
@@ -63,14 +64,15 @@ def _have_room(panel):
     Whether the stiffeners that stand towards the axis have room there, where their webs come closer to each other.
 
     The way that the flange of an angle or a bulb points is not known: both are tried, with two of them pointing the same way. What stands at
-    the far side of the neighbouring plates is not known either: a flange may reach that line.
+    the far side of the neighbouring plates is not known either: a flange may reach that line. A flange that is wider than the panel is refused
+    in any case, as in a flat panel.
     '''
     inwards = [item for item in _stiffeners(panel) if item.face == panel.cylinder.axis]
 
     def fits(section, width):
-        left = 1 - (panel.thickness / 2 + section.hw + section.tf) / panel.cylinder.radius
+        left = panel.cylinder.radius - (panel.thickness / 2 + section.hw + section.tf)
         reach = section.tw / 2 if section.kind == 'FB' else section.bf / 2 if section.kind == 'T' else section.bf
-        return left > 0 and reach <= width * left * (1 + _CLOSE)
+        return left > 0 and math.atan(reach / left) <= width / panel.cylinder.radius * (1 + _CLOSE)
 
     return (all(fits(item.section, item.other_width) for item in inwards)
             and (not _collide(panel, *(item.section for item in inwards)) if len(inwards) == 2 else
