@@ -35,7 +35,7 @@ def _rectangles(panel, section, turn, points):
             sorted((-points * section.tw / 2, points * (section.bf - section.tw / 2)))
         parts.append((top, top + section.tf, *sides))
     cos, sin, radius = math.cos(turn), math.sin(turn), panel.cylinder.radius
-    down, across = 2 * radius * math.sin(turn / 2) ** 2, radius * sin       # from the first web to this one, along the plate
+    down, across = radius * math.sin(turn / 2) ** 2 * 2, radius * sin       # from the first web to this one, along the plate
     return [[(-down - depth * cos - side * sin, across - depth * sin + side * cos) for depth, side in
              ((low, left), (high, left), (high, right), (low, right))] for low, high, left, right in parts]
 
@@ -71,7 +71,7 @@ def _have_room(panel):
 
     def fits(section, width):
         left = panel.cylinder.radius - (panel.thickness / 2 + section.hw + section.tf)
-        reach = section.tw / 2 if section.kind == 'FB' else section.bf / 2 if section.kind == 'T' else section.bf
+        reach = section.tw / 2 if section.kind == 'FB' else section.bf / 2 if section.kind == 'T' else section.bf - section.tw / 2
         return left > 0 and math.atan(reach / left) <= width / panel.cylinder.radius * (1 + _CLOSE)
 
     return (all(fits(item.section, item.other_width) for item in inwards)

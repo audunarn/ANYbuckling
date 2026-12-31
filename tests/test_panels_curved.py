@@ -277,6 +277,15 @@ def test_a_flange_may_reach_the_line_at_the_far_side_of_the_next_plate(flange, f
     assert [item.code for item in panel_refusals(made, SEMI_ANALYTICAL)] == ([] if fits else ['flange-wider-than-panel'])
 
 
+@pytest.mark.parametrize('kind', ['L', 'L-bulb'])
+@pytest.mark.parametrize('flange, fits', [(0.202, True), (0.206, True), (0.208, False)])
+def test_the_flange_of_an_angle_reaches_from_the_other_side_of_its_web(kind, flange, fits):
+    '''1.22 tan(0.24 / 1.5) = 196.9 mm from the middle of the web, where the flange reaches its width less 10 mm.'''
+    sides = (EdgeStiffener(section(kind, .25, .02, flange, .02), 0.24, (True, True)), 'girder')
+    made = panel(length=3.0, width=0.42, thickness=0.020, sides=sides, cylinder=Cylinder(1.5, 'front'))
+    assert [item.code for item in panel_refusals(made, SEMI_ANALYTICAL)] == ([] if fits else ['flange-wider-than-panel'])
+
+
 def test_a_flange_wider_than_the_panel_is_refused_as_in_a_flat_one():
     sides = tuple(EdgeStiffener(section('T', web, .015, flange, .02), 0.5, (True, True)) for web, flange in ((.13, .44), (.32, .36)))
     for cylinder in (None, Cylinder(1.0, 'front')):
@@ -284,7 +293,7 @@ def test_a_flange_wider_than_the_panel_is_refused_as_in_a_flat_one():
         assert 'flange-wider-than-panel' in [item.code for item in panel_refusals(made, SEMI_ANALYTICAL)]
 
 
-@pytest.mark.parametrize('radius', [1e9, 1e17, 1e300])
+@pytest.mark.parametrize('radius', [1e9, 1e17, 1.7e308])
 def test_stiffeners_have_the_room_of_a_flat_panel_on_a_huge_cylinder(radius):
     assert not panel_refusals(panel(cylinder=Cylinder(radius, 'front')))
     wide = tuple(EdgeStiffener(section('T', .3, .02, flange, .02), 0.9, (True, True)) for flange in (.78, .80))
