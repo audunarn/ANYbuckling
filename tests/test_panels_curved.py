@@ -173,9 +173,11 @@ def test_rp_c202_takes_the_highest_compression_and_shear_in_the_panel():
 
 
 def test_rp_c202_does_not_count():
-    '''The plate alone passes as flat, but not with RP-C202: no warning, and the result stands.'''
+    '''The plate alone passes as flat, but not with RP-C202: no warning from that, and the result stands.'''
     result = check(panel(False, thickness=0.018), PanelLoad(140e6, 45e6, 30e6))
-    assert result.passed and result.information[RP_C202_INFORMATION] > 1 and result.warnings == ()
+    assert result.passed and result.information[RP_C202_INFORMATION] > 1
+    text, = result.warnings
+    assert OPTIMISTIC in text and 'RP-C202' not in text
 
 
 @pytest.mark.parametrize('changes', [dict(cylinder=Cylinder(1e12, 'front')),
@@ -337,3 +339,46 @@ def test_the_result_says_what_it_is_and_which_method_is_recommended(stiffened, m
     assert result.method == method and 'curved panel' in result.notes[0]
     assert (advised in ' '.join(result.notes[1:])) if advised else len(result.notes) == 1
     assert 'the shell as a whole, its ring girders and columns' in result.not_checked
+
+
+OPTIMISTIC = 'too optimistic'
+
+
+def warned(made, load, **options):
+    return [text for text in check(made, load, **options).warnings if OPTIMISTIC in text]
+
+
+@pytest.mark.parametrize('load', [
+    PanelLoad(100e6, 45e6, 40e6, 0.300e6),                      # 1.16 of the collapse load of the shell model
+    PanelLoad(100e6, 20e6, 20e6, 0.164e6),                      # the least part round the cylinder in the comparisons above 1.05
+    PanelLoad(20e6, 100e6),
+    PanelLoad((-10e6, 40e6, 0.0), (5e6, 0.0, 20e6)),            # compression in a part of the panel only
+])
+def test_a_plate_with_compression_both_ways_has_a_warning_for_dnv_rp_c201(load):
+    plate = panel(False, sides=('plate', 'plate'), ends=('plate', 'plate'))
+    text, = warned(plate, load)
+    assert '16 %' in text and '22 %' in text
+    assert not warned(plate, load, method=SEMI_ANALYTICAL)
+    assert not warned(replace(plate, cylinder=None), load)
+    assert not warned(panel(), load)                            # with stiffeners
+
+
+@pytest.mark.parametrize('load', [
+    PanelLoad(100e6, 0.0, 40e6, 0.1e6),
+    PanelLoad(100e6, 1e6, 40e6, 0.1e6),                         # next to nothing round the cylinder
+    PanelLoad(1e6, 60e6),
+    PanelLoad(100e6, -45e6, 40e6, -0.1e6),
+    PanelLoad(-100e6, 45e6, 0.0, 0.1e6),
+    PanelLoad(0.0, 0.0, 100e6),
+    PanelLoad(),
+])
+def test_one_compression_alone_has_no_such_warning(load):
+    assert not warned(panel(False), load)
+
+
+def test_the_warning_changes_no_number(monkeypatch):
+    load = PanelLoad(100e6, 45e6, 40e6, 0.300e6)
+    told = check(panel(False), load)
+    monkeypatch.setattr(_panels_curved, '_BOTH_WAYS', 2.0)
+    quiet = check(panel(False), load)
+    assert len(told.warnings) == len(quiet.warnings) + 1 and replace(told, warnings=quiet.warnings) == quiet

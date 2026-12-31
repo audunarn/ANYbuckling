@@ -205,6 +205,10 @@ print(result.uf, result.information)        # information: the usage factor of D
   a stiffener round the cylinder.
 - With stiffeners the semi-analytical method is recommended, because DNV-RP-C201 was 29 to 87 % too
   strict in comparisons with shell models. Without stiffeners DNV-RP-C201 is recommended. The result says so.
+- Without stiffeners, and with compression both along the axis and round the cylinder, DNV-RP-C201 allowed
+  up to 16 % more load than the shell models carried, and up to 22 % more for a plate as long as it is wide
+  (without material factor). The result then has a warning, if the smaller compression is at least 5 % of the
+  larger; the usage factor is not changed.
 - The usage factor of DNV-RP-C202 is for information only. It has no bending of the stiffeners from
   the pressure. It is None where RP-C202 gives nothing.
 - The shell as a whole, ring girders and columns are not checked; `not_checked` of a calculated panel says so.

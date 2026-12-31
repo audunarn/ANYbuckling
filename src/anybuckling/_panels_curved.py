@@ -16,6 +16,10 @@ _ADVICE = {
                      'semi-analytical method is recommended',
     (False, SEMI_ANALYTICAL): 'DNV-RP-C201 is recommended for a curved plate without stiffeners',
 }
+_OPTIMISTIC = ('compression both along the axis and round the cylinder: DNV-RP-C201 allowed up to 16 % more load than shell models of curved '
+               'plates without stiffeners carried, and up to 22 % more where the plate is as long as it is wide (without material factor), so it '
+               'can be too optimistic here')
+_BOTH_WAYS = 0.05           # the least part of the larger compression that counts as compression in the other direction
 _LARGEST_BULGE = 1.0        # of the thickness: the most in the comparisons with shell models
 _MOST_STIFFENERS = 1e4      # round the cylinder: the calculation of DNV-RP-C202 goes through every one of them
 _CLOSE = 1e-9
@@ -120,6 +124,12 @@ def _values(value):
     return dict.fromkeys(value[0] + half * part for part in (1, .5, 0, -.5, -1))
 
 
+def _compressed_both_ways(load):
+    '''Whether the highest compression along the axis and the highest round the cylinder, wherever they are, are both of some size.'''
+    least, most = sorted(max(_values(value)) for value in (load.sigma_x, load.sigma_y))
+    return least > 0 and least >= _BOTH_WAYS * most
+
+
 def rp_c202(panel, load, gamma_M):
     '''
     The usage factor of DNV-RP-C202, 3.3 for the plate and 3.6 with stiffeners, or None where it gives none, and where more
@@ -166,4 +176,6 @@ def finished(panel, load, carried, gamma_M, result):
     if result.status != 'calculated':
         return result
     readings = {**result.readings, 'radius': panel.cylinder.radius, 'pressure carried round the cylinder': carried}
+    if result.method == RP_C201 and not _stiffeners(panel) and _compressed_both_ways(load):
+        result = replace(result, warnings=(*result.warnings, _OPTIMISTIC))
     return replace(result, readings=readings, information={RP_C202_INFORMATION: rp_c202(panel, load, gamma_M)})

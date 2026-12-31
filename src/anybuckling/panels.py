@@ -360,7 +360,8 @@ class PanelCheck:
     Where the shear force uses up the web, the interaction (7.7) has no resistance left: uf is infinite. The shear then
     governs, unless the plate alone has no resistance left either.
     What was not checked is in not_checked: passed does not speak for it.
-    warnings: the result stands, but close to it the standard gives a higher usage factor.
+    warnings: the result stands, but close to it the standard gives a higher usage factor, or the method can be too optimistic for
+    such a panel.
     inputs: the stresses, geometry and end condition that govern, in SI units; its 'stiffener' is the EdgeStiffener. For a curved panel
     its pressure is what the ring force does not carry, without a sign as for a flat one, and readings holds the mean pressure that the
     ring force carries, positive towards the front.
