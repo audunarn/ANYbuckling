@@ -67,6 +67,18 @@ Rules for the semi-analytical method (S3/U3, ultimate capacity):
 * If the pressure alone is too much, the usage factor is infinite.
 * Low confidence of the solver gives a warning. Where it says that the result can be far on the unsafe side, a panel that would pass is
   refused.
+
+Rules for a panel on a cylinder (Panel.cylinder), which are not in DNV-RP-C201 either:
+
+* The length is along the axis, the width is the arc. The panel is checked as a flat one with the chosen method.
+* The pressure on it is that towards the axis minus the compression round the cylinder times thickness / radius, which is what the ring
+  force carries. What is left can push outwards, and is checked on that side.
+* A plate that bulges more than its thickness between its long sides, on either side of a stiffener, is refused. So is a stiffener round
+  the cylinder.
+* 75 collapse analyses with shell models (radius 6 and 20 m) were compared with it, all loads scaled together. With stiffeners the
+  semi-analytical method was 20 to 65 % on the safe side and DNV-RP-C201 29 to 87 %. For a plate without stiffeners DNV-RP-C201 was from
+  19 % on the safe side to 10 % on the unsafe side, against 13 % on the unsafe side for the same plate when it is flat.
+* The usage factor of DNV-RP-C202 is given for information. It has no bending of the stiffeners from the pressure, and does not count.
 '''
 import math
 import numbers
@@ -75,8 +87,8 @@ from dataclasses import dataclass, field, replace
 
 from .api import FlatStru
 
-__all__ = ['CLAUSES', 'EDITION', 'EdgeStiffener', 'METHODS', 'Panel', 'PanelCheck', 'PanelInputError', 'PanelLoad', 'RP_C201', 'Refusal',
-           'SEMI_ANALYTICAL', 'SEMI_ANALYTICAL_EDITION', 'StiffenerSection', 'check_panel', 'check_panels', 'panel_refusals']
+__all__ = ['CLAUSES', 'Cylinder', 'EDITION', 'EdgeStiffener', 'METHODS', 'Panel', 'PanelCheck', 'PanelInputError', 'PanelLoad', 'RP_C201', 'RP_C202_INFORMATION',
+           'Refusal', 'SEMI_ANALYTICAL', 'SEMI_ANALYTICAL_EDITION', 'StiffenerSection', 'check_panel', 'check_panels', 'panel_refusals']
 
 EDITION = 'DNV-RP-C201, October 2010'
 SEMI_ANALYTICAL_EDITION = 'ANYbuckling semi-analytical S3/U3, ultimate capacity'
@@ -84,6 +96,8 @@ SEMI_ANALYTICAL_EDITION = 'ANYbuckling semi-analytical S3/U3, ultimate capacity'
 RP_C201 = METHOD = 'DNV-RP-C201 - prescriptive'
 SEMI_ANALYTICAL = 'SemiAnalytical S3/U3'
 METHODS = (RP_C201, SEMI_ANALYTICAL)
+#: What PanelCheck.information holds for a curved panel.
+RP_C202_INFORMATION = 'DNV-RP-C202, 3.3 and 3.6'
 
 PLATE = 'Plate: buckling'
 PLATE_YIELD = 'Plate: lateral pressure and yield'
@@ -236,6 +250,20 @@ class EdgeStiffener:
 
 
 @dataclass(frozen=True)
+class Cylinder:
+    '''
+    What a curved panel lies on. axis: 'front' if the axis of the cylinder is on the side that a positive pressure pushes the plate
+    towards (outside pressure is positive then), else 'back'.
+    '''
+    radius: float
+    axis: str
+
+    def __post_init__(self):
+        _set(self, radius=_number(self.radius, 'radius', 0))
+        _choice(self.axis, 'axis', ('front', 'back'))
+
+
+@dataclass(frozen=True)
 class Panel:
     '''
     A rectangular panel of one thickness and one steel, which the stiffeners share.
@@ -243,6 +271,7 @@ class Panel:
     ends: what holds the two short edges, at the start and the end of the length. sides: the two long edges, at the start
     and the end of the width. Each is 'plate' (another plate at an angle), 'girder', 'free' or an EdgeStiffener.
     fy is the specified minimum yield stress for the thickest part.
+    cylinder: None for a flat panel. On a cylinder the length is along its axis and the width is the arc.
     '''
     length: float
     width: float
@@ -252,6 +281,7 @@ class Panel:
     E: float
     nu: float
     fy: float
+    cylinder: Cylinder = None
 
     def __post_init__(self):
         _set(self, **{name: _size(getattr(self, name), name) for name in ('length', 'width', 'thickness')})
@@ -271,6 +301,11 @@ class Panel:
                 if not isinstance(edge, EdgeStiffener) and (not isinstance(edge, str) or edge not in _EDGES):
                     raise PanelInputError(f'an edge must be {", ".join(map(repr, _EDGES))} or an EdgeStiffener, not {edge!r}')
             _set(self, **{name: tuple(edges)})
+        if self.cylinder is not None:
+            if not isinstance(self.cylinder, Cylinder):
+                raise PanelInputError(f'cylinder must be a Cylinder or None, not {self.cylinder!r}')
+            if self.width > 2 * math.pi * self.cylinder.radius * (1 + _CLOSE):
+                raise PanelInputError('the width of the panel is more than once round its cylinder')
 
 
 @dataclass(frozen=True)
@@ -326,7 +361,9 @@ class PanelCheck:
     governs, unless the plate alone has no resistance left either.
     What was not checked is in not_checked: passed does not speak for it.
     warnings: the result stands, but close to it the standard gives a higher usage factor.
-    inputs: the stresses, geometry and end condition that govern, in SI units; its 'stiffener' is the EdgeStiffener.
+    inputs: the stresses, geometry and end condition that govern, in SI units; its 'stiffener' is the EdgeStiffener. For a curved panel
+    its pressure is what the ring force does not carry.
+    information: usage factors of other standards, by name. They do not count; None where there is none.
     '''
     status: str
     uf: float = None
@@ -340,6 +377,7 @@ class PanelCheck:
     edition: str = EDITION
     warnings: tuple = ()
     method: str = RP_C201
+    information: dict = field(default_factory=dict)
 
     @property
     def passed(self):
@@ -356,6 +394,8 @@ def panel_refusals(panel, method=RP_C201):
     if not isinstance(panel, Panel):
         raise PanelInputError(f'panel must be a Panel, not {panel!r}')
     refusals = []
+    if panel.cylinder is not None:
+        refusals += _panels_curved().refusals(panel)
     if panel.thickness > _THICKEST * min(panel.length, panel.width):
         refusals.append(Refusal('too-thick-for-a-plate', 'a plate thicker than one fifth of its shorter side'))
     if 'free' in panel.sides or ('free' in panel.ends and panel.width >= panel.length * (1 - _SQUARE)):
@@ -385,6 +425,11 @@ def panel_refusals(panel, method=RP_C201):
     return tuple(dict.fromkeys(refusals))
 
 
+def _panels_curved():
+    from . import _panels_curved as curved          # it needs this module
+    return curved
+
+
 def check_panel(panel, loads, *, method=RP_C201, gamma_M=1.15, torsional_buckling_beta='1.0'):
     '''
     A PanelCheck for each PanelLoad in loads.
@@ -409,7 +454,17 @@ def check_panel(panel, loads, *, method=RP_C201, gamma_M=1.15, torsional_bucklin
     notes = [BOTH_ENDS] if any(support == 'Sniped' for _made, _item, _along, support, _spacing, _use in models) else []
     if 'free' in panel.ends:
         notes.append(FREE_END)
-    about = dict(notes=tuple(notes), not_checked=(GIRDER,) if 'girder' in panel.ends + panel.sides else ())
+    not_checked = [GIRDER] if 'girder' in panel.ends + panel.sides else []
+    if panel.cylinder is None:
+        return _checked(panel, loads, method, models, gamma_M, dict(notes=tuple(notes), not_checked=tuple(not_checked)))
+    curved = _panels_curved()
+    about = dict(notes=(*curved.notes(panel, method), *notes), not_checked=(*not_checked, curved.SHELL))
+    flat = [curved.as_flat(panel, load) for load in loads]
+    results = _checked(panel, [load for load, _carried in flat], method, models, gamma_M, about)
+    return tuple(curved.finished(panel, load, carried, gamma_M, result) for load, (_flat, carried), result in zip(loads, flat, results))
+
+
+def _checked(panel, loads, method, models, gamma_M, about):
     if method == SEMI_ANALYTICAL:
         from ._panels_semianalytical import check
         solved = {}
