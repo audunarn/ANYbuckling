@@ -26,31 +26,55 @@ def _stiffeners(panel):
     return [item for item in panel.sides if isinstance(item, EdgeStiffener)]
 
 
+def _rectangles(panel, section, turn, points):
+    '''The corners of the web and of the flange in a cross-section of the cylinder. points: which way the flange of an angle points.'''
+    top = panel.thickness / 2 + section.hw
+    parts = [(panel.thickness / 2, top, -section.tw / 2, section.tw / 2)]
+    if section.kind != 'FB':
+        sides = (-section.bf / 2, section.bf / 2) if section.kind == 'T' else \
+            sorted((-points * section.tw / 2, points * (section.bf - section.tw / 2)))
+        parts.append((top, top + section.tf, *sides))
+    cos, sin, radius = math.cos(turn), math.sin(turn), panel.cylinder.radius
+    return [[((radius - depth) * cos - side * sin, (radius - depth) * sin + side * cos) for depth, side in
+             ((low, left), (high, left), (high, right), (low, right))] for low, high, left, right in parts]
+
+
+def _overlap(one, two, least):
+    '''Whether two rectangles overlap by more than least: then no direction of their sides has a gap between them.'''
+    for corners in (one, two):
+        for first, second in ((0, 1), (1, 2)):
+            x, y = (corners[second][axis] - corners[first][axis] for axis in (0, 1))
+            size = math.hypot(x, y)
+            a, b = ([(px * x + py * y) / size for px, py in points] for points in (one, two))
+            if min(max(a) - min(b), max(b) - min(a)) <= least:
+                return False
+    return True
+
+
+def _collide(panel, one, two):
+    '''Whether two stiffeners at the two sides of the panel, both towards the axis, are in each other's way.'''
+    turn = panel.width / panel.cylinder.radius
+    return any(_overlap(first, second, _CLOSE * panel.width) for points in (1, -1)
+               for first in _rectangles(panel, one, 0.0, points) for second in _rectangles(panel, two, turn, points))
+
+
 def _have_room(panel):
     '''
     Whether the stiffeners that stand towards the axis have room there, where their webs come closer to each other.
 
-    Two angles or bulbs are taken to point the same way, and the flange of one is taken to point towards a T or a flat bar.
+    The way that the flange of an angle or a bulb points is not known: both are tried, with two of them pointing the same way. What stands at
+    the far side of the neighbouring plates is not known either: a flange may reach that line.
     '''
     inwards = [item for item in _stiffeners(panel) if item.face == panel.cylinder.axis]
-    if not inwards:
-        return True
 
-    def depth(section):
-        return panel.thickness / 2 + section.hw + section.tf
+    def fits(section, width):
+        left = 1 - (panel.thickness / 2 + section.hw + section.tf) / panel.cylinder.radius
+        reach = section.tw / 2 if section.kind == 'FB' else section.bf / 2 if section.kind == 'T' else section.bf
+        return left > 0 and reach <= width * left * (1 + _CLOSE)
 
-    def reach(section):
-        return section.tw / 2 if section.kind == 'FB' else section.bf / 2 if section.kind == 'T' else section.bf
-
-    def left(width, deep):
-        return width * (1 - deep / panel.cylinder.radius) * (1 + _CLOSE)
-
-    sections = [item.section for item in inwards]
-    needed = [reach(section) for section in sections]
-    together = max(needed) if all(section.kind in ('L', 'L-bulb') for section in sections) else sum(needed)
-    # Above the lower of the two there is only one.
-    return (max(map(depth, sections)) < panel.cylinder.radius and together <= left(panel.width, min(map(depth, sections)))
-            and all(reach(item.section) <= left(item.other_width, depth(item.section)) for item in inwards))
+    return (all(fits(item.section, item.other_width) for item in inwards)
+            and (not _collide(panel, *(item.section for item in inwards)) if len(inwards) == 2 else
+                 all(fits(item.section, panel.width) for item in inwards)))
 
 
 def refusals(panel):

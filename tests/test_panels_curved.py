@@ -1,6 +1,7 @@
 '''Panels on a cylinder in anybuckling.panels.'''
 import math
 from dataclasses import replace
+from random import Random
 
 import pytest
 
@@ -220,6 +221,8 @@ def section(kind, hw, tw, bf=0.0, tf=0.0):
     (section('FB', .4, .022), section('FB', .4, .022), 0.45, 0.24, 0.030, False),                     # 22 mm in 19 mm
     (section('FB', .2, .022), section('FB', .4, .022), 0.45, 0.24, 0.030, True),                      # the lower one ends before they meet
     (section('FB', .44, .022), section('FB', .1, .022), 0.45, 0.24, 0.030, False),                    # goes on past the axis
+    (section('FB', .5, .02), section('T', .54, .02, .45, .02), 1.0, 0.5, 0.040, False),               # the flange below reaches the bar
+    (section('T', .13, .015, .37, .02), section('T', .32, .015, .36, .02), 1.0, 0.4, 0.024, True),    # one flange passes below the other
 ])
 def test_two_stiffeners_towards_the_axis_have_room_for_both(one, two, radius, width, thickness, fits):
     for sides in ((one, two), (two, one)):
@@ -228,6 +231,42 @@ def test_two_stiffeners_towards_the_axis_have_room_for_both(one, two, radius, wi
             found = [item.code for item in panel_refusals(panel(length=3.0, width=width, thickness=thickness, sides=items,
                                                                 cylinder=Cylinder(radius, axis)), SEMI_ANALYTICAL)]
             assert ('flange-wider-than-panel' in found) == (axis == 'front' and not fits)
+
+
+def test_the_room_agrees_with_points_put_into_both_sections():
+    '''A slow check made in another way: does any point of one cross-section lie inside the other?'''
+    random = Random(3)
+    counted = {True: 0, False: 0}
+    for _ in range(300):
+        radius, width = random.uniform(0.6, 1.5), random.uniform(0.25, 0.6)
+        thickness = max(0.012, width ** 2 / radius / 8)
+        sections = []
+        for _side in range(2):
+            web, bar = random.uniform(0.1, 0.7) * radius, random.random() < 0.4
+            sections.append(section('FB', web, 0.02) if bar else section('T', web, 0.012, random.uniform(0.3, 1.2) * width, 0.02))
+        turn = width / radius
+        nearest = -math.inf         # how deep a point of one lies inside the other
+        for one, two, sign in ((*sections, 1), (*reversed(sections), -1)):
+            for low, high, half in parts(one, thickness):
+                for i in range(41):
+                    for j in range(41):
+                        depth, side = low + (high - low) * i / 40, half * (j / 20 - 1)
+                        x, y = radius - depth, side
+                        x, y = x * math.cos(turn) + sign * y * math.sin(turn), -sign * x * math.sin(turn) + y * math.cos(turn)
+                        nearest = max(nearest, *(min(radius - x - a, b - radius + x, c - abs(y)) for a, b, c in parts(two, thickness)))
+        if -0.012 < nearest < 1e-4:
+            continue                # a point inside is certain; too close for this many points to say that there is none
+        made = panel(length=3.0, width=width, thickness=thickness * 1.001, cylinder=Cylinder(radius, 'front'),
+                     sides=tuple(EdgeStiffener(item, 1.01 * width, (True, True)) for item in sections))
+        assert _panels_curved._collide(made, *sections) == (nearest > 0)
+        counted[nearest > 0] += 1
+    assert min(counted.values()) > 20
+
+
+def parts(item, thickness):
+    '''(least depth, greatest depth, half width) of the web and the flange, with the depth from the middle of the plate.'''
+    top = thickness / 2 + item.hw
+    return [(thickness / 2, top, item.tw / 2), *([(top, top + item.tf, item.bf / 2)] if item.tf else [])]
 
 
 def test_rp_c202_is_also_calculated_between_the_ends():
